@@ -10,7 +10,7 @@
 
 ## 3. Multi-Provider GPU Provisioner & Local AWS Emulator
 
-- [ ] 3.1 Add `infra/aws-emulator` container configuration and implement `crates/provisioner` (`ComputeProvider` trait, custom CA/credential AWS SDK loader, `AwsEc2Provider`, `AkashProvider`, `OpenStackProvider`, and `PrimeIntellectProvider`)
+- [x] 3.1 Add `infra/aws-emulator` container configuration and implement `crates/provisioner` (`ComputeProvider` trait, custom CA/credential AWS SDK loader, `AwsEc2Provider`, `AkashProvider`, `OpenStackProvider`, and `PrimeIntellectProvider`)
 
 ## 4. Native Worker Runtime & Local EC2 Reconciler
 
