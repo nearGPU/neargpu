@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "neargpu/qwen-coder",
+  "provider": {
+    "neargpu": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "nearGPU",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "{env:NGPU_API_KEY}"
+      },
+      "models": {
+        "qwen-coder": {
+          "name": "Qwen3 4B Instruct (Local Metal / Scale-to-Zero)",
+          "tool_call": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          }
+        }
+      }
+    }
+  }
+}

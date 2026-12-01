@@ -18,4 +18,4 @@
 
 ## 5. Scale-to-Zero Gateway, Harness Configs & Offline E2E Suite
 
-- [ ] 5.1 Implement `crates/gateway` (cached auth, single-flight cold-start SSE keepalive proxy, sticky prefix routing, idle reaper), add `OpenCode` / `Pi` / `fx` configs, and verify with `scripts/e2e-offline.ts`
+- [x] 5.1 Implement `crates/gateway` (cached auth, single-flight cold-start SSE keepalive proxy, sticky prefix routing, idle reaper), add `OpenCode` / `Pi` / `fx` configs, and verify with `scripts/e2e-offline.ts`

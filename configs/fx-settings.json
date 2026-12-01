@@ -1,0 +1,23 @@
+{
+  "provider": "neargpu",
+  "providers": {
+    "neargpu": {
+      "protocol": "openai-chat-completions",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "auth": {
+        "type": "bearer",
+        "env": "NGPU_API_KEY"
+      },
+      "model_metadata": {
+        "qwen-coder": {
+          "context_window": 32768,
+          "max_output_tokens": 8192,
+          "supports_tool_use": true
+        }
+      }
+    }
+  },
+  "models": {
+    "neargpu": "qwen-coder"
+  }
+}
