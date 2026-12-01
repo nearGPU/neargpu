@@ -14,7 +14,7 @@
 
 ## 4. Native Worker Runtime & Local EC2 Reconciler
 
-- [ ] 4.1 Implement `crates/node-agent` (concurrent sharded S3 weight sync + `llama-server` and `mistral.rs` engine backends) and `crates/local-reconciler` (offline `aws/aws-emulator` EC2 watcher with orphan cleanup)
+- [x] 4.1 Implement `crates/node-agent` (concurrent sharded S3 weight sync + `llama-server` and `mistral.rs` engine backends) and `crates/local-reconciler` (offline `aws/aws-emulator` EC2 watcher with orphan cleanup)
 
 ## 5. Scale-to-Zero Gateway, Harness Configs & Offline E2E Suite
 
