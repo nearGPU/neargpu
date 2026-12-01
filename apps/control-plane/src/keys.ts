@@ -1,0 +1,115 @@
+import { type AppDatabase, apikey, eq } from "@neargpu/db";
+
+export interface CreateInferenceKeyInput {
+  userId: string;
+  name: string;
+  allowedModels?: string[];
+  organizationId?: string;
+}
+
+export interface VerifiedKeyResult {
+  valid: boolean;
+  keyId?: string;
+  userId?: string;
+  organizationId?: string;
+  allowedModels?: string[];
+}
+
+export async function sha256Hex(raw: string): Promise<string> {
+  const bytes = new TextEncoder().encode(raw);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randomBase62(length: number): string {
+  const alphabet =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const bytes = crypto.getRandomValues(new Uint8Array(length));
+  let out = "";
+  for (const b of bytes) {
+    out += alphabet[b % alphabet.length];
+  }
+  return out;
+}
+
+export async function issueInferenceApiKey(
+  db: AppDatabase,
+  input: CreateInferenceKeyInput,
+  explicitRawKey?: string,
+) {
+  const rawKey = explicitRawKey ?? `ngpu_sk_${randomBase62(32)}`;
+  const hashed = await sha256Hex(rawKey);
+  const id = crypto.randomUUID();
+  const metadata = JSON.stringify({
+    organizationId: input.organizationId ?? null,
+    allowedModels: input.allowedModels ?? ["*"],
+  });
+
+  await db.insert(apikey).values({
+    id,
+    name: input.name,
+    prefix: "ngpu_sk_",
+    start: rawKey.slice(0, 12),
+    key: hashed,
+    userId: input.userId,
+    enabled: true,
+    metadata,
+  });
+
+  return {
+    id,
+    name: input.name,
+    prefix: rawKey.slice(0, 12),
+    rawKey,
+  };
+}
+
+export async function verifyInferenceApiKey(
+  db: AppDatabase,
+  rawToken: string,
+): Promise<VerifiedKeyResult> {
+  if (!rawToken.startsWith("ngpu_sk_")) {
+    return { valid: false };
+  }
+  const hashed = await sha256Hex(rawToken);
+  const rows = await db
+    .select()
+    .from(apikey)
+    .where(eq(apikey.key, hashed))
+    .limit(1);
+
+  const record = rows[0];
+  if (!record || record.enabled === false) {
+    return { valid: false };
+  }
+  if (record.expiresAt && record.expiresAt.getTime() < Date.now()) {
+    return { valid: false };
+  }
+
+  let parsedMeta: { organizationId?: string; allowedModels?: string[] } = {};
+  if (record.metadata) {
+    try {
+      parsedMeta = JSON.parse(record.metadata);
+    } catch {
+      parsedMeta = {};
+    }
+  }
+
+  await db
+    .update(apikey)
+    .set({
+      requestCount: (record.requestCount ?? 0) + 1,
+      lastRequest: new Date(),
+    })
+    .where(eq(apikey.id, record.id));
+
+  return {
+    valid: true,
+    keyId: record.id,
+    userId: record.userId,
+    organizationId: parsedMeta.organizationId ?? undefined,
+    allowedModels: parsedMeta.allowedModels ?? ["*"],
+  };
+}

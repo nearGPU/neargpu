@@ -1,0 +1,183 @@
+import type { PGlite } from "@electric-sql/pglite";
+import { sql } from "drizzle-orm";
+import type { AppDatabase } from "./client.ts";
+
+const BOOTSTRAP_DDL = `
+CREATE TABLE IF NOT EXISTS "user" (
+  "id" text PRIMARY KEY NOT NULL,
+  "name" text NOT NULL,
+  "email" text NOT NULL UNIQUE,
+  "email_verified" boolean NOT NULL DEFAULT false,
+  "image" text,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS "session" (
+  "id" text PRIMARY KEY NOT NULL,
+  "expires_at" timestamp NOT NULL,
+  "token" text NOT NULL UNIQUE,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now(),
+  "ip_address" text,
+  "user_agent" text,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "active_organization_id" text
+);
+
+CREATE TABLE IF NOT EXISTS "account" (
+  "id" text PRIMARY KEY NOT NULL,
+  "account_id" text NOT NULL,
+  "provider_id" text NOT NULL,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "access_token" text,
+  "refresh_token" text,
+  "id_token" text,
+  "access_token_expires_at" timestamp,
+  "refresh_token_expires_at" timestamp,
+  "scope" text,
+  "password" text,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS "verification" (
+  "id" text PRIMARY KEY NOT NULL,
+  "identifier" text NOT NULL,
+  "value" text NOT NULL,
+  "expires_at" timestamp NOT NULL,
+  "created_at" timestamp DEFAULT now(),
+  "updated_at" timestamp DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS "organization" (
+  "id" text PRIMARY KEY NOT NULL,
+  "name" text NOT NULL,
+  "slug" text UNIQUE,
+  "logo" text,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "metadata" text
+);
+
+CREATE TABLE IF NOT EXISTS "member" (
+  "id" text PRIMARY KEY NOT NULL,
+  "organization_id" text NOT NULL REFERENCES "organization"("id") ON DELETE CASCADE,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "role" text NOT NULL DEFAULT 'member',
+  "created_at" timestamp NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS "invitation" (
+  "id" text PRIMARY KEY NOT NULL,
+  "organization_id" text NOT NULL REFERENCES "organization"("id") ON DELETE CASCADE,
+  "email" text NOT NULL,
+  "role" text,
+  "status" text NOT NULL DEFAULT 'pending',
+  "expires_at" timestamp NOT NULL,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "inviter_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS "device_code" (
+  "id" text PRIMARY KEY NOT NULL,
+  "device_code" text NOT NULL,
+  "user_code" text NOT NULL,
+  "user_id" text,
+  "expires_at" timestamp NOT NULL,
+  "status" text NOT NULL,
+  "last_polled_at" timestamp,
+  "polling_interval" integer,
+  "client_id" text,
+  "scope" text
+);
+
+CREATE TABLE IF NOT EXISTS "apikey" (
+  "id" text PRIMARY KEY NOT NULL,
+  "name" text,
+  "start" text,
+  "prefix" text,
+  "key" text NOT NULL,
+  "user_id" text NOT NULL REFERENCES "user"("id") ON DELETE CASCADE,
+  "refill_interval" integer,
+  "refill_amount" integer,
+  "last_refill_at" timestamp,
+  "enabled" boolean DEFAULT true,
+  "rate_limit_enabled" boolean DEFAULT true,
+  "rate_limit_time_window" integer,
+  "rate_limit_max" integer,
+  "request_count" integer DEFAULT 0,
+  "remaining" integer,
+  "last_request" timestamp,
+  "expires_at" timestamp,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now(),
+  "permissions" text,
+  "metadata" text
+);
+
+CREATE TABLE IF NOT EXISTS "compute_providers" (
+  "id" text PRIMARY KEY NOT NULL,
+  "organization_id" text REFERENCES "organization"("id") ON DELETE CASCADE,
+  "name" text NOT NULL,
+  "kind" text NOT NULL,
+  "endpoint_url" text,
+  "region" text NOT NULL DEFAULT 'us-east-1',
+  "encrypted_credentials" text,
+  "enabled" boolean NOT NULL DEFAULT true,
+  "created_at" timestamp NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS "models" (
+  "id" text PRIMARY KEY NOT NULL,
+  "display_name" text NOT NULL,
+  "hf_repo" text NOT NULL,
+  "s3_uri" text NOT NULL,
+  "format" text NOT NULL DEFAULT 'gguf',
+  "engine" text NOT NULL DEFAULT 'llama-server',
+  "vram_required_mb" integer NOT NULL DEFAULT 4096,
+  "engine_config" jsonb NOT NULL DEFAULT '{"contextLength":32768,"toolCallGrammar":true,"cacheReuseTokens":256}'::jsonb,
+  "created_at" timestamp NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS "deployments" (
+  "id" text PRIMARY KEY NOT NULL,
+  "model_id" text NOT NULL REFERENCES "models"("id") ON DELETE CASCADE,
+  "provider_id" text NOT NULL REFERENCES "compute_providers"("id") ON DELETE RESTRICT,
+  "instance_type" text NOT NULL DEFAULT 'g6e.xlarge',
+  "min_replicas" integer NOT NULL DEFAULT 0,
+  "max_replicas" integer NOT NULL DEFAULT 2,
+  "idle_timeout_sec" integer NOT NULL DEFAULT 600,
+  "status" text NOT NULL DEFAULT 'scaled_to_zero',
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS "usage_events" (
+  "id" text PRIMARY KEY NOT NULL,
+  "api_key_id" text,
+  "deployment_id" text REFERENCES "deployments"("id") ON DELETE SET NULL,
+  "model_id" text NOT NULL,
+  "worker_id" text,
+  "prompt_tokens" integer NOT NULL DEFAULT 0,
+  "completion_tokens" integer NOT NULL DEFAULT 0,
+  "cold_start_ms" integer NOT NULL DEFAULT 0,
+  "total_latency_ms" integer NOT NULL DEFAULT 0,
+  "created_at" timestamp NOT NULL DEFAULT now()
+);
+`;
+
+export async function bootstrapSchema(
+  db: AppDatabase,
+  pglite: PGlite | null = null,
+) {
+  if (pglite) {
+    await pglite.exec(BOOTSTRAP_DDL);
+    return;
+  }
+  const statements = BOOTSTRAP_DDL.split(";")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  for (const stmt of statements) {
+    await (db as any).execute(sql.raw(stmt));
+  }
+}

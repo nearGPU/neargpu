@@ -6,7 +6,7 @@
 
 ## 2. Portable Control Plane & Persistence
 
-- [ ] 2.1 Implement Drizzle PostgreSQL schema and PGlite/Neon adapter (`packages/db`) plus portable Hono Control Plane with Better Auth, scoped `ngpu_sk_` API keys, catalog/usage routes, and offline tests (`apps/control-plane`)
+- [x] 2.1 Implement Drizzle PostgreSQL schema and PGlite/Neon adapter (`packages/db`) plus portable Hono Control Plane with Better Auth, scoped `ngpu_sk_` API keys, catalog/usage routes, and offline tests (`apps/control-plane`)
 
 ## 3. Multi-Provider GPU Provisioner & Local AWS Emulator
 
