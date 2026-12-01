@@ -1,0 +1,22 @@
+schema: spec-driven
+
+context: |
+  Stack comprises a Bun/TypeScript control plane, Rust orchestration and gateway, and compiled GPU inference workers (C++/Rust).
+  Architecture must stay portable across local offline execution, Vercel, Cloudflare, and AWS via clean HTTP, PostgreSQL, S3, and compute-provider abstractions.
+  All artifacts, documentation, code comments, and commit messages must remain vendor-neutral and never reference proprietary commercial SaaS/product competitors; naming cloud/compute infrastructure providers and open-source software, models, or protocols is permitted.
+  Every feature affecting runtime behavior must remain testable end-to-end offline using local AWS API emulation and local GPU/CPU inference.
+
+rules:
+  proposal:
+    - Clearly state scope and non-goals without referencing proprietary competitor products
+  specs:
+    - Define testable behavioral requirements covering both cloud and offline emulated execution where applicable
+  tasks:
+    - Structure every task as a self-contained, atomic unit of work that maps 1-to-1 to a single atomic git commit
+
+operations:
+  apply:
+    guidance:
+      - Execute one task at a time; verify compilation/tests before marking the task checkbox complete
+      - Immediately after marking each task checkbox complete in tasks.md, stage only that task's files plus the updated tasks.md checkbox and create one atomic git commit referencing the task
+      - Keep commit messages concise and free of proprietary product names

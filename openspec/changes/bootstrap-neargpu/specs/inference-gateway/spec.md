@@ -1,0 +1,27 @@
+# Spec Delta
+
+## Purpose
+Serves as the high-performance Rust HTTP/SSE data plane in front of ephemeral GPU workers, handling cached API key authentication, single-flight scale-up from zero with SSE keepalives, prefix-hash sticky KV-cache routing, and automatic idle scale-to-zero for open-source coding harnesses.
+
+## ADDED Requirements
+
+### Requirement: Multi-Protocol Inference Ingress and Cached Auth
+The gateway SHALL expose `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/messages`, and `POST /v1/messages/count_tokens`, authenticating `Authorization: Bearer` and `x-api-key` headers against the control plane with in-memory TTL caching and enforcing per-key `allowedModels`.
+
+#### Scenario: Rejecting unauthorized requests at the gateway edge
+- **WHEN** a client requests `GET /v1/models` or `POST /v1/chat/completions` without a valid API key
+- **THEN** the gateway SHALL return HTTP `401 Unauthorized` without triggering worker provisioning
+
+### Requirement: Single-Flight Scale-from-Zero with SSE Keepalives
+When an inference request targets a model with zero active workers, the gateway SHALL trigger at most one concurrent provisioning workflow per model (`single-flight`) and hold incoming requests until a worker registers ready; for streaming requests (`stream: true`), the gateway SHALL immediately open `text/event-stream` and emit `: keepalive` comment frames while waiting.
+
+#### Scenario: Streaming tool-call request wakes a scaled-to-zero model
+- **WHEN** an open-source coding harness sends `POST /v1/chat/completions` with `stream: true` and `tools` while zero workers are active
+- **THEN** the gateway SHALL emit `: keepalive` SSE comments during worker startup, proxy the streamed tool-call deltas once the worker registers ready, and record cold-start latency asynchronously
+
+### Requirement: Prefix-Hash Sticky Routing and Idle Scale-to-Zero
+The gateway SHALL hash conversation prefixes (`tools`, `system`, and initial messages) to route multi-turn agent requests stickily to warm workers, track active in-flight leases via RAII drop guards, and invoke `ComputeProvider::terminate` once `in_flight == 0` for longer than `idle_timeout_sec`.
+
+#### Scenario: Idle worker scales back to zero after timeout
+- **WHEN** a warm worker has zero in-flight requests for longer than `idle_timeout_sec`
+- **THEN** the idle reaper SHALL remove the worker from the routing pool and terminate the underlying provider instance
