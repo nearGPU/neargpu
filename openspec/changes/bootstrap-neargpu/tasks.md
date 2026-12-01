@@ -2,7 +2,7 @@
 
 ## 1. Workspace & Protocol Foundation
 
-- [ ] 1.1 Initialize Bun and Cargo workspaces with install-time security scanner configuration (`package.json`, `bunfig.toml`, `tsconfig.json`, `Cargo.toml`) and shared wire types in `crates/protocol`
+- [x] 1.1 Initialize Bun and Cargo workspaces with install-time security scanner configuration (`package.json`, `bunfig.toml`, `tsconfig.json`, `Cargo.toml`) and shared wire types in `crates/protocol`
 
 ## 2. Portable Control Plane & Persistence
 

@@ -1,0 +1,21 @@
+{
+  "name": "neargpu",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "control-plane:dev": "bun run --cwd apps/control-plane dev",
+    "control-plane:start": "bun run --cwd apps/control-plane start",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@socketsecurity/bun-security-scanner": "^1.0.0",
+    "@types/bun": "latest",
+    "typescript": "^5.8.0"
+  }
+}
