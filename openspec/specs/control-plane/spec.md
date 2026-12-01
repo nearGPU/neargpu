@@ -1,0 +1,31 @@
+# control-plane Specification
+
+## Purpose
+Provides a hosting-portable control plane for user/organization authentication, scoped inference API key lifecycle, model and provider catalogs, deployment topology resolution, and token usage persistence across offline embedded PostgreSQL and serverless cloud PostgreSQL.
+
+## Requirements
+
+### Requirement: Portable PostgreSQL Persistence
+The database layer SHALL expose a unified Drizzle PostgreSQL schema capable of running against embedded PGlite storage when `DATABASE_URL` specifies a local path or `memory://`, and against Neon serverless PostgreSQL when `DATABASE_URL` specifies a `postgres://` or `postgresql://` connection string.
+
+#### Scenario: Offline schema bootstrap with PGlite
+- **WHEN** the control plane initializes with `DATABASE_URL=memory://` or a local filesystem directory without network connectivity
+- **THEN** it SHALL initialize all authentication, provider, model, deployment, and usage tables in PGlite using the same PostgreSQL column definitions used in cloud deployments
+
+### Requirement: Scoped Harness API Key Issuance and Verification
+The control plane SHALL authenticate operators via Better Auth (`bearer`, `organization`, and `deviceAuthorization` plugins) and allow authenticated users to issue SHA-256 hashed `ngpu_sk_` API keys scoped to allowed model IDs.
+
+#### Scenario: Issuing and verifying a model-scoped API key
+- **WHEN** an authenticated user calls `POST /api/v1/keys` with `allowedModels: ["qwen-coder"]` and the gateway subsequently posts that raw token to `POST /internal/verify-key` with a valid internal secret
+- **THEN** the control plane SHALL store only the SHA-256 digest in PostgreSQL and return `valid: true` along with `allowedModels: ["qwen-coder"]`
+
+#### Scenario: Rejecting invalid or unauthenticated tokens
+- **WHEN** `POST /internal/verify-key` is called with an unknown or revoked `ngpu_sk_` key
+- **THEN** the control plane SHALL return `valid: false`
+
+### Requirement: Deployment Topology Resolution and Usage Ledger
+The control plane SHALL resolve complete deployment, model, engine configuration, and compute provider metadata for a target `modelId` via `GET /internal/deployments/:modelId`, and persist cold-start and token telemetry via `POST /internal/usage`.
+
+#### Scenario: Gateway queries deployment topology during cold start
+- **WHEN** the gateway requests `GET /internal/deployments/qwen-coder` with a valid `x-internal-secret` header
+- **THEN** the control plane SHALL return the deployment scaling bounds, idle timeout, S3 weight URI, engine parameters, and target compute provider endpoint
