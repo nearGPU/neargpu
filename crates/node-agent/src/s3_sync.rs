@@ -2,7 +2,10 @@ use anyhow::{Context, Result, anyhow};
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use neargpu_provisioner::aws_client::{AwsEndpointOptions, build_s3_client};
+use neargpu_protocol::ProviderRuntimeCredentials;
+use neargpu_provisioner::aws_client::{
+    AwsEndpointOptions, build_s3_client, build_s3_client_with_credentials,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io::SeekFrom,
@@ -199,14 +202,18 @@ pub async fn ensure_weights_from_s3(
     s3_uri: &str,
     endpoint_url: Option<String>,
     region: String,
+    runtime_s3_creds: Option<&ProviderRuntimeCredentials>,
     cache_dir: &Path,
 ) -> Result<PathBuf> {
     let (bucket, key) = parse_s3_uri(s3_uri)?;
-    let client = build_s3_client(&AwsEndpointOptions {
-        endpoint_url,
-        region,
-        ca_bundle_path: None,
-    })
+    let client = build_s3_client_with_credentials(
+        &AwsEndpointOptions {
+            endpoint_url,
+            region,
+            ca_bundle_path: None,
+        },
+        runtime_s3_creds,
+    )
     .await?;
 
     let safe_key = key.replace('/', "__");
@@ -305,4 +312,21 @@ pub async fn ensure_weights_from_s3(
         "finished concurrent S3 weight stream"
     );
     Ok(local_file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_s3_uris_and_rejects_malformed_inputs() {
+        let (b, k) =
+            parse_s3_uri("s3://r2-weights/models/Qwen3-Coder-30B-Q4_K_M.gguf").unwrap();
+        assert_eq!(b, "r2-weights");
+        assert_eq!(k, "models/Qwen3-Coder-30B-Q4_K_M.gguf");
+
+        assert!(parse_s3_uri("https://example.com/model.gguf").is_err());
+        assert!(parse_s3_uri("s3://bucket-only").is_err());
+        assert!(parse_s3_uri("s3:///missing-bucket").is_err());
+    }
 }

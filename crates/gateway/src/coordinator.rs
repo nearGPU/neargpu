@@ -83,6 +83,7 @@ pub struct ScaleToZeroCoordinator {
     control_plane_url: String,
     internal_secret: String,
     gateway_control_url: String,
+    cluster_token: Option<String>,
     worker_image: String,
     slots: DashMap<String, Arc<Mutex<ModelSlot>>>,
     pending_joins: DashMap<String, PendingJoin>,
@@ -93,12 +94,15 @@ impl ScaleToZeroCoordinator {
         control_plane_url: String,
         internal_secret: String,
         gateway_control_url: String,
+        cluster_token: Option<String>,
     ) -> Arc<Self> {
+        let normalized_cluster_token = cluster_token.filter(|t| !t.trim().is_empty());
         let coord = Arc::new(Self {
             http: reqwest::Client::new(),
             control_plane_url: control_plane_url.trim_end_matches('/').to_string(),
             internal_secret,
             gateway_control_url,
+            cluster_token: normalized_cluster_token,
             worker_image: std::env::var("WORKER_CONTAINER_IMAGE")
                 .unwrap_or_else(|_| "ghcr.io/neargpu/node-agent:latest".to_string()),
             slots: DashMap::new(),
@@ -111,6 +115,34 @@ impl ScaleToZeroCoordinator {
         });
 
         coord
+    }
+
+    pub fn verify_cluster_token(&self, provided: Option<&str>) -> bool {
+        match self.cluster_token.as_deref() {
+            Some(expected) => provided == Some(expected),
+            None => true,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn seed_pending_join_for_test(&self, join_token: String, bootstrap: WorkerBootstrapPayload) {
+        use neargpu_protocol::{ProviderKind, ProviderRecord};
+        self.pending_joins.insert(
+            join_token,
+            PendingJoin {
+                provider_record: ProviderRecord {
+                    id: "test-prov".to_string(),
+                    name: "Test".to_string(),
+                    kind: ProviderKind::Runpod,
+                    endpoint_url: None,
+                    region: "us-east-1".to_string(),
+                    credentials: None,
+                    s3_endpoint_url: None,
+                },
+                idle_timeout_sec: 600,
+                bootstrap,
+            },
+        );
     }
 
     fn slot_for(&self, model_id: &str) -> Arc<Mutex<ModelSlot>> {
@@ -299,7 +331,7 @@ impl ScaleToZeroCoordinator {
             engine_config: topo.model.engine_config.clone(),
             gateway_control_url: self.gateway_control_url.clone(),
             join_token: join_token.clone(),
-            cluster_token: None,
+            cluster_token: self.cluster_token.clone(),
         };
 
         let idle_override = std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")

@@ -11,7 +11,7 @@
 
 ## 3. Authenticated Remote Worker Control Plane
 
-- [ ] 3.1 Expose `GATEWAY_PUBLIC_CONTROL_URL` and `x-cluster-token` authentication on `/internal/*` worker routes in `crates/gateway`, update `crates/node-agent` to send `x-cluster-token` and honor per-deployment S3/R2 credential overrides, and verify gateway/agent tests pass via `cargo test --workspace --offline`
+- [x] 3.1 Expose `GATEWAY_PUBLIC_CONTROL_URL` and `x-cluster-token` authentication on `/internal/*` worker routes in `crates/gateway`, update `crates/node-agent` to send `x-cluster-token` and honor per-deployment S3/R2 credential overrides, and verify gateway/agent tests pass via `cargo test --workspace --offline`
 
 ## 4. Production Container Targets & End-to-End Verification
 

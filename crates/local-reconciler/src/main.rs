@@ -207,8 +207,13 @@ async fn resolve_bootstrap(
     // fetch bootstrap spec directly from Gateway internal bootstrap registry via one-time join token.
     if let (Some(tok), Some(gw)) = (join_token, gw_control_url) {
         let url = format!("{}/internal/bootstrap/{}", gw.trim_end_matches('/'), tok);
-        let payload = http
-            .get(&url)
+        let mut req = http.get(&url);
+        if let Ok(cluster_tok) = std::env::var("GATEWAY_CLUSTER_TOKEN") {
+            if !cluster_tok.trim().is_empty() {
+                req = req.header("x-cluster-token", cluster_tok);
+            }
+        }
+        let payload = req
             .send()
             .await?
             .error_for_status()?
