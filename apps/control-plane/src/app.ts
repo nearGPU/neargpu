@@ -10,20 +10,43 @@ import {
 import { Hono } from "hono";
 import { z } from "zod";
 import type { ControlPlaneAuth } from "./auth.ts";
+import {
+  type ProviderRuntimeCredentials,
+  decryptProviderCredentials,
+  encryptProviderCredentials,
+} from "./crypto.ts";
 import { issueInferenceApiKey, verifyInferenceApiKey } from "./keys.ts";
 
 export interface ControlPlaneDeps {
   db: AppDatabase;
   auth: ControlPlaneAuth;
   internalSharedSecret?: string;
+  credentialsEncryptionSecret?: string;
 }
+
+const providerCredentialsSchema = z.object({
+  apiKey: z.string().min(1).optional(),
+  awsAccessKeyId: z.string().min(1).optional(),
+  awsSecretAccessKey: z.string().min(1).optional(),
+  awsSessionToken: z.string().min(1).optional(),
+  s3EndpointUrl: z.string().url().optional(),
+  s3Region: z.string().min(1).optional(),
+  s3AccessKeyId: z.string().min(1).optional(),
+  s3SecretAccessKey: z.string().min(1).optional(),
+});
 
 export function createControlPlaneApp(deps: ControlPlaneDeps) {
   const { db, auth } = deps;
   const internalSecret =
     deps.internalSharedSecret ??
-    process.env.INTERNAL_CONTROL_SECRET ??
+    (typeof process !== "undefined" ? process.env.INTERNAL_CONTROL_SECRET : undefined) ??
     "dev-internal-gateway-secret";
+  const credentialsSecret =
+    deps.credentialsEncryptionSecret ??
+    (typeof process !== "undefined"
+      ? process.env.PROVIDER_CREDENTIALS_KEY ?? process.env.BETTER_AUTH_SECRET
+      : undefined) ??
+    "dev-only-neargpu-control-secret-min-32-chars!!";
 
   const app = new Hono();
 
@@ -60,10 +83,68 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     return c.json(created, 201);
   });
 
-  // Public/authenticated catalog endpoints
+  // Public/authenticated catalog endpoints (redacts encryptedCredentials at rest)
   app.get("/api/v1/providers", async (c) => {
     const rows = await db.select().from(computeProviders);
-    return c.json({ providers: rows });
+    const redacted = rows.map(({ encryptedCredentials, ...rest }) => ({
+      ...rest,
+      hasCredentials: Boolean(encryptedCredentials),
+    }));
+    return c.json({ providers: redacted });
+  });
+
+  app.post("/api/v1/providers", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const schema = z.object({
+      id: z.string().min(1),
+      name: z.string().min(1),
+      kind: z.enum([
+        "aws-ec2",
+        "akash",
+        "openstack",
+        "prime-intellect",
+        "runpod",
+      ]),
+      endpointUrl: z.string().url().optional(),
+      region: z.string().min(1).default("us-east-1"),
+      organizationId: z.string().min(1).optional(),
+      enabled: z.boolean().default(true),
+      credentials: providerCredentialsSchema.optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    const encryptedCredentials = parsed.data.credentials
+      ? await encryptProviderCredentials(
+          parsed.data.credentials,
+          credentialsSecret,
+        )
+      : null;
+
+    await db.insert(computeProviders).values({
+      id: parsed.data.id,
+      organizationId: parsed.data.organizationId ?? null,
+      name: parsed.data.name,
+      kind: parsed.data.kind,
+      endpointUrl: parsed.data.endpointUrl ?? null,
+      region: parsed.data.region,
+      encryptedCredentials,
+      enabled: parsed.data.enabled,
+    });
+
+    return c.json(
+      {
+        id: parsed.data.id,
+        hasCredentials: Boolean(encryptedCredentials),
+      },
+      201,
+    );
   });
 
   app.get("/api/v1/models", async (c) => {
@@ -113,6 +194,40 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     return c.json({ deployments: rows });
   });
 
+  app.post("/api/v1/deployments", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const schema = z.object({
+      id: z.string().min(1),
+      modelId: z.string().min(1),
+      providerId: z.string().min(1),
+      instanceType: z.string().min(1).default("g6e.xlarge"),
+      minReplicas: z.number().int().nonnegative().default(0),
+      maxReplicas: z.number().int().positive().default(2),
+      idleTimeoutSec: z.number().int().positive().default(600),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    await db.insert(deployments).values({
+      id: parsed.data.id,
+      modelId: parsed.data.modelId,
+      providerId: parsed.data.providerId,
+      instanceType: parsed.data.instanceType,
+      minReplicas: parsed.data.minReplicas,
+      maxReplicas: parsed.data.maxReplicas,
+      idleTimeoutSec: parsed.data.idleTimeoutSec,
+      status: "scaled_to_zero",
+    });
+
+    return c.json({ id: parsed.data.id }, 201);
+  });
+
   app.get("/api/v1/usage", async (c) => {
     const rows = await db
       .select()
@@ -156,7 +271,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     return c.json({ valid: false }, 200);
   });
 
-  // Resolve full deployment + model + provider spec for the Rust Gateway cold-start coordinator
+  // Resolve full deployment + model + provider spec (including decrypted runtime credentials) for the Rust Gateway
   app.get("/internal/deployments/:modelId", async (c) => {
     if (c.req.header("x-internal-secret") !== internalSecret) {
       return c.json({ error: "Forbidden" }, 403);
@@ -177,20 +292,37 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       .from(models)
       .where(eq(models.id, dep.modelId))
       .limit(1);
-    const [provider] = await db
+    const [providerRow] = await db
       .select()
       .from(computeProviders)
       .where(eq(computeProviders.id, dep.providerId))
       .limit(1);
 
-    if (!model || !provider) {
+    if (!model || !providerRow) {
       return c.json({ error: "Incomplete deployment topology" }, 500);
     }
 
+    let decryptedCredentials: ProviderRuntimeCredentials | null = null;
+    if (providerRow.encryptedCredentials) {
+      try {
+        decryptedCredentials = await decryptProviderCredentials(
+          providerRow.encryptedCredentials,
+          credentialsSecret,
+        );
+      } catch {
+        return c.json({ error: "Failed decrypting provider credentials" }, 500);
+      }
+    }
+
+    const { encryptedCredentials: _redacted, ...providerPublic } = providerRow;
     return c.json({
       deployment: dep,
       model,
-      provider,
+      provider: {
+        ...providerPublic,
+        credentials: decryptedCredentials,
+        s3EndpointUrl: decryptedCredentials?.s3EndpointUrl ?? null,
+      },
     });
   });
 

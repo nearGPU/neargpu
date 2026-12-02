@@ -1,8 +1,46 @@
 import { describe, expect, test } from "bun:test";
-import { bootstrapSchema, createDatabase } from "@neargpu/db";
+import {
+  bootstrapSchema,
+  computeProviders,
+  createDatabase,
+  eq,
+} from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
+import {
+  decryptProviderCredentials,
+  encryptProviderCredentials,
+} from "./crypto.ts";
 import { seedDefaultLocalCatalog } from "./server.ts";
+
+describe("AES-256-GCM Provider Credential Cipher", () => {
+  test("encrypts with unique random IVs, decrypts round-trip, and rejects tampering or wrong secrets", async () => {
+    const secret = "cipher-test-secret-key-32-bytes!!";
+    const payload = {
+      apiKey: "rp_live_secret_token_999",
+      s3EndpointUrl: "https://acct123.r2.cloudflarestorage.com",
+      s3AccessKeyId: "r2-access-key",
+      s3SecretAccessKey: "r2-secret-key",
+    };
+
+    const ct1 = await encryptProviderCredentials(payload, secret);
+    const ct2 = await encryptProviderCredentials(payload, secret);
+
+    expect(ct1.startsWith("v1:")).toBe(true);
+    expect(ct1).not.toBe(ct2);
+    expect(ct1.includes("rp_live_secret_token_999")).toBe(false);
+
+    const opened = await decryptProviderCredentials(ct1, secret);
+    expect(opened).toEqual(payload);
+
+    await expect(
+      decryptProviderCredentials(ct1, "wrong-secret-key-32-bytes-long!!"),
+    ).rejects.toThrow();
+
+    const tampered = `${ct1.slice(0, -4)}AAAA`;
+    await expect(decryptProviderCredentials(tampered, secret)).rejects.toThrow();
+  });
+});
 
 describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () => {
   test("signs up user, creates organization, issues scoped ngpu_sk_ key, verifies key, and resolves deployment spec", async () => {
@@ -18,6 +56,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         db,
         auth,
         internalSharedSecret: "test-gateway-secret",
+        credentialsEncryptionSecret: "test-provider-encryption-secret!!",
       });
 
       // 1. Health check
@@ -38,7 +77,10 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         },
       );
       expect(signUpRes.status).toBe(200);
-      const signUpBody = (await signUpRes.json()) as { token: string; user: { id: string } };
+      const signUpBody = (await signUpRes.json()) as {
+        token: string;
+        user: { id: string };
+      };
       const bearerToken =
         signUpRes.headers.get("set-auth-token") ?? signUpBody.token;
       expect(bearerToken).toBeTruthy();
@@ -100,7 +142,128 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(depBody.provider.kind).toBe("aws-ec2");
       expect(depBody.provider.endpointUrl).toBe("https://127.0.0.1:9297");
 
-      // 6. Gateway records usage event
+      // 6. Register a RunPod cloud provider with encrypted API key + Cloudflare R2 storage override
+      const createProvRes = await app.request(
+        "http://localhost:3001/api/v1/providers",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "runpod-eu-r2",
+            name: "RunPod EU + Cloudflare R2",
+            kind: "runpod",
+            endpointUrl: "https://rest.runpod.io/v1",
+            region: "eu-ro-1",
+            credentials: {
+              apiKey: "rpa_super_secret_cloud_key",
+              s3EndpointUrl: "https://demo-acct.r2.cloudflarestorage.com",
+              s3Region: "auto",
+              s3AccessKeyId: "r2-key-id",
+              s3SecretAccessKey: "r2-secret",
+            },
+          }),
+        },
+      );
+      expect(createProvRes.status).toBe(201);
+
+      // Verify DB stores AES-256-GCM ciphertext at rest and never raw secret
+      const [rawDbRow] = await db
+        .select()
+        .from(computeProviders)
+        .where(eq(computeProviders.id, "runpod-eu-r2"));
+      expect(rawDbRow?.encryptedCredentials?.startsWith("v1:")).toBe(true);
+      expect(
+        rawDbRow?.encryptedCredentials?.includes("rpa_super_secret_cloud_key"),
+      ).toBe(false);
+
+      // Verify public GET /api/v1/providers redacts ciphertext & raw secrets
+      const listProvRes = await app.request(
+        "http://localhost:3001/api/v1/providers",
+      );
+      expect(listProvRes.status).toBe(200);
+      const listProvText = await listProvRes.text();
+      expect(listProvText.includes("rpa_super_secret_cloud_key")).toBe(false);
+      expect(listProvText.includes("encryptedCredentials")).toBe(false);
+      const listProvJson = JSON.parse(listProvText) as {
+        providers: Array<{ id: string; hasCredentials: boolean }>;
+      };
+      const foundRedacted = listProvJson.providers.find(
+        (p) => p.id === "runpod-eu-r2",
+      );
+      expect(foundRedacted?.hasCredentials).toBe(true);
+
+      // Register a cloud model + deployment targeting `runpod-eu-r2` and verify decrypted internal resolution
+      const createModelRes = await app.request(
+        "http://localhost:3001/api/v1/models",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "qwen3-coder-30b",
+            displayName: "Qwen3 Coder 30B A3B",
+            hfRepo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+            s3Uri: "s3://r2-weights/Qwen3-Coder-30B-A3B-Q4_K_M.gguf",
+            format: "gguf",
+            engine: "llama-server",
+            vramRequiredMb: 24576,
+          }),
+        },
+      );
+      expect(createModelRes.status).toBe(201);
+
+      const createDepRes = await app.request(
+        "http://localhost:3001/api/v1/deployments",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "dep-qwen3-30b-runpod",
+            modelId: "qwen3-coder-30b",
+            providerId: "runpod-eu-r2",
+            instanceType: "NVIDIA RTX A6000",
+            minReplicas: 0,
+            maxReplicas: 4,
+            idleTimeoutSec: 900,
+          }),
+        },
+      );
+      expect(createDepRes.status).toBe(201);
+
+      const internalCloudDepRes = await app.request(
+        "http://localhost:3001/internal/deployments/qwen3-coder-30b",
+        {
+          headers: { "x-internal-secret": "test-gateway-secret" },
+        },
+      );
+      expect(internalCloudDepRes.status).toBe(200);
+      const internalCloudDep = (await internalCloudDepRes.json()) as {
+        provider: {
+          kind: string;
+          s3EndpointUrl: string | null;
+          credentials: { apiKey?: string; s3AccessKeyId?: string } | null;
+        };
+      };
+      expect(internalCloudDep.provider.kind).toBe("runpod");
+      expect(internalCloudDep.provider.s3EndpointUrl).toBe(
+        "https://demo-acct.r2.cloudflarestorage.com",
+      );
+      expect(internalCloudDep.provider.credentials?.apiKey).toBe(
+        "rpa_super_secret_cloud_key",
+      );
+      expect(internalCloudDep.provider.credentials?.s3AccessKeyId).toBe(
+        "r2-key-id",
+      );
+
+      // 7. Gateway records usage event
       const usageRes = await app.request(
         "http://localhost:3001/internal/usage",
         {
