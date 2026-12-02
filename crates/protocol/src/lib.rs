@@ -17,7 +17,7 @@ pub enum EngineKind {
     MistralRs,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelEngineConfig {
     pub context_length: u32,
@@ -27,9 +27,30 @@ pub struct ModelEngineConfig {
     pub extra_args: Vec<String>,
 }
 
-/// Payload encoded as base64 JSON into EC2 `UserData` (or container env `WORKER_BOOTSTRAP_JSON`)
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderRuntimeCredentials {
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub aws_access_key_id: Option<String>,
+    #[serde(default)]
+    pub aws_secret_access_key: Option<String>,
+    #[serde(default)]
+    pub aws_session_token: Option<String>,
+    #[serde(default)]
+    pub s3_endpoint_url: Option<String>,
+    #[serde(default)]
+    pub s3_region: Option<String>,
+    #[serde(default)]
+    pub s3_access_key_id: Option<String>,
+    #[serde(default)]
+    pub s3_secret_access_key: Option<String>,
+}
+
+/// Payload encoded into EC2 `cloud-init` `UserData` (or container env `WORKER_BOOTSTRAP_JSON`)
 /// when a `ComputeProvider` boots an ephemeral GPU worker node.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerBootstrapPayload {
     pub deployment_id: String,
@@ -37,13 +58,19 @@ pub struct WorkerBootstrapPayload {
     pub s3_uri: String,
     pub s3_endpoint_url: Option<String>,
     pub s3_region: String,
+    #[serde(default)]
+    pub s3_access_key_id: Option<String>,
+    #[serde(default)]
+    pub s3_secret_access_key: Option<String>,
     pub engine: EngineKind,
     pub engine_config: ModelEngineConfig,
     pub gateway_control_url: String,
     pub join_token: String,
+    #[serde(default)]
+    pub cluster_token: Option<String>,
 }
 
-/// Sent by `node-agent` to `gateway` internal control port once weights are loaded and the
+/// Sent by `node-agent` to `gateway` control plane once weights are loaded and the
 /// local inference engine (`llama-server` / `mistral.rs`) passes `/health`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -113,4 +140,8 @@ pub struct ProviderRecord {
     pub kind: ProviderKind,
     pub endpoint_url: Option<String>,
     pub region: String,
+    #[serde(default)]
+    pub credentials: Option<ProviderRuntimeCredentials>,
+    #[serde(default)]
+    pub s3_endpoint_url: Option<String>,
 }

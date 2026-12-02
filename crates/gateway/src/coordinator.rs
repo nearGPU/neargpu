@@ -277,20 +277,29 @@ impl ScaleToZeroCoordinator {
             .await?;
 
         let join_token = Uuid::new_v4().to_string();
+        let provider_creds = topo.provider.credentials.as_ref();
         let s3_endpoint = std::env::var("S3_ENDPOINT_URL")
             .ok()
+            .or_else(|| topo.provider.s3_endpoint_url.clone())
+            .or_else(|| provider_creds.and_then(|c| c.s3_endpoint_url.clone()))
             .or_else(|| topo.provider.endpoint_url.clone());
+        let s3_region = provider_creds
+            .and_then(|c| c.s3_region.clone())
+            .unwrap_or_else(|| topo.provider.region.clone());
 
         let bootstrap = WorkerBootstrapPayload {
             deployment_id: topo.deployment.id.clone(),
             model_id: topo.model.id.clone(),
             s3_uri: topo.model.s3_uri.clone(),
             s3_endpoint_url: s3_endpoint,
-            s3_region: topo.provider.region.clone(),
+            s3_region,
+            s3_access_key_id: provider_creds.and_then(|c| c.s3_access_key_id.clone()),
+            s3_secret_access_key: provider_creds.and_then(|c| c.s3_secret_access_key.clone()),
             engine: topo.model.engine.clone(),
             engine_config: topo.model.engine_config.clone(),
             gateway_control_url: self.gateway_control_url.clone(),
             join_token: join_token.clone(),
+            cluster_token: None,
         };
 
         let idle_override = std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")

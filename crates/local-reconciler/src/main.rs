@@ -2,7 +2,10 @@ use anyhow::{Context, Result};
 use aws_sdk_ec2::types::InstanceAttributeName;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use neargpu_protocol::WorkerBootstrapPayload;
-use neargpu_provisioner::aws_client::{AwsEndpointOptions, build_ec2_client};
+use neargpu_provisioner::{
+    aws_client::{AwsEndpointOptions, build_ec2_client},
+    aws_ec2::decode_bootstrap_from_user_data_bytes,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -193,7 +196,7 @@ async fn resolve_bootstrap(
     {
         if let Some(b64) = attr.user_data().and_then(|u| u.value()) {
             if let Ok(bytes) = BASE64.decode(b64) {
-                if let Ok(payload) = serde_json::from_slice::<WorkerBootstrapPayload>(&bytes) {
+                if let Ok(payload) = decode_bootstrap_from_user_data_bytes(&bytes) {
                     return Ok(payload);
                 }
             }

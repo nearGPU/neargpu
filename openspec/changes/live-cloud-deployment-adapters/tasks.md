@@ -7,7 +7,7 @@
 
 ## 2. Protocol & Multi-Provider Cloud Orchestration
 
-- [ ] 2.1 Extend `crates/protocol` with runtime provider/S3 credentials and `cluster_token`, add dedicated `RunPodProvider` (`crates/provisioner/src/runpod.rs`), wire per-provider credentials across all drivers, emit dual-compatible bash `cloud-init` `UserData` in `AwsEc2Provider` and `crates/local-reconciler`, and verify unit tests pass via `cargo test --workspace --offline`
+- [x] 2.1 Extend `crates/protocol` with runtime provider/S3 credentials and `cluster_token`, add dedicated `RunPodProvider` (`crates/provisioner/src/runpod.rs`), wire per-provider credentials across all drivers, emit dual-compatible bash `cloud-init` `UserData` in `AwsEc2Provider` and `crates/local-reconciler`, and verify unit tests pass via `cargo test --workspace --offline`
 
 ## 3. Authenticated Remote Worker Control Plane
 

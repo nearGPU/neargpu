@@ -5,6 +5,7 @@ use aws_smithy_http_client::{
     Builder as HttpClientBuilder,
     tls::{self, rustls_provider::CryptoMode},
 };
+use neargpu_protocol::ProviderRuntimeCredentials;
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -23,6 +24,13 @@ impl AwsEndpointOptions {
 }
 
 pub async fn build_aws_sdk_config(opts: &AwsEndpointOptions) -> Result<SdkConfig> {
+    build_aws_sdk_config_with_credentials(opts, None).await
+}
+
+pub async fn build_aws_sdk_config_with_credentials(
+    opts: &AwsEndpointOptions,
+    runtime_creds: Option<&ProviderRuntimeCredentials>,
+) -> Result<SdkConfig> {
     let ca_path = opts
         .ca_bundle_path
         .clone()
@@ -61,9 +69,33 @@ pub async fn build_aws_sdk_config(opts: &AwsEndpointOptions) -> Result<SdkConfig
         }
     }
 
-    // When targeting `aws/aws-emulator` or a local S3/EC2 endpoint without ambient AWS creds,
-    // use deterministic local emulator credentials unless overridden by env.
-    if opts.is_local_emulator() && std::env::var("AWS_ACCESS_KEY_ID").is_err() {
+    // 1. Prefer explicit decrypted per-provider AWS/S3 credentials if supplied
+    let explicit_aws = runtime_creds.and_then(|rc| {
+        match (&rc.aws_access_key_id, &rc.aws_secret_access_key) {
+            (Some(k), Some(s)) => Some(Credentials::new(
+                k.clone(),
+                s.clone(),
+                rc.aws_session_token.clone(),
+                None,
+                "provider-runtime-aws",
+            )),
+            _ => match (&rc.s3_access_key_id, &rc.s3_secret_access_key) {
+                (Some(k), Some(s)) => Some(Credentials::new(
+                    k.clone(),
+                    s.clone(),
+                    None,
+                    None,
+                    "provider-runtime-s3",
+                )),
+                _ => None,
+            },
+        }
+    });
+
+    if let Some(creds) = explicit_aws {
+        loader = loader.credentials_provider(creds);
+    } else if opts.is_local_emulator() && std::env::var("AWS_ACCESS_KEY_ID").is_err() {
+        // 2. Fallback to `aws/aws-emulator` local credentials when targeting localhost
         let creds = build_emulator_or_fallback_credentials();
         loader = loader.credentials_provider(creds);
     }
@@ -72,7 +104,6 @@ pub async fn build_aws_sdk_config(opts: &AwsEndpointOptions) -> Result<SdkConfig
 }
 
 fn build_emulator_or_fallback_credentials() -> Credentials {
-    // Check if aws-emulator generated `.data/aws-emulator/9297/emulator_credentials`
     let creds_file = Path::new(".data/aws-emulator/9297/emulator_credentials");
     if let Ok(raw) = std::fs::read_to_string(creds_file) {
         let mut key_id = None;
@@ -92,11 +123,24 @@ fn build_emulator_or_fallback_credentials() -> Credentials {
             return Credentials::new(k, s, token, None, "aws-emulator-file");
         }
     }
-    Credentials::new("AKIAEMULATORLOCAL000", "emulator-local-secret-key", None, None, "emulator-fallback")
+    Credentials::new(
+        "AKIAEMULATORLOCAL000",
+        "emulator-local-secret-key",
+        None,
+        None,
+        "emulator-fallback",
+    )
 }
 
 pub async fn build_s3_client(opts: &AwsEndpointOptions) -> Result<aws_sdk_s3::Client> {
-    let sdk_cfg = build_aws_sdk_config(opts).await?;
+    build_s3_client_with_credentials(opts, None).await
+}
+
+pub async fn build_s3_client_with_credentials(
+    opts: &AwsEndpointOptions,
+    runtime_creds: Option<&ProviderRuntimeCredentials>,
+) -> Result<aws_sdk_s3::Client> {
+    let sdk_cfg = build_aws_sdk_config_with_credentials(opts, runtime_creds).await?;
     let s3_cfg = aws_sdk_s3::config::Builder::from(&sdk_cfg)
         .force_path_style(true)
         .request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired)
@@ -106,6 +150,13 @@ pub async fn build_s3_client(opts: &AwsEndpointOptions) -> Result<aws_sdk_s3::Cl
 }
 
 pub async fn build_ec2_client(opts: &AwsEndpointOptions) -> Result<aws_sdk_ec2::Client> {
-    let sdk_cfg = build_aws_sdk_config(opts).await?;
+    build_ec2_client_with_credentials(opts, None).await
+}
+
+pub async fn build_ec2_client_with_credentials(
+    opts: &AwsEndpointOptions,
+    runtime_creds: Option<&ProviderRuntimeCredentials>,
+) -> Result<aws_sdk_ec2::Client> {
+    let sdk_cfg = build_aws_sdk_config_with_credentials(opts, runtime_creds).await?;
     Ok(aws_sdk_ec2::Client::new(&sdk_cfg))
 }
