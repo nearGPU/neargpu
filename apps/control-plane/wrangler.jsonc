@@ -1,0 +1,15 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "neargpu-control-plane",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true
+  }
+  // Configure secrets via `wrangler secret put`:
+  // - DATABASE_URL (Neon Serverless Postgres connection string)
+  // - BETTER_AUTH_SECRET
+  // - INTERNAL_CONTROL_SECRET
+  // - PROVIDER_CREDENTIALS_KEY
+}

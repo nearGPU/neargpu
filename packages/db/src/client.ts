@@ -16,10 +16,9 @@ export interface CreateDbOptions {
 }
 
 export function createDatabase(options: CreateDbOptions = {}) {
-  const url =
-    options.databaseUrl ??
-    process.env.DATABASE_URL ??
-    "memory://";
+  const envUrl =
+    typeof process !== "undefined" ? process.env.DATABASE_URL : undefined;
+  const url = options.databaseUrl ?? envUrl ?? "memory://";
 
   if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
     const sql = neon(url);

@@ -17,9 +17,9 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function base64ToBytes(b64: string): Uint8Array {
+function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
   const binary = atob(b64);
-  const out = new Uint8Array(binary.length);
+  const out = new Uint8Array(new ArrayBuffer(binary.length));
   for (let i = 0; i < binary.length; i++) {
     out[i] = binary.charCodeAt(i);
   }
@@ -28,7 +28,7 @@ function base64ToBytes(b64: string): Uint8Array {
 
 async function deriveAesGcmKey(
   secret: string,
-  usage: KeyUsage[],
+  usage: Array<"encrypt" | "decrypt">,
 ): Promise<CryptoKey> {
   const raw = new TextEncoder().encode(secret);
   const hash = await crypto.subtle.digest("SHA-256", raw);
@@ -66,9 +66,9 @@ export async function decryptProviderCredentials(
   const ciphertext = base64ToBytes(parts[2]!);
   const key = await deriveAesGcmKey(secret, ["decrypt"]);
   const decrypted = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv as BufferSource },
+    { name: "AES-GCM", iv },
     key,
-    ciphertext as BufferSource,
+    ciphertext,
   );
   const json = new TextDecoder().decode(decrypted);
   return JSON.parse(json) as ProviderRuntimeCredentials;

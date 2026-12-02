@@ -11,14 +11,16 @@ export interface AuthConfigOptions {
 }
 
 export function createAuth(db: AppDatabase, options: AuthConfigOptions = {}) {
+  const envSecret =
+    typeof process !== "undefined" ? process.env.BETTER_AUTH_SECRET : undefined;
+  const envBaseUrl =
+    typeof process !== "undefined" ? process.env.BETTER_AUTH_URL : undefined;
   const secret =
     options.secret ??
-    process.env.BETTER_AUTH_SECRET ??
+    envSecret ??
     "dev-only-neargpu-control-secret-min-32-chars!!";
   const baseURL =
-    options.baseURL ??
-    process.env.BETTER_AUTH_URL ??
-    "http://127.0.0.1:3001";
+    options.baseURL ?? envBaseUrl ?? "http://127.0.0.1:3001";
 
   return betterAuth({
     appName: "nearGPU Control Plane",

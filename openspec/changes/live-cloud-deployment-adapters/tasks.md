@@ -3,7 +3,7 @@
 ## 1. Control Plane Cloud Hosting & Encrypted Provider Credentials
 
 - [x] 1.1 Implement WebCrypto AES-256-GCM credential encryption (`apps/control-plane/src/crypto.ts`), add `POST /api/v1/providers` and `POST /api/v1/deployments` with redacted public responses and decrypted runtime credentials on `GET /internal/deployments/:modelId`, and verify new encryption and route tests pass via `bun test`
-- [ ] 1.2 Add Vercel Fluid Compute (`apps/control-plane/src/index.ts`, `apps/control-plane/vercel.ts`) and Cloudflare Workers (`apps/control-plane/src/worker.ts`, `apps/control-plane/wrangler.jsonc`) hosting entrypoints with per-request `env` binding unit tests, and verify `bun test` and `bun run typecheck` pass
+- [x] 1.2 Add Vercel Fluid Compute (`apps/control-plane/src/index.ts`, `apps/control-plane/vercel.ts`) and Cloudflare Workers (`apps/control-plane/src/worker.ts`, `apps/control-plane/wrangler.jsonc`) hosting entrypoints with per-request `env` binding unit tests, and verify `bun test` and `bun run typecheck` pass
 
 ## 2. Protocol & Multi-Provider Cloud Orchestration
 
