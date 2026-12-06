@@ -127,7 +127,7 @@ async fn proxy_inference_request(
         }
     };
 
-    let payload: Value = match serde_json::from_slice(&body_bytes) {
+    let mut payload: Value = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {err}")),
     };
@@ -150,6 +150,7 @@ async fn proxy_inference_request(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let prefix_hash = compute_prefix_hash(&payload);
+    let upstream_body = prepare_upstream_body(body_bytes, &mut payload, upstream_path, is_streaming);
     let is_warm = state.coordinator.has_warm_worker(&model_id).await;
 
     // Streaming requests hitting a scaled-to-zero deployment immediately open an SSE stream
@@ -201,18 +202,23 @@ async fn proxy_inference_request(
                 .http
                 .post(&upstream_url)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(body_bytes);
+                .body(upstream_body);
 
             if let Some(anth_ver) = headers.get("anthropic-version") {
                 req_builder = req_builder.header("anthropic-version", anth_ver);
             }
 
+            let mut sse_observer = SseUsageObserver::new();
             match req_builder.send().await {
                 Ok(up_resp) => {
                     let mut byte_stream = up_resp.bytes_stream();
                     while let Some(chunk_res) = byte_stream.next().await {
                         match chunk_res {
                             Ok(chunk) => {
+                                sse_observer.observe_chunk(
+                                    &chunk,
+                                    request_start.elapsed().as_millis() as u64,
+                                );
                                 if tx.send(Ok(chunk)).await.is_err() {
                                     break;
                                 }
@@ -232,6 +238,7 @@ async fn proxy_inference_request(
                     let _ = tx.send(Ok(Bytes::from(err_evt))).await;
                 }
             }
+            sse_observer.finish(request_start.elapsed().as_millis() as u64);
 
             record_usage_async(
                 &state_bg,
@@ -239,8 +246,9 @@ async fn proxy_inference_request(
                 lease.worker.deployment_id.clone(),
                 model_id.clone(),
                 lease.worker.worker_id.clone(),
-                0,
-                0,
+                sse_observer.prompt_tokens,
+                sse_observer.completion_tokens,
+                sse_observer.ttft_ms.unwrap_or(0),
                 cold_start_ms,
                 request_start.elapsed().as_millis() as u64,
             );
@@ -269,7 +277,7 @@ async fn proxy_inference_request(
         .http
         .post(&upstream_url)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(body_bytes);
+        .body(upstream_body);
 
     if let Some(anth_ver) = headers.get("anthropic-version") {
         req_builder = req_builder.header("anthropic-version", anth_ver);
@@ -294,9 +302,14 @@ async fn proxy_inference_request(
         let key_id = caller.key_id;
 
         tokio::spawn(async move {
+            let mut sse_observer = SseUsageObserver::new();
             let mut byte_stream = up_resp.bytes_stream();
             while let Some(chunk_res) = byte_stream.next().await {
                 if let Ok(chunk) = chunk_res {
+                    sse_observer.observe_chunk(
+                        &chunk,
+                        request_start.elapsed().as_millis() as u64,
+                    );
                     if tx.send(Ok(chunk)).await.is_err() {
                         break;
                     }
@@ -304,14 +317,17 @@ async fn proxy_inference_request(
                     break;
                 }
             }
+            sse_observer.finish(request_start.elapsed().as_millis() as u64);
+
             record_usage_async(
                 &state_bg,
                 key_id,
                 lease.worker.deployment_id.clone(),
                 model_id.clone(),
                 lease.worker.worker_id.clone(),
-                0,
-                0,
+                sse_observer.prompt_tokens,
+                sse_observer.completion_tokens,
+                sse_observer.ttft_ms.unwrap_or(0),
                 cold_start_ms,
                 request_start.elapsed().as_millis() as u64,
             );
@@ -349,6 +365,7 @@ async fn proxy_inference_request(
         })
         .unwrap_or((0, 0));
 
+    let total_latency_ms = request_start.elapsed().as_millis() as u64;
     info!(
         model = %model_id,
         worker = %lease.worker.worker_id,
@@ -366,8 +383,9 @@ async fn proxy_inference_request(
         lease.worker.worker_id.clone(),
         prompt_tokens,
         completion_tokens,
+        total_latency_ms.max(1),
         cold_start_ms,
-        request_start.elapsed().as_millis() as u64,
+        total_latency_ms,
     );
     drop(lease);
 
@@ -376,6 +394,193 @@ async fn proxy_inference_request(
         .header(header::CONTENT_TYPE, content_type)
         .body(Body::from(resp_bytes))
         .unwrap()
+}
+
+pub fn prepare_upstream_body(
+    raw_bytes: Bytes,
+    payload: &mut Value,
+    upstream_path: &str,
+    is_streaming: bool,
+) -> Bytes {
+    if !is_streaming || upstream_path != "/v1/chat/completions" {
+        return raw_bytes;
+    }
+
+    let Some(root_obj) = payload.as_object_mut() else {
+        return raw_bytes;
+    };
+
+    let mut mutated = false;
+    match root_obj.get_mut("stream_options") {
+        None | Some(Value::Null) => {
+            root_obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
+            mutated = true;
+        }
+        Some(Value::Object(opts)) if !opts.contains_key("include_usage") => {
+            opts.insert("include_usage".to_string(), Value::Bool(true));
+            mutated = true;
+        }
+        _ => {}
+    }
+
+    if mutated {
+        serde_json::to_vec(payload)
+            .map(Bytes::from)
+            .unwrap_or(raw_bytes)
+    } else {
+        raw_bytes
+    }
+}
+
+/// Non-buffering line-oriented SSE observer extracting token usage and TTFT
+/// across OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` streams.
+#[derive(Debug, Default)]
+pub struct SseUsageObserver {
+    line_buf: Vec<u8>,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub ttft_ms: Option<u64>,
+}
+
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+
+impl SseUsageObserver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe_chunk(&mut self, chunk: &[u8], elapsed_ms: u64) {
+        self.line_buf.extend_from_slice(chunk);
+        if self.line_buf.len() > MAX_SSE_LINE_BYTES && !self.line_buf.contains(&b'\n') {
+            self.line_buf.clear();
+            return;
+        }
+
+        while let Some(nl) = self.line_buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.line_buf.drain(..=nl).collect();
+            self.inspect_line(&line, elapsed_ms);
+        }
+    }
+
+    pub fn finish(&mut self, elapsed_ms: u64) {
+        if !self.line_buf.is_empty() {
+            let trailing = std::mem::take(&mut self.line_buf);
+            self.inspect_line(&trailing, elapsed_ms);
+        }
+    }
+
+    fn inspect_line(&mut self, raw_line: &[u8], elapsed_ms: u64) {
+        let Ok(text) = std::str::from_utf8(raw_line) else {
+            return;
+        };
+        let trimmed = text.trim();
+        let Some(rest) = trimmed.strip_prefix("data:") else {
+            return;
+        };
+        let data_str = rest.trim();
+        if data_str.is_empty() || data_str == "[DONE]" {
+            return;
+        }
+
+        let Ok(v) = serde_json::from_str::<Value>(data_str) else {
+            return;
+        };
+
+        if self.ttft_ms.is_none() && Self::event_carries_token_or_tool_delta(&v) {
+            self.ttft_ms = Some(elapsed_ms.max(1));
+        }
+
+        // OpenAI `/v1/chat/completions` usage block (`stream_options.include_usage`)
+        if let Some(pt) = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64) {
+            self.prompt_tokens = pt as u32;
+        }
+        if let Some(ct) = v.pointer("/usage/completion_tokens").and_then(Value::as_u64) {
+            self.completion_tokens = ct as u32;
+        }
+
+        // Anthropic `/v1/messages` usage blocks (`message_start` and `message_delta`)
+        if let Some(it) = v
+            .pointer("/message/usage/input_tokens")
+            .or_else(|| v.pointer("/usage/input_tokens"))
+            .and_then(Value::as_u64)
+        {
+            if it > 0 || self.prompt_tokens == 0 {
+                self.prompt_tokens = it as u32;
+            }
+        }
+        if let Some(ot) = v
+            .pointer("/usage/output_tokens")
+            .or_else(|| v.pointer("/message/usage/output_tokens"))
+            .and_then(Value::as_u64)
+        {
+            if ot > 0 || self.completion_tokens == 0 {
+                self.completion_tokens = ot as u32;
+            }
+        }
+    }
+
+    fn event_carries_token_or_tool_delta(v: &Value) -> bool {
+        // OpenAI choices[].delta
+        if let Some(choices) = v.get("choices").and_then(Value::as_array) {
+            for choice in choices {
+                if let Some(delta) = choice.get("delta") {
+                    if delta
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        return true;
+                    }
+                    if delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        return true;
+                    }
+                    if delta
+                        .get("tool_calls")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Anthropic `/v1/messages` events
+        match v.get("type").and_then(Value::as_str) {
+            Some("content_block_delta") => {
+                if let Some(delta) = v.get("delta") {
+                    if delta
+                        .get("text")
+                        .or_else(|| delta.get("thinking"))
+                        .or_else(|| delta.get("partial_json"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        return true;
+                    }
+                }
+            }
+            Some("content_block_start") => {
+                if v.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use") {
+                    return true;
+                }
+                if v.pointer("/content_block/text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,6 +592,7 @@ fn record_usage_async(
     worker_id: String,
     prompt_tokens: u32,
     completion_tokens: u32,
+    ttft_ms: u64,
     cold_start_ms: u64,
     total_latency_ms: u64,
 ) {
@@ -404,10 +610,251 @@ fn record_usage_async(
                 "workerId": worker_id,
                 "promptTokens": prompt_tokens,
                 "completionTokens": completion_tokens,
+                "ttftMs": ttft_ms,
                 "coldStartMs": cold_start_ms,
                 "totalLatencyMs": total_latency_ms,
             }))
             .send()
             .await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::post};
+    use neargpu_protocol::{
+        EngineKind, ModelEngineConfig, NodeRegistrationRequest, WorkerBootstrapPayload,
+    };
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    #[test]
+    fn injects_include_usage_only_for_openai_streaming_requests() {
+        let raw = Bytes::from_static(br#"{"model":"qwen-coder","stream":true,"messages":[]}"#);
+        let mut parsed: Value = serde_json::from_slice(&raw).unwrap();
+        let out = prepare_upstream_body(raw, &mut parsed, "/v1/chat/completions", true);
+        let updated: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            updated.pointer("/stream_options/include_usage"),
+            Some(&Value::Bool(true))
+        );
+
+        // Anthropic /v1/messages stays untouched
+        let anth_raw = Bytes::from_static(br#"{"model":"qwen-coder","stream":true,"messages":[]}"#);
+        let mut anth_parsed: Value = serde_json::from_slice(&anth_raw).unwrap();
+        let anth_out =
+            prepare_upstream_body(anth_raw.clone(), &mut anth_parsed, "/v1/messages", true);
+        assert_eq!(anth_out, anth_raw);
+    }
+
+    #[test]
+    fn sse_observer_parses_split_chunk_openai_stream_and_ttft() {
+        let mut obs = SseUsageObserver::new();
+        // Chunk 1: comment + initial empty role delta (must NOT trigger TTFT) + partial next line
+        obs.observe_chunk(
+            b": keepalive\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\ndata: {\"choi",
+            40,
+        );
+        assert_eq!(obs.ttft_ms, None);
+
+        // Chunk 2: completes tool_calls delta (triggers TTFT at 115ms) + partial usage line
+        obs.observe_chunk(
+            b"ces\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"read_file\"}}]}}]}\n\ndata: {\"choices\":[],\"usa",
+            115,
+        );
+        assert_eq!(obs.ttft_ms, Some(115));
+
+        // Chunk 3: completes usage line + [DONE] without trailing newline
+        obs.observe_chunk(
+            b"ge\":{\"prompt_tokens\":384,\"completion_tokens\":47}}\n\ndata: [DONE]",
+            290,
+        );
+        obs.finish(295);
+
+        assert_eq!(obs.prompt_tokens, 384);
+        assert_eq!(obs.completion_tokens, 47);
+        assert_eq!(obs.ttft_ms, Some(115));
+    }
+
+    #[test]
+    fn sse_observer_parses_split_chunk_anthropic_messages_stream() {
+        let mut obs = SseUsageObserver::new();
+        obs.observe_chunk(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":612,\"out",
+            25,
+        );
+        obs.observe_chunk(
+            b"put_tokens\":1}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+            88,
+        );
+        assert_eq!(obs.prompt_tokens, 612);
+        assert_eq!(obs.ttft_ms, Some(88));
+
+        obs.observe_chunk(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":95}}",
+            210,
+        );
+        obs.finish(212);
+
+        assert_eq!(obs.prompt_tokens, 612);
+        assert_eq!(obs.completion_tokens, 95);
+        assert_eq!(obs.ttft_ms, Some(88));
+    }
+
+    #[tokio::test]
+    async fn proxy_injects_include_usage_and_posts_streamed_metrics_to_control_plane() {
+        let (usage_tx, usage_rx) = oneshot::channel::<Value>();
+        let usage_tx = Arc::new(tokio::sync::Mutex::new(Some(usage_tx)));
+
+        // Mock Control Plane: /internal/verify-key + /internal/usage
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let usage_tx_cp = Arc::clone(&usage_tx);
+        let cp_app = Router::new()
+            .route(
+                "/internal/verify-key",
+                post(|| async {
+                    Json(json!({
+                        "valid": true,
+                        "keyId": "key-stream-test",
+                        "allowedModels": ["qwen-coder"]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/usage",
+                post(move |Json(body): Json<Value>| {
+                    let tx_holder = Arc::clone(&usage_tx_cp);
+                    async move {
+                        if let Some(tx) = tx_holder.lock().await.take() {
+                            let _ = tx.send(body);
+                        }
+                        (StatusCode::CREATED, Json(json!({ "id": "u-1" })))
+                    }
+                }),
+            );
+        let cp_srv = tokio::spawn(async move {
+            let _ = axum::serve(cp_listener, cp_app).await;
+        });
+
+        // Mock upstream llama-server verifying `include_usage: true` was injected
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(req): Json<Value>| async move {
+                assert_eq!(
+                    req.pointer("/stream_options/include_usage"),
+                    Some(&Value::Bool(true))
+                );
+                let sse_body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"PONG\"}}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":77,\"completion_tokens\":12}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse_body))
+                    .unwrap()
+            }),
+        );
+        let up_srv = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let cp_url = format!("http://{cp_addr}");
+        let coord = ScaleToZeroCoordinator::new(
+            cp_url.clone(),
+            "sec".to_string(),
+            "http://127.0.0.1:8081".to_string(),
+            None,
+        );
+        coord.seed_pending_join_for_test(
+            "join-1".to_string(),
+            WorkerBootstrapPayload {
+                deployment_id: "dep-1".to_string(),
+                model_id: "qwen-coder".to_string(),
+                s3_uri: "s3://w/m.gguf".to_string(),
+                s3_endpoint_url: None,
+                s3_region: "us-east-1".to_string(),
+                s3_access_key_id: None,
+                s3_secret_access_key: None,
+                engine: EngineKind::LlamaServer,
+                engine_config: ModelEngineConfig {
+                    context_length: 8192,
+                    tool_call_grammar: true,
+                    cache_reuse_tokens: 256,
+                    extra_args: vec![],
+                },
+                gateway_control_url: "http://127.0.0.1:8081".to_string(),
+                join_token: "join-1".to_string(),
+                cluster_token: None,
+            },
+        );
+        assert!(
+            coord
+                .register_node(NodeRegistrationRequest {
+                    worker_id: "wrk-1".to_string(),
+                    provider_instance_id: "i-1".to_string(),
+                    deployment_id: "dep-1".to_string(),
+                    model_id: "qwen-coder".to_string(),
+                    inference_base_url: format!("http://{up_addr}"),
+                    join_token: "join-1".to_string(),
+                })
+                .await
+                .unwrap()
+        );
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_state = PublicGatewayState {
+            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
+            coordinator: coord,
+            http: reqwest::Client::new(),
+            control_plane_url: cp_url,
+            internal_secret: "sec".to_string(),
+        };
+        let gw_app = Router::new()
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .with_state(gw_state);
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_test_stream")
+            .json(&json!({
+                "model": "qwen-coder",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "Ping" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let text = resp.text().await.unwrap();
+        assert!(text.contains("PONG"));
+
+        let recorded = tokio::time::timeout(Duration::from_secs(3), usage_rx)
+            .await
+            .expect("timed out waiting for /internal/usage")
+            .unwrap();
+        assert_eq!(
+            recorded.get("apiKeyId").and_then(Value::as_str),
+            Some("key-stream-test")
+        );
+        assert_eq!(recorded.get("promptTokens").and_then(Value::as_u64), Some(77));
+        assert_eq!(
+            recorded.get("completionTokens").and_then(Value::as_u64),
+            Some(12)
+        );
+        assert!(recorded.get("ttftMs").and_then(Value::as_u64).unwrap_or(0) >= 1);
+
+        gw_srv.abort();
+        up_srv.abort();
+        cp_srv.abort();
+    }
 }

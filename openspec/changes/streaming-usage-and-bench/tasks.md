@@ -6,7 +6,7 @@
 
 ## 2. Gateway Streaming SSE Token & TTFT Telemetry
 
-- [ ] 2.1 Implement `SseUsageObserver` and conditional `stream_options.include_usage` injection for `/v1/chat/completions` and `/v1/messages` SSE streams in `crates/gateway/src/proxy.rs`, report `promptTokens`, `completionTokens`, and `ttftMs` to `/internal/usage`, and verify split-chunk OpenAI and Anthropic SSE unit tests pass via `cargo test --workspace --offline`
+- [x] 2.1 Implement `SseUsageObserver` and conditional `stream_options.include_usage` injection for `/v1/chat/completions` and `/v1/messages` SSE streams in `crates/gateway/src/proxy.rs`, report `promptTokens`, `completionTokens`, and `ttftMs` to `/internal/usage`, and verify split-chunk OpenAI and Anthropic SSE unit tests pass via `cargo test --workspace --offline`
 
 ## 3. Agentic Benchmark Runner (`packages/bench`)
 
