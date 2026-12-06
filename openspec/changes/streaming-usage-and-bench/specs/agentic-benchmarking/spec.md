@@ -1,0 +1,39 @@
+# Spec Delta
+
+## Purpose
+
+Provides an agentic benchmark runner that evaluates coding harnesses and Open-Weights model deployments across offline polyglot coding tasks and standardized SWE-bench datasets, producing `predictions.jsonl` artifacts and telemetry-attributed scorecards.
+
+## ADDED Requirements
+
+### Requirement: Pluggable Harness Execution Against Gateway
+The benchmark runner SHALL execute coding tasks through configurable harness adapters (`agent-loop`, `opencode`, `pi`, and `fx`) pointed at the inference gateway using an isolated temporary workspace and a dedicated scoped `ngpu_sk_` API key per run.
+
+#### Scenario: Running a task with the built-in tool loop or external CLI harness
+- **WHEN** an operator invokes the benchmark CLI specifying a target model ID and harness adapter (`agent-loop` or `opencode`)
+- **THEN** the runner SHALL materialize an isolated git repository at the task's base commit, run the harness against the gateway, and capture the resulting `git diff` as `model_patch`
+
+### Requirement: Offline Polyglot Coding Suite
+The benchmark runner SHALL ship a self-contained `local-polyglot` suite of TypeScript and Rust tasks that execute and grade 100% offline without external network requests.
+
+#### Scenario: Grading offline polyglot tasks end-to-end
+- **WHEN** the runner executes `--suite local-polyglot` against local `aws/aws-emulator` and a local GPU/CPU worker
+- **THEN** it SHALL apply each generated `model_patch` and task verification tests in a clean temporary copy, run `bun test` or `rustc --test`, and classify each task as `resolved` or categorized failure (`empty_patch`, `apply_failed`, `test_failed`, `timeout`, `harness_error`)
+
+### Requirement: SWE-bench Dataset Compatibility and Docker Evaluation
+The benchmark runner SHALL ingest SWE-bench JSONL datasets (`SWE-bench_Verified`, `SWE-bench_Lite`, `SWE-bench_Multilingual`) with `--limit` and `--instance` filters, emit standard `predictions.jsonl` records, and optionally verify `FAIL_TO_PASS` and `PASS_TO_PASS` tests inside isolated Docker containers.
+
+#### Scenario: Emitting SWE-bench predictions for a filtered dataset slice
+- **WHEN** the runner executes `--suite swebench --dataset <path> --limit 5`
+- **THEN** it SHALL evaluate at most 5 instances and write one `{ "instance_id", "model_name_or_path", "model_patch" }` JSON line per instance to `predictions.jsonl`
+
+#### Scenario: Grading a SWE-bench patch inside an offline container
+- **WHEN** `--docker-eval` is enabled for an instance with prebuilt evaluation image available locally
+- **THEN** the runner SHALL invoke `docker run --network none`, apply `model_patch` and `test_patch`, run the evaluation test command, and mark the instance `resolved` only when both `FAIL_TO_PASS` and `PASS_TO_PASS` checks succeed
+
+### Requirement: Telemetry-Attributed Benchmark Scorecards
+Upon completing a benchmark run, the runner SHALL query the control plane usage API for its run-scoped `apiKeyId` and write `scorecard.json` and `scorecard.md` summarizing `% Resolved`, failure taxonomy counts, total prompt/completion tokens, average `ttftMs`, and cold-start latency.
+
+#### Scenario: Joining benchmark task results with gateway streaming usage
+- **WHEN** a benchmark run finishes executing streamed harness turns
+- **THEN** `scorecard.json` and `scorecard.md` SHALL report non-zero `promptTokens` and `completionTokens` aggregated from the control plane usage ledger alongside `% Resolved`
