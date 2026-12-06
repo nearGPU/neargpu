@@ -10,6 +10,11 @@
   "scripts": {
     "control-plane:dev": "bun run --cwd apps/control-plane dev",
     "control-plane:start": "bun run --cwd apps/control-plane start",
+    "gateway:start": "cargo run --bin neargpu-gateway",
+    "reconciler:start": "cargo run --bin neargpu-local-reconciler",
+    "emulator:up": "docker compose -f infra/aws-emulator/docker-compose.yml up -d --build",
+    "emulator:down": "docker compose -f infra/aws-emulator/docker-compose.yml down",
+    "e2e:offline": "bun run scripts/e2e-offline.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

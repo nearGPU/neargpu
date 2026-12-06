@@ -1,0 +1,387 @@
+# API & Environment Reference
+
+This document specifies all HTTP endpoints and environment variables across the **Control Plane** (`apps/control-plane`), **Scale-to-Zero Gateway** (`crates/gateway`), **Worker Sidecar** (`crates/node-agent`), and **Local EC2 Reconciler** (`crates/local-reconciler`).
+
+---
+
+## 1. Control Plane API (`:3001` locally)
+
+The Control Plane manages operator authentication, scoped `ngpu_sk_...` API keys, AES-256-GCM encrypted provider credentials, model catalogs, scale-to-zero deployment topologies, and usage telemetry.
+
+### Authentication Modes
+
+- **Operator / Catalog Mutation Routes (`POST /api/v1/*`):** Require an authenticated Better Auth session via `Authorization: Bearer <SESSION_TOKEN>` or session cookie.
+- **Internal Gateway Routes (`/internal/*`):** Require `x-internal-secret: <INTERNAL_CONTROL_SECRET>` (returns `403 Forbidden` on mismatch).
+
+---
+
+### `GET /health`
+
+Health probe for container orchestrators and serverless runtimes.
+
+```json
+{
+  "status": "ok",
+  "service": "neargpu-control-plane"
+}
+```
+
+---
+
+### `GET | POST /api/auth/*`
+
+Mounted **Better Auth** endpoints (`bearer`, `organization`, and `deviceAuthorization` plugins enabled).
+
+**Sign up an operator & retrieve a Bearer session token:**
+
+```bash
+curl -i -X POST http://127.0.0.1:3001/api/auth/sign-up/email \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "Operator",
+    "email": "operator@example.com",
+    "password": "replace-with-strong-password"
+  }'
+```
+
+Use the `token` field from the JSON response (or the `set-auth-token` response header) as `Authorization: Bearer <SESSION_TOKEN>` for catalog mutations.
+
+**Sign in an existing operator:**
+
+```bash
+curl -X POST http://127.0.0.1:3001/api/auth/sign-in/email \
+  -H "Content-Type: application/json" \
+  -d '{
+    "email": "operator@example.com",
+    "password": "replace-with-strong-password"
+  }'
+```
+
+---
+
+### `POST /api/v1/keys`
+
+Issues a scoped `ngpu_sk_...` API key for coding harnesses and inference clients. Only the SHA-256 digest is persisted in PostgreSQL; the plaintext `key` is returned once (`201 Created`).
+
+**Request (`Authorization: Bearer <SESSION_TOKEN>`):**
+
+```json
+{
+  "name": "laptop-opencode",
+  "allowedModels": ["qwen-coder"],
+  "organizationId": "org_optional"
+}
+```
+
+*(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models.)*
+
+**Response (`201 Created`):**
+
+```json
+{
+  "id": "b15d907a-1a42-4c0c-9a91-82b5a2fd8a10",
+  "key": "ngpu_sk_a1b2c3d4...",
+  "prefix": "ngpu_sk_a1b2",
+  "name": "laptop-opencode",
+  "allowedModels": ["qwen-coder"]
+}
+```
+
+---
+
+### `GET /api/v1/providers`
+
+Lists registered compute providers with `encryptedCredentials` redacted (`hasCredentials: boolean`).
+
+```bash
+curl http://127.0.0.1:3001/api/v1/providers
+```
+
+```json
+{
+  "providers": [
+    {
+      "id": "runpod-prod",
+      "organizationId": null,
+      "name": "RunPod Secure Cloud",
+      "kind": "runpod",
+      "endpointUrl": "https://rest.runpod.io/v1",
+      "region": "global",
+      "enabled": true,
+      "createdAt": "2026-12-06T12:00:00.000Z",
+      "hasCredentials": true
+    }
+  ]
+}
+```
+
+---
+
+### `POST /api/v1/providers`
+
+Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentials at rest using WebCrypto **AES-256-GCM** (`PROVIDER_CREDENTIALS_KEY`).
+
+- Supported `kind` values: `"aws-ec2"`, `"akash"`, `"openstack"`, `"prime-intellect"`, `"runpod"`.
+
+**Request (`Authorization: Bearer <SESSION_TOKEN>`):**
+
+```json
+{
+  "id": "runpod-prod",
+  "name": "RunPod Secure Cloud",
+  "kind": "runpod",
+  "endpointUrl": "https://rest.runpod.io/v1",
+  "region": "global",
+  "enabled": true,
+  "credentials": {
+    "apiKey": "<PROVIDER_API_KEY>",
+    "awsAccessKeyId": "<OPTIONAL_EC2_KEY_ID>",
+    "awsSecretAccessKey": "<OPTIONAL_EC2_SECRET>",
+    "awsSessionToken": "<OPTIONAL_EC2_SESSION_TOKEN>",
+    "s3EndpointUrl": "https://<account>.r2.cloudflarestorage.com",
+    "s3Region": "auto",
+    "s3AccessKeyId": "<R2_OR_S3_READONLY_KEY_ID>",
+    "s3SecretAccessKey": "<R2_OR_S3_READONLY_SECRET>"
+  }
+}
+```
+
+**Response (`201 Created`):**
+
+```json
+{
+  "id": "runpod-prod",
+  "hasCredentials": true
+}
+```
+
+---
+
+### `GET /api/v1/models` & `POST /api/v1/models`
+
+Lists (`GET`) or registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) an Open-Weights model backed by S3/R2 sharded weights.
+
+- `format`: `"gguf"` (default) or `"safetensors"`
+- `engine`: `"llama-server"` (default) or `"mistral-rs"`
+
+**`POST /api/v1/models` Request:**
+
+```json
+{
+  "id": "qwen-coder",
+  "displayName": "Qwen3 4B Instruct",
+  "hfRepo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
+  "s3Uri": "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+  "format": "gguf",
+  "engine": "llama-server",
+  "vramRequiredMb": 3200,
+  "engineConfig": {
+    "contextLength": 32768,
+    "toolCallGrammar": true,
+    "cacheReuseTokens": 256,
+    "extraArgs": []
+  }
+}
+```
+
+**Response (`201 Created`):** `{"id": "qwen-coder"}`
+
+---
+
+### `GET /api/v1/deployments` & `POST /api/v1/deployments`
+
+Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) a scale-to-zero binding between a `modelId` and a `providerId`.
+
+**`POST /api/v1/deployments` Request:**
+
+```json
+{
+  "id": "dep-qwen-coder",
+  "modelId": "qwen-coder",
+  "providerId": "runpod-prod",
+  "instanceType": "NVIDIA RTX A6000",
+  "minReplicas": 0,
+  "maxReplicas": 2,
+  "idleTimeoutSec": 600
+}
+```
+
+**Response (`201 Created`):** `{"id": "dep-qwen-coder"}`
+
+---
+
+### `GET /api/v1/usage`
+
+Returns the 50 most recent inference telemetry events ordered newest-first (`promptTokens`, `completionTokens`, `coldStartMs`, `totalLatencyMs`, `workerId`, `deploymentId`, `modelId`).
+
+```bash
+curl http://127.0.0.1:3001/api/v1/usage
+```
+
+---
+
+### Internal Control Plane Endpoints (`x-internal-secret`)
+
+Used exclusively by the Rust Gateway:
+
+| Method & Path | Description |
+| :--- | :--- |
+| `POST /internal/verify-key` | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels }`. Cached in the Gateway for 60 seconds. |
+| `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider }` for `:modelId`, decrypting AES-256-GCM `provider.credentials` in memory for worker provisioning. |
+| `POST /internal/usage` | Records per-request token counts, `coldStartMs`, and `totalLatencyMs`. |
+
+---
+
+## 2. Rust Scale-to-Zero Gateway API (`:8080` public, `:8081` internal)
+
+### Client Authentication
+
+All `/v1/*` inference endpoints accept either header format so OpenAI-compatible and Anthropic-compatible clients work out of the box:
+
+- `Authorization: Bearer ngpu_sk_...`
+- `x-api-key: ngpu_sk_...`
+
+If the key's `allowedModels` list does not include the requested `model` (and is not `["*"]`), the Gateway returns `403 Forbidden`.
+
+---
+
+### `GET /health`
+
+Unauthenticated readiness check:
+
+```json
+{
+  "status": "ok",
+  "service": "neargpu-gateway"
+}
+```
+
+---
+
+### `GET /v1/models`
+
+Returns an OpenAI-compatible model list filtered to the models authorized for the caller's API key:
+
+```bash
+curl http://127.0.0.1:8080/v1/models \
+  -H "Authorization: Bearer ngpu_sk_local_dev_harness_key_0001"
+```
+
+---
+
+### `POST /v1/chat/completions`
+
+OpenAI Chat Completions endpoint supporting both JSON (`"stream": false`) and Server-Sent Events (`"stream": true`), structured tool definitions (`tools`), and sticky prefix-hash KV cache routing.
+
+**Cold-Start Behavior:**
+- **Streaming (`"stream": true`) while scaled to zero:** Immediately responds `200 OK` with `Content-Type: text/event-stream`, sends `: keepalive waking private gpu worker\n\n` followed by `: keepalive loading model weights\n\n` every `1.5s` while single-flight provisioning completes, then seamlessly pipes `data: {...}` token deltas from the worker.
+- **Non-streaming (`"stream": false`) while scaled to zero:** Holds the HTTP connection until the worker registers, executes the completion, records exact `prompt_tokens` and `completion_tokens`, and returns the JSON response.
+- **Concurrent requests during cold start:** Coalesced onto a single `Notify` wake barrier so only one GPU instance is spawned per cold burst.
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ngpu_sk_local_dev_harness_key_0001" \
+  -d '{
+    "model": "qwen-coder",
+    "stream": true,
+    "messages": [
+      {"role": "system", "content": "You are a concise systems engineer."},
+      {"role": "user", "content": "Explain prefix-hash KV cache affinity in two sentences."}
+    ]
+  }'
+```
+
+---
+
+### `POST /v1/messages` & `POST /v1/messages/count_tokens`
+
+Anthropic Messages wire-protocol endpoints proxied through the same scale-to-zero coordinator, cold-start SSE `: keepalive` framing, and sticky KV router (preserving any `anthropic-version` request header).
+
+```bash
+curl http://127.0.0.1:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: ngpu_sk_local_dev_harness_key_0001" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "qwen-coder",
+    "max_tokens": 256,
+    "messages": [{"role": "user", "content": "Reply with PONG."}]
+  }'
+```
+
+---
+
+### Worker Control Routes (`/internal/*` on `:8080` and `:8081`)
+
+Mounted on both the internal listener (`GATEWAY_INTERNAL_ADDR`) and public ingress (`GATEWAY_PUBLIC_ADDR`) so remote cloud GPU pods can register outbound over HTTPS without opening inbound firewall ports on workers.
+
+When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-cluster-token: <GATEWAY_CLUSTER_TOKEN>` (`401 Unauthorized` if missing or invalid, without consuming pending join tokens).
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /internal/bootstrap/{join_token}` | Looks up the `WorkerBootstrapPayload` for a pending instance (used by `local-reconciler` when emulated EC2 `DescribeInstanceAttribute` is unavailable). |
+| `POST /internal/nodes/register` | Consumes the one-time `join_token` and marks the GPU worker `READY` in the warm routing pool. Replaying a consumed `join_token` returns `401 Unauthorized`. |
+| `POST /internal/nodes/heartbeat` | Updates worker liveness (`every 5s` from `neargpu-node-agent`). |
+| `GET /internal/fleet` | Returns live warm workers (`workerId`, `providerInstanceId`, `modelId`, `inferenceBaseUrl`, `inFlight`, `idleMs`, `idleTimeoutSec`). |
+
+---
+
+## 3. Worker Sidecar CLI (`neargpu-node-agent`)
+
+1. **Seed local `.gguf` / `.safetensors` weights into S3 or Cloudflare R2 (concurrent 16 MiB shards + `.manifest.json`):**
+   ```bash
+   neargpu-node-agent seed-s3 <local_model_file> s3://<bucket>/<key>
+   ```
+2. **Worker daemon mode (invoked automatically inside GPU instances/containers):**
+   Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded weights into `WORKER_CACHE_DIR`, starts `llama-server` or `mistralrs` on an ephemeral localhost port, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
+
+---
+
+## 4. Environment Variables Reference
+
+### Control Plane (`apps/control-plane`)
+
+| Variable | Default (Dev) | Description |
+| :--- | :--- | :--- |
+| `DATABASE_URL` | `../../.data/pglite` (`memory://` on Fluid Compute) | `postgresql://...` (Neon Serverless) or filesystem path / `memory://` (PGlite). |
+| `CONTROL_PLANE_HOST` | `127.0.0.1` (`0.0.0.0` in container) | Bind address for standalone Bun server (`src/server.ts`). |
+| `CONTROL_PLANE_PORT` | `3001` | Listen port for standalone Bun server (`src/server.ts`). |
+| `BETTER_AUTH_SECRET` | Dev fallback | Secret used by Better Auth to sign sessions and tokens (`32+` chars in prod). |
+| `BETTER_AUTH_URL` | `http://127.0.0.1:3001` (or request origin) | Canonical public URL of the Control Plane. |
+| `PROVIDER_CREDENTIALS_KEY` | Falls back to `BETTER_AUTH_SECRET` | Secret used to derive the WebCrypto AES-256-GCM key encrypting provider/S3 credentials. |
+| `INTERNAL_CONTROL_SECRET` | `dev-internal-gateway-secret` | Shared secret verifying Gateway → Control Plane `/internal/*` requests. |
+| `AUTO_BOOTSTRAP_SCHEMA` | unset | Set to `"1"` on Vercel Fluid Compute or Cloudflare Workers to run idempotent DDL migrations on startup. |
+| `SEED_LOCAL_DEFAULTS` | enabled (`"0"` in container) | Set to `"0"` to skip seeding local `aws-emulator` catalog entries and dev API key. |
+| `BOOTSTRAP_DEV_API_KEY` | `ngpu_sk_local_dev_harness_key_0001` | Deterministic local harness key seeded when `SEED_LOCAL_DEFAULTS != "0"`. |
+| `DEFAULT_MODEL_S3_URI` | `s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | Default `s3Uri` seeded for `qwen-coder` in local mode. |
+| `DEFAULT_IDLE_TIMEOUT_SEC` | `600` | Default `idleTimeoutSec` seeded for `dep-qwen-coder-local`. |
+
+### Gateway & Provisioner (`crates/gateway`, `crates/provisioner`)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `GATEWAY_PUBLIC_ADDR` | `127.0.0.1:8080` | Bind address for public `/v1/*` and `/internal/*` ingress. |
+| `GATEWAY_INTERNAL_ADDR` | `127.0.0.1:8081` | Bind address for dedicated internal worker control listener. |
+| `CONTROL_PLANE_URL` | `http://127.0.0.1:3001` | Base URL of the Control Plane. |
+| `INTERNAL_CONTROL_SECRET` | `dev-internal-gateway-secret` | Shared secret sent in `x-internal-secret` to the Control Plane. |
+| `GATEWAY_PUBLIC_CONTROL_URL` | `http://<GATEWAY_INTERNAL_ADDR>` | Public/VPC URL injected into `WorkerBootstrapPayload` so remote GPU workers reach the Gateway. |
+| `GATEWAY_CLUSTER_TOKEN` | unset | Shared cluster secret enforced via `x-cluster-token` on `/internal/*` worker routes. |
+| `WORKER_CONTAINER_IMAGE` | `ghcr.io/neargpu/node-agent:latest` | Container image launched on cloud GPU providers. |
+| `S3_ENDPOINT_URL` | Provider's `s3EndpointUrl` / `AWS_ENDPOINT_URL` | Global fallback S3/R2 endpoint URL if not set on the provider's credentials. |
+| `IDLE_TIMEOUT_OVERRIDE_SEC` | unset | Overrides per-deployment `idleTimeoutSec` (used in fast scale-to-zero E2E tests). |
+| `AWS_ENDPOINT_URL` | unset | Custom AWS EC2/S3 endpoint (e.g., `https://127.0.0.1:9297` for `aws/aws-emulator`). |
+| `AWS_CA_BUNDLE` | Auto-detects `.data/aws-emulator/9297/ca.pem` | Custom PEM CA bundle path for self-signed S3/EC2 endpoints. |
+| `AWS_GPU_WORKER_AMI` | `ami-0deadbeef00000001` | AMI ID launched by `AwsEc2Provider` on real AWS EC2 GPU instances. |
+| `OS_GPU_IMAGE_ID` | `ubuntu-24.04-nvidia-cuda-node-agent` | Glance image ID/name booted by `OpenStackProvider`. |
+| `RUNPOD_API_KEY` / `AKASH_CONSOLE_API_KEY` / `OS_AUTH_TOKEN` / `PRIME_INTELLECT_API_KEY` | Provider DB record | Optional env fallbacks when encrypted credentials are omitted from the provider DB row. |
+
+### Worker Sidecar & Local Reconciler (`crates/node-agent`, `crates/local-reconciler`)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `WORKER_BOOTSTRAP_JSON` | *(required in daemon mode)* | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`. |
+| `WORKER_CACHE_DIR` | `.data/worker-cache` | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`. |
+| `LLAMA_SERVER_BIN` | `/opt/homebrew/bin/llama-server` or `llama-server` | Path to the `llama.cpp` server binary. |
+| `MISTRALRS_BIN` | `mistralrs` | Path to the `mistral.rs` binary when `engine = "mistral-rs"`. |
+| `NODE_AGENT_BIN` | `./target/debug/neargpu-node-agent` | Binary spawned by `neargpu-local-reconciler` for emulated EC2 instances. |

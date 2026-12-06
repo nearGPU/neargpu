@@ -1,0 +1,150 @@
+# Local Development & Offline Emulation Guide
+
+This guide walks through running the complete scale-to-zero private inference platform **100% offline** on macOS (Apple Silicon Metal) or Linux using **`aws/aws-emulator`**, **PGlite** (embedded PostgreSQL), and **`llama-server`**.
+
+---
+
+## Prerequisites
+
+- **Bun** (`>= 1.3`) and **`sfw`** (for vetted dependency installation)
+- **Rust toolchain** (`cargo` / `rustc` with `edition = "2024"`)
+- **Docker** (for the `aws/aws-emulator` container on `:9297`)
+- **`llama-server`** (`brew install llama.cpp` on macOS, or `LLAMA_SERVER_BIN` pointing to your binary)
+- Optional coding harnesses for interactive testing: **OpenCode** (`brew install opencode`), **Pi**, or **`fx`**
+
+---
+
+## 1. Install & Build
+
+```bash
+# Install TypeScript dependencies (vetted via bunfig.toml scanner + sfw)
+sfw bun install
+
+# Compile all Rust workspace binaries (gateway, provisioner, node-agent, local-reconciler)
+sfw cargo build --workspace
+```
+
+---
+
+## 2. Start `aws/aws-emulator` (Local S3 + EC2 on `:9297`)
+
+Start the official AWS API emulator container (configured with `EMULATOR_TELEMETRY=off`):
+
+```bash
+bun run emulator:up
+```
+
+On first boot, `aws/aws-emulator` writes ephemeral local TLS and SigV4 credentials into `.data/aws-emulator/9297/`:
+- `.data/aws-emulator/9297/ca.pem` — automatically trusted by `crates/provisioner`
+- `.data/aws-emulator/9297/emulator_credentials` — automatically loaded when `AWS_ENDPOINT_URL` targets `127.0.0.1` or `localhost`
+
+Check emulator health if needed:
+```bash
+curl --cacert .data/aws-emulator/9297/ca.pem https://127.0.0.1:9297/__admin/health
+```
+
+---
+
+## 3. Download Once & Seed Open-Weights Model into Emulated S3
+
+Download a tool-calling `.gguf` model once into `.data/models/`:
+
+```bash
+mkdir -p .data/models
+
+# Fast 4B model (~2.4 GB) — great for rapid cold-start & CI testing
+curl -fL -C - \
+  -o .data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+```
+
+*(On a 64 GB Apple Silicon Mac, `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` `Q4_K_M` (~18.5 GB MoE) is an ideal daily-driver coding model.)*
+
+Seed the model into `aws/aws-emulator` S3 (`s3://inference-weights/...`):
+
+```bash
+AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
+  ./target/debug/neargpu-node-agent seed-s3 \
+  .data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+```
+
+> **Note on `aws/aws-emulator`'s 1 GiB S3 Cap:** `aws/aws-emulator` holds S3 objects in RAM and returns `503 ServiceUnavailable` past ~992 MiB. When targeting localhost, `seed-s3` automatically uploads the first 16 shards (256 MiB) + `.manifest.json` into `aws/aws-emulator` S3 and spills remaining shards to `.data/s3-overflow/` so multi-GB models (4B–30B+) stream cleanly offline. Against Cloudflare R2 or AWS S3, 100% of shards upload directly to S3.
+
+---
+
+## 4. Run the Interactive Stack Locally (3 Terminals)
+
+### Terminal 1 — Control Plane (`:3001`, PGlite on disk)
+```bash
+bun run control-plane:start
+```
+By default in local mode (`SEED_LOCAL_DEFAULTS` enabled), the Control Plane:
+- Persists PostgreSQL state in `.data/pglite`
+- Registers the `local-aws-emulator` provider (`https://127.0.0.1:9297`), `qwen-coder` model, and `dep-qwen-coder-local` deployment (`minReplicas: 0`, `idleTimeoutSec: 600`)
+- Seeds a ready-to-use local development harness key: **`ngpu_sk_local_dev_harness_key_0001`** (override via `BOOTSTRAP_DEV_API_KEY`)
+
+### Terminal 2 — Rust Scale-to-Zero Gateway (`:8080` public, `:8081` internal)
+```bash
+AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
+S3_ENDPOINT_URL=https://127.0.0.1:9297 \
+GATEWAY_CLUSTER_TOKEN=local-dev-cluster-token \
+GATEWAY_PUBLIC_CONTROL_URL=http://127.0.0.1:8080 \
+  ./target/debug/neargpu-gateway
+```
+
+### Terminal 3 — Local EC2 Reconciler (Bridges Emulated EC2 → Local Metal GPU)
+```bash
+AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
+GATEWAY_CLUSTER_TOKEN=local-dev-cluster-token \
+  ./target/debug/neargpu-local-reconciler
+```
+
+---
+
+## 5. Send Your First Scale-from-Zero Request
+
+Initially, **zero `llama-server` processes are running** (`0 MB` GPU memory used):
+
+```bash
+curl -H "x-cluster-token: local-dev-cluster-token" http://127.0.0.1:8080/internal/fleet
+# -> {"workers":[]}
+```
+
+Now send a streaming chat completion (or start `NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode`):
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ngpu_sk_local_dev_harness_key_0001" \
+  -d '{
+    "model": "qwen-coder",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Write a hello world in Rust."}]
+  }'
+```
+
+What happens automatically:
+1. Gateway holds your SSE stream open, emitting `: keepalive` comment frames.
+2. `AwsEc2Provider` calls `ec2:RunInstances` on `aws/aws-emulator` (`:9297`) with a `#!/usr/bin/env bash` `cloud-init` payload.
+3. `neargpu-local-reconciler` detects the new EC2 instance, decodes `UserData`, and launches `neargpu-node-agent`.
+4. `neargpu-node-agent` verifies/streams weights from `aws/aws-emulator` S3 into `.data/worker-cache/`, boots `llama-server` on Metal, and registers outbound with the Gateway.
+5. Tokens stream back immediately; subsequent turns hit the warm KV cache in <100 ms; after `idleTimeoutSec` of inactivity, the Gateway calls `ec2:TerminateInstances` and frees GPU memory back to zero.
+
+---
+
+## 6. One-Command Automated Offline E2E Suite
+
+To verify the entire 8-stage lifecycle (including Better Auth sign-up, scoped `ngpu_sk_` key creation, `x-cluster-token` enforcement, OpenAI tool-calling cold start, warm sticky follow-up, live `opencode run`, and 12s idle scale-down to 0) in a single self-cleaning command:
+
+```bash
+bun run e2e:offline
+```
+
+---
+
+## Troubleshooting
+
+- **`seed-s3` fails with connection refused on `:9297`:** Ensure Docker is running and `bun run emulator:up` shows `neargpu-aws-emulator` healthy.
+- **`aws/aws-emulator` container restarted and TLS fails:** Restarting the container without `.data/aws-emulator` volume persistence regenerates `ca.pem` and `emulator_credentials`. Always start via `bun run emulator:up` so `.data/aws-emulator/9297/` stays mounted in the workspace.
+- **Replacing the default model locally:** Seed your new `.gguf` to `s3://inference-weights/<file>.gguf` and either set `DEFAULT_MODEL_S3_URI` before starting `control-plane` (with a fresh `.data/pglite` or `DATABASE_URL=memory://`) or register a new model and deployment via `POST /api/v1/models` and `POST /api/v1/deployments` (see [`docs/api-reference.md`](./api-reference.md)).

@@ -1,0 +1,194 @@
+# Coding Harness Integration Guide (`OpenCode`, `Pi`, `fx`)
+
+The Rust Scale-to-Zero Gateway exposes drop-in **OpenAI Chat Completions (`/v1/chat/completions`)** and **Anthropic Messages (`/v1/messages`)** endpoints designed specifically for interactive multi-turn coding harnesses:
+
+- **Cold-start immunity:** Streaming requests opened while `scale = 0` immediately receive `200 OK` SSE `: keepalive` frames while the GPU node boots and loads weights, preventing client socket timeouts.
+- **Sticky KV cache affinity:** `crates/gateway` hashes `model + system + tools + messages[0..2]` (`compute_prefix_hash`) and routes subsequent turns of the same coding session to the same warm `llama-server` slot (`--cache-reuse`).
+- **Grammar-constrained tool calls:** `llama-server` launches with `--jinja` enabled (`toolCallGrammar: true`) so Open-Weights models (`Qwen3-Coder`, `Qwen3-Instruct`, `DeepSeek`, `GLM`) emit valid JSON tool invocations.
+
+---
+
+## Prerequisite: Obtain Your Scoped `ngpu_sk_...` Key
+
+- **Local Development (`bun run control-plane:start`):**
+  A ready-to-use key is automatically seeded:
+  ```bash
+  export NGPU_API_KEY="ngpu_sk_local_dev_harness_key_0001"
+  ```
+- **Production / Custom Deployments:**
+  Issue a key scoped to your deployed models via `POST /api/v1/keys` (see [`docs/cloud-deployment.md`](./cloud-deployment.md#6-register-cloud-gpu-providers-models--deployments)):
+  ```bash
+  export NGPU_API_KEY="ngpu_sk_<your-issued-key>"
+  ```
+
+In all examples below, replace `http://127.0.0.1:8080` with your deployed Gateway HTTPS URL (e.g., `https://gw.example.com`) when running against cloud GPUs.
+
+---
+
+## 1. OpenCode (`opencode`)
+
+This repository ships a ready-to-use [`opencode.json`](../opencode.json) at the project root using `@ai-sdk/openai-compatible`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "neargpu/qwen-coder",
+  "provider": {
+    "neargpu": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "nearGPU",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "{env:NGPU_API_KEY}"
+      },
+      "models": {
+        "qwen-coder": {
+          "name": "Qwen3 4B Instruct (Local Metal / Scale-to-Zero)",
+          "tool_call": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+### Usage
+
+To use this provider across **all** repositories on your machine, copy the `"provider"` block into `~/.config/opencode/opencode.json`.
+
+Run interactively or one-shot:
+
+```bash
+export NGPU_API_KEY="ngpu_sk_local_dev_harness_key_0001"
+
+# Interactive TUI session (wakes GPU on first prompt if scaled to zero)
+opencode
+
+# Non-interactive single task
+opencode run -m neargpu/qwen-coder "Summarize crates/gateway/src/coordinator.rs"
+```
+
+---
+
+## 2. Pi (`@mariozechner/pi-coding-agent`)
+
+A ready-to-copy template is provided in [`configs/pi-models.json`](../configs/pi-models.json):
+
+```bash
+mkdir -p ~/.pi/agent
+cp configs/pi-models.json ~/.pi/agent/models.json
+```
+
+Contents of `~/.pi/agent/models.json`:
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "neargpu": {
+      "name": "nearGPU",
+      "baseUrl": "http://127.0.0.1:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "$NGPU_API_KEY",
+      "models": [
+        {
+          "id": "qwen-coder",
+          "name": "Qwen3 4B Instruct (Scale-to-Zero)",
+          "contextWindow": 32768,
+          "maxTokens": 8192,
+          "input": ["text"],
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}
+```
+
+### Usage
+
+```bash
+export NGPU_API_KEY="ngpu_sk_local_dev_harness_key_0001"
+pi --provider neargpu --model qwen-coder
+```
+
+---
+
+## 3. `fx` Harness
+
+Copy [`configs/fx-settings.json`](../configs/fx-settings.json) to `~/.fx/settings.json`:
+
+```bash
+mkdir -p ~/.fx
+cp configs/fx-settings.json ~/.fx/settings.json
+```
+
+Contents of `~/.fx/settings.json`:
+
+```json
+{
+  "provider": "neargpu",
+  "providers": {
+    "neargpu": {
+      "protocol": "openai-chat-completions",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "auth": {
+        "type": "bearer",
+        "env": "NGPU_API_KEY"
+      },
+      "model_metadata": {
+        "qwen-coder": {
+          "context_window": 32768,
+          "max_output_tokens": 8192,
+          "supports_tool_use": true
+        }
+      }
+    }
+  },
+  "models": {
+    "neargpu": "qwen-coder"
+  }
+}
+```
+
+### Usage
+
+```bash
+export NGPU_API_KEY="ngpu_sk_local_dev_harness_key_0001"
+fx
+```
+
+---
+
+## 4. Anthropic Messages API (`/v1/messages`) Clients
+
+`crates/gateway` also proxies `/v1/messages` and `/v1/messages/count_tokens` directly to `llama-server`'s native Anthropic Messages endpoint while authenticating `x-api-key` (or `Authorization: Bearer`) and holding cold-start SSE streams open.
+
+Any SDK or CLI tool that speaks the Anthropic Messages protocol can connect using:
+
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8080"
+export ANTHROPIC_API_KEY="ngpu_sk_local_dev_harness_key_0001"
+```
+
+---
+
+## 5. Tuning Models & Deployments for Agentic Coding Loops
+
+When registering models (`POST /api/v1/models`) and deployments (`POST /api/v1/deployments`) for heavy multi-file coding sessions, tune these three parameters:
+
+1. **`idleTimeoutSec` (`600`–`900` seconds recommended):**
+   Agentic harnesses pause between turns while running local `cargo test` builds, linters, or waiting for developer review. Setting `idleTimeoutSec` to `600`–`900` (10–15 minutes) keeps the GPU worker and its in-VRAM KV cache warm throughout an active coding task, then terminates the instance automatically once you step away.
+2. **`engineConfig.contextLength` (`32768`–`65536+`):**
+   Coding harnesses inject system instructions, tool JSON schemas, and multi-turn file reads that regularly exceed `16k` tokens. Ensure `contextLength` in `POST /api/v1/models` matches the limit configured in your harness (`32768` for 4B–8B local models; `65536`–`131072` for 30B+ cloud GPU deployments with sufficient VRAM).
+3. **`engineConfig.cacheReuseTokens` (`256` default):**
+   Controls `llama-server --cache-reuse <N>`, allowing KV cache prefix reuse even when middle chunks shift slightly during context compaction, pairing with the Gateway's sticky prefix-hash router to keep multi-turn time-to-first-token (TTFT) under ~100 ms.

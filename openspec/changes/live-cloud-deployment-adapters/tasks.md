@@ -17,6 +17,7 @@
 
 - [x] 4.1 Add multi-stage container builds (`infra/containers/control-plane.Dockerfile`, `infra/containers/gateway.Dockerfile`, `infra/containers/worker-cuda.Dockerfile`) and document Vercel, Cloudflare (Workers + R2), and AWS deployment workflows in `README.md`, verifying Dockerfile structure and `cargo build --workspace --offline`
 - [x] 4.2 Run end-to-end system regression verification (`bun test`, `cargo test --workspace --offline`, and `bun run scripts/e2e-offline.ts`) confirming bash `cloud-init` `UserData` parsing, `x-cluster-token` worker registration, OpenCode CLI execution, and idle scale-to-zero pass
+- [x] 4.3 Add comprehensive operator and developer documentation (`docs/local-development.md`, `docs/cloud-deployment.md`, `docs/api-reference.md`, `docs/harnesses.md`), root `README.md` quickstart, and `package.json` convenience scripts, verifying links, vendor-neutral constraints, and `bun run typecheck`
 
 ## Workflow follow-up
 
