@@ -263,8 +263,11 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         "r2-key-id",
       );
 
-      // 7. Gateway records usage event
-      const usageRes = await app.request(
+      // 7. Gateway records usage events (with ttftMs and apiKeyId) and queries filtered usage
+      const keyDataWithId = keyData as { id?: string; rawKey: string };
+      expect(keyDataWithId.id).toBeTruthy();
+
+      const usageRes1 = await app.request(
         "http://localhost:3001/internal/usage",
         {
           method: "POST",
@@ -273,16 +276,106 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
             "x-internal-secret": "test-gateway-secret",
           },
           body: JSON.stringify({
+            apiKeyId: keyDataWithId.id,
             modelId: "qwen-coder",
             deploymentId: depBody.deployment.id,
             promptTokens: 512,
             completionTokens: 128,
+            ttftMs: 185,
             coldStartMs: 1420,
             totalLatencyMs: 2150,
           }),
         },
       );
-      expect(usageRes.status).toBe(201);
+      expect(usageRes1.status).toBe(201);
+
+      const usageRes2 = await app.request(
+        "http://localhost:3001/internal/usage",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-internal-secret": "test-gateway-secret",
+          },
+          body: JSON.stringify({
+            apiKeyId: "other-key-id",
+            modelId: "qwen3-coder-30b",
+            promptTokens: 1024,
+            completionTokens: 256,
+            ttftMs: 92,
+            coldStartMs: 0,
+            totalLatencyMs: 640,
+          }),
+        },
+      );
+      expect(usageRes2.status).toBe(201);
+
+      const filteredByKeyRes = await app.request(
+        `http://localhost:3001/api/v1/usage?apiKeyId=${encodeURIComponent(keyDataWithId.id!)}&limit=10`,
+      );
+      expect(filteredByKeyRes.status).toBe(200);
+      const filteredByKey = (await filteredByKeyRes.json()) as {
+        usage: Array<{
+          apiKeyId: string;
+          modelId: string;
+          promptTokens: number;
+          completionTokens: number;
+          ttftMs: number;
+          coldStartMs: number;
+        }>;
+      };
+      expect(filteredByKey.usage.length).toBe(1);
+      expect(filteredByKey.usage[0]?.apiKeyId).toBe(keyDataWithId.id!);
+      expect(filteredByKey.usage[0]?.modelId).toBe("qwen-coder");
+      expect(filteredByKey.usage[0]?.promptTokens).toBe(512);
+      expect(filteredByKey.usage[0]?.completionTokens).toBe(128);
+      expect(filteredByKey.usage[0]?.ttftMs).toBe(185);
+
+      const filteredByModelRes = await app.request(
+        "http://localhost:3001/api/v1/usage?modelId=qwen3-coder-30b&limit=1",
+      );
+      expect(filteredByModelRes.status).toBe(200);
+      const filteredByModel = (await filteredByModelRes.json()) as {
+        usage: Array<{ modelId: string; ttftMs: number }>;
+      };
+      expect(filteredByModel.usage.length).toBe(1);
+      expect(filteredByModel.usage[0]?.modelId).toBe("qwen3-coder-30b");
+      expect(filteredByModel.usage[0]?.ttftMs).toBe(92);
+
+      const badLimitRes = await app.request(
+        "http://localhost:3001/api/v1/usage?limit=0",
+      );
+      expect(badLimitRes.status).toBe(400);
+    } finally {
+      await close();
+    }
+  });
+
+  test("bootstrapSchema idempotently adds ttft_ms to pre-existing usage_events table", async () => {
+    const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+    try {
+      await pglite!.exec(`
+        CREATE TABLE "deployments" (
+          "id" text PRIMARY KEY NOT NULL
+        );
+        CREATE TABLE "usage_events" (
+          "id" text PRIMARY KEY NOT NULL,
+          "api_key_id" text,
+          "deployment_id" text REFERENCES "deployments"("id") ON DELETE SET NULL,
+          "model_id" text NOT NULL,
+          "worker_id" text,
+          "prompt_tokens" integer NOT NULL DEFAULT 0,
+          "completion_tokens" integer NOT NULL DEFAULT 0,
+          "cold_start_ms" integer NOT NULL DEFAULT 0,
+          "total_latency_ms" integer NOT NULL DEFAULT 0,
+          "created_at" timestamp NOT NULL DEFAULT now()
+        );
+      `);
+      await bootstrapSchema(db, pglite);
+      const res = await pglite!.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns WHERE table_name = 'usage_events' AND column_name = 'ttft_ms'`,
+      );
+      expect(res.rows.length).toBe(1);
     } finally {
       await close();
     }

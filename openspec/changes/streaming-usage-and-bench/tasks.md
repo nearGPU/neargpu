@@ -2,7 +2,7 @@
 
 ## 1. Control Plane `ttft_ms` Persistence & Filterable Usage API
 
-- [ ] 1.1 Add idempotent `ttft_ms` column to `usage_events` (`packages/db/src/schema.ts`, `packages/db/src/migrate.ts`), accept `ttftMs` on `POST /internal/usage`, support `apiKeyId`, `modelId`, and `limit` query filters on `GET /api/v1/usage` (`apps/control-plane/src/app.ts`), update `docs/api-reference.md`, and verify tests pass via `bun test` and `bun run typecheck`
+- [x] 1.1 Add idempotent `ttft_ms` column to `usage_events` (`packages/db/src/schema.ts`, `packages/db/src/migrate.ts`), accept `ttftMs` on `POST /internal/usage`, support `apiKeyId`, `modelId`, and `limit` query filters on `GET /api/v1/usage` (`apps/control-plane/src/app.ts`), update `docs/api-reference.md`, and verify tests pass via `bun test` and `bun run typecheck`
 
 ## 2. Gateway Streaming SSE Token & TTFT Telemetry
 

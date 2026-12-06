@@ -1,5 +1,6 @@
 import {
   type AppDatabase,
+  and,
   computeProviders,
   deployments,
   desc,
@@ -229,11 +230,34 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.get("/api/v1/usage", async (c) => {
-    const rows = await db
-      .select()
-      .from(usageEvents)
+    const querySchema = z.object({
+      apiKeyId: z.string().min(1).optional(),
+      modelId: z.string().min(1).optional(),
+      limit: z.coerce.number().int().min(1).max(1000).default(50),
+    });
+    const parsed = querySchema.safeParse({
+      apiKeyId: c.req.query("apiKeyId") || undefined,
+      modelId: c.req.query("modelId") || undefined,
+      limit: c.req.query("limit") || undefined,
+    });
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    const conditions = [];
+    if (parsed.data.apiKeyId) {
+      conditions.push(eq(usageEvents.apiKeyId, parsed.data.apiKeyId));
+    }
+    if (parsed.data.modelId) {
+      conditions.push(eq(usageEvents.modelId, parsed.data.modelId));
+    }
+
+    const baseQuery = db.select().from(usageEvents);
+    const filteredQuery =
+      conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
+    const rows = await filteredQuery
       .orderBy(desc(usageEvents.createdAt))
-      .limit(50);
+      .limit(parsed.data.limit);
     return c.json({ usage: rows });
   });
 
@@ -337,6 +361,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       workerId?: string;
       promptTokens?: number;
       completionTokens?: number;
+      ttftMs?: number;
       coldStartMs?: number;
       totalLatencyMs?: number;
     }>();
@@ -350,6 +375,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       workerId: payload.workerId ?? null,
       promptTokens: payload.promptTokens ?? 0,
       completionTokens: payload.completionTokens ?? 0,
+      ttftMs: payload.ttftMs ?? 0,
       coldStartMs: payload.coldStartMs ?? 0,
       totalLatencyMs: payload.totalLatencyMs ?? 0,
     });

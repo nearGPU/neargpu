@@ -160,10 +160,13 @@ CREATE TABLE IF NOT EXISTS "usage_events" (
   "worker_id" text,
   "prompt_tokens" integer NOT NULL DEFAULT 0,
   "completion_tokens" integer NOT NULL DEFAULT 0,
+  "ttft_ms" integer NOT NULL DEFAULT 0,
   "cold_start_ms" integer NOT NULL DEFAULT 0,
   "total_latency_ms" integer NOT NULL DEFAULT 0,
   "created_at" timestamp NOT NULL DEFAULT now()
 );
+
+ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "ttft_ms" integer NOT NULL DEFAULT 0;
 `;
 
 export async function bootstrapSchema(

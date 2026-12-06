@@ -61,7 +61,7 @@ curl -X POST http://127.0.0.1:3001/api/auth/sign-in/email \
 
 ### `POST /api/v1/keys`
 
-Issues a scoped `ngpu_sk_...` API key for coding harnesses and inference clients. Only the SHA-256 digest is persisted in PostgreSQL; the plaintext `key` is returned once (`201 Created`).
+Issues a scoped `ngpu_sk_...` API key for coding harnesses and inference clients. Only the SHA-256 digest is persisted in PostgreSQL; the plaintext `rawKey` is returned once (`201 Created`).
 
 **Request (`Authorization: Bearer <SESSION_TOKEN>`):**
 
@@ -80,10 +80,9 @@ Issues a scoped `ngpu_sk_...` API key for coding harnesses and inference clients
 ```json
 {
   "id": "b15d907a-1a42-4c0c-9a91-82b5a2fd8a10",
-  "key": "ngpu_sk_a1b2c3d4...",
-  "prefix": "ngpu_sk_a1b2",
   "name": "laptop-opencode",
-  "allowedModels": ["qwen-coder"]
+  "prefix": "ngpu_sk_a1b2c",
+  "rawKey": "ngpu_sk_a1b2c3d4..."
 }
 ```
 
@@ -212,10 +211,15 @@ Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
 
 ### `GET /api/v1/usage`
 
-Returns the 50 most recent inference telemetry events ordered newest-first (`promptTokens`, `completionTokens`, `coldStartMs`, `totalLatencyMs`, `workerId`, `deploymentId`, `modelId`).
+Returns inference telemetry events ordered newest-first (`promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, `totalLatencyMs`, `apiKeyId`, `workerId`, `deploymentId`, `modelId`).
+
+**Optional Query Parameters:**
+- `apiKeyId`: Filter events attributed to a specific `ngpu_sk_` key UUID (used by `@neargpu/bench` for per-run scorecard attribution).
+- `modelId`: Filter events targeting a specific model ID.
+- `limit`: Integer between `1` and `1000` (default `50`).
 
 ```bash
-curl http://127.0.0.1:3001/api/v1/usage
+curl "http://127.0.0.1:3001/api/v1/usage?apiKeyId=b15d907a-1a42-4c0c-9a91-82b5a2fd8a10&limit=100"
 ```
 
 ---
@@ -228,7 +232,7 @@ Used exclusively by the Rust Gateway:
 | :--- | :--- |
 | `POST /internal/verify-key` | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels }`. Cached in the Gateway for 60 seconds. |
 | `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider }` for `:modelId`, decrypting AES-256-GCM `provider.credentials` in memory for worker provisioning. |
-| `POST /internal/usage` | Records per-request token counts, `coldStartMs`, and `totalLatencyMs`. |
+| `POST /internal/usage` | Records per-request `promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, and `totalLatencyMs`. |
 
 ---
 

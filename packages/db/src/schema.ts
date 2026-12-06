@@ -217,6 +217,7 @@ export const usageEvents = pgTable("usage_events", {
   workerId: text("worker_id"),
   promptTokens: integer("prompt_tokens").notNull().default(0),
   completionTokens: integer("completion_tokens").notNull().default(0),
+  ttftMs: integer("ttft_ms").notNull().default(0),
   coldStartMs: integer("cold_start_ms").notNull().default(0),
   totalLatencyMs: integer("total_latency_ms").notNull().default(0),
   createdAt: timestamp("created_at").notNull().defaultNow(),
