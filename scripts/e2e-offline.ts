@@ -8,7 +8,7 @@ const AWS_EMULATOR_URL =
   process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297";
 const CONTROL_PLANE_URL = "http://127.0.0.1:3001";
 const GATEWAY_PUBLIC_URL = "http://127.0.0.1:8080";
-const GATEWAY_INTERNAL_URL = "http://127.0.0.1:8081";
+const GATEWAY_CLUSTER_TOKEN = "e2e-cluster-token-secret-2026";
 const IDLE_TIMEOUT_SEC = 12;
 
 function assert(cond: unknown, message: string): asserts cond {
@@ -92,6 +92,8 @@ async function main() {
       env: {
         ...process.env,
         CONTROL_PLANE_URL,
+        GATEWAY_PUBLIC_CONTROL_URL: GATEWAY_PUBLIC_URL,
+        GATEWAY_CLUSTER_TOKEN,
         AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
         S3_ENDPOINT_URL: AWS_EMULATOR_URL,
         IDLE_TIMEOUT_OVERRIDE_SEC: String(IDLE_TIMEOUT_SEC),
@@ -107,6 +109,7 @@ async function main() {
       env: {
         ...process.env,
         AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+        GATEWAY_CLUSTER_TOKEN,
         NODE_AGENT_BIN: "./target/debug/neargpu-node-agent",
       },
       stdout: "inherit",
@@ -146,8 +149,16 @@ async function main() {
     const { rawKey: apiKey } = (await keyRes.json()) as { rawKey: string };
     console.log(`    Issued key: ${apiKey.slice(0, 14)}...`);
 
+    const unauthFleetRes = await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`);
+    assert(
+      unauthFleetRes.status === 401,
+      `Expected 401 on /internal/fleet without x-cluster-token, got ${unauthFleetRes.status}`,
+    );
+
     const fleetBefore = (await (
-      await fetch(`${GATEWAY_INTERNAL_URL}/internal/fleet`)
+      await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`, {
+        headers: { "x-cluster-token": GATEWAY_CLUSTER_TOKEN },
+      })
     ).json()) as { workers: unknown[] };
     assert(
       fleetBefore.workers.length === 0,
@@ -241,7 +252,9 @@ async function main() {
     );
 
     const fleetWarm = (await (
-      await fetch(`${GATEWAY_INTERNAL_URL}/internal/fleet`)
+      await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`, {
+        headers: { "x-cluster-token": GATEWAY_CLUSTER_TOKEN },
+      })
     ).json()) as { workers: Array<{ workerId: string; providerInstanceId: string }> };
     assert(fleetWarm.workers.length === 1, "Expected 1 warm worker after cold start");
     console.log(
@@ -324,7 +337,9 @@ async function main() {
     await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
 
     const fleetAfter = (await (
-      await fetch(`${GATEWAY_INTERNAL_URL}/internal/fleet`)
+      await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`, {
+        headers: { "x-cluster-token": GATEWAY_CLUSTER_TOKEN },
+      })
     ).json()) as { workers: unknown[] };
     assert(
       fleetAfter.workers.length === 0,

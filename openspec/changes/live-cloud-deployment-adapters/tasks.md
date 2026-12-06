@@ -16,7 +16,7 @@
 ## 4. Production Container Targets & End-to-End Verification
 
 - [x] 4.1 Add multi-stage container builds (`infra/containers/control-plane.Dockerfile`, `infra/containers/gateway.Dockerfile`, `infra/containers/worker-cuda.Dockerfile`) and document Vercel, Cloudflare (Workers + R2), and AWS deployment workflows in `README.md`, verifying Dockerfile structure and `cargo build --workspace --offline`
-- [ ] 4.2 Run end-to-end system regression verification (`bun test`, `cargo test --workspace --offline`, and `bun run scripts/e2e-offline.ts`) confirming bash `cloud-init` `UserData` parsing, `x-cluster-token` worker registration, OpenCode CLI execution, and idle scale-to-zero pass
+- [x] 4.2 Run end-to-end system regression verification (`bun test`, `cargo test --workspace --offline`, and `bun run scripts/e2e-offline.ts`) confirming bash `cloud-init` `UserData` parsing, `x-cluster-token` worker registration, OpenCode CLI execution, and idle scale-to-zero pass
 
 ## Workflow follow-up
 
