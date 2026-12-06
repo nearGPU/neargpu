@@ -1,0 +1,22 @@
+# nearGPU CUDA GPU Worker bundling `neargpu-node-agent` (Rust) + `llama-server` (C++/CUDA)
+# Compatible with RunPod, Akash Network, OpenStack Nova/Ironic, Prime Intellect, and AWS EC2 GPU instances.
+FROM rust:1-bookworm AS agent-builder
+WORKDIR /workspace
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release --bin neargpu-node-agent
+
+FROM ghcr.io/ggml-org/llama.cpp:server-cuda AS runtime
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+
+COPY --from=agent-builder /workspace/target/release/neargpu-node-agent /usr/local/bin/neargpu-node-agent
+
+ENV LLAMA_SERVER_BIN=/app/llama-server
+ENV WORKER_CACHE_DIR=/var/cache/inference-weights
+RUN mkdir -p /var/cache/inference-weights
+
+# Zero inbound ports required: `neargpu-node-agent` reads WORKER_BOOTSTRAP_JSON,
+# streams sharded weights from S3 / Cloudflare R2, starts `llama-server` locally, and dials outbound.
+ENTRYPOINT ["/usr/local/bin/neargpu-node-agent"]

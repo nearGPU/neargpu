@@ -153,29 +153,32 @@ export async function seedDefaultLocalCatalog(
 
 if (import.meta.main) {
   const port = Number(process.env.CONTROL_PLANE_PORT ?? 3001);
+  const hostname = process.env.CONTROL_PLANE_HOST ?? "127.0.0.1";
   const databaseUrl =
     process.env.DATABASE_URL ?? "../../.data/pglite";
 
   const { db, pglite, kind } = createDatabase({ databaseUrl });
   await bootstrapSchema(db, pglite);
   const auth = createAuth(db, {
-    baseURL: `http://127.0.0.1:${port}`,
+    baseURL: process.env.BETTER_AUTH_URL ?? `http://127.0.0.1:${port}`,
   });
 
-  await seedDefaultLocalCatalog(db, auth, {
-    awsEmulatorEndpoint:
-      process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297",
-    defaultS3Uri:
-      process.env.DEFAULT_MODEL_S3_URI ??
-      "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-    bootstrapDevApiKey:
-      process.env.BOOTSTRAP_DEV_API_KEY ?? "ngpu_sk_local_dev_harness_key_0001",
-  });
+  if (process.env.SEED_LOCAL_DEFAULTS !== "0") {
+    await seedDefaultLocalCatalog(db, auth, {
+      awsEmulatorEndpoint:
+        process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297",
+      defaultS3Uri:
+        process.env.DEFAULT_MODEL_S3_URI ??
+        "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+      bootstrapDevApiKey:
+        process.env.BOOTSTRAP_DEV_API_KEY ?? "ngpu_sk_local_dev_harness_key_0001",
+    });
+  }
 
   const app = createControlPlaneApp({ db, auth });
   const server = Bun.serve({
     port,
-    hostname: "127.0.0.1",
+    hostname,
     fetch: app.fetch,
   });
 
