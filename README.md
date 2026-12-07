@@ -16,6 +16,7 @@
 | [**Local Development & Offline Emulation**](./docs/local-development.md) | Prerequisites, starting `aws/aws-emulator`, seeding `.gguf` models, running the 3-process stack locally, and troubleshooting. |
 | [**Cloud Deployment Guide**](./docs/cloud-deployment.md) | Deploying the Control Plane (Vercel Fluid Compute, Cloudflare Workers, or AWS containers), R2 zero-egress storage, Gateway, CUDA worker image, and multi-provider GPU registration. |
 | [**Coding Harness Integration**](./docs/harnesses.md) | Step-by-step setup for **OpenCode**, **Pi**, **`fx`**, and `/v1/messages` clients, plus `idleTimeoutSec` and KV cache tuning. |
+| [**Agentic & SWE-bench Evaluation**](./docs/benchmarks.md) | Evaluating models, quantizations, and harnesses offline (`local-polyglot`) or on **SWE-bench** (`predictions.jsonl`, `--docker-eval`, and token/TTFT scorecards). |
 | [**API & Environment Reference**](./docs/api-reference.md) | Full HTTP reference for Control Plane (`/api/v1/*`, `/internal/*`) and Rust Gateway (`/v1/*`, `/internal/*`) plus all environment variables. |
 
 ---
@@ -71,6 +72,7 @@ NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode
 | `bun run gateway:start` | Run the Rust scale-to-zero Gateway (`crates/gateway`) |
 | `bun run reconciler:start` | Run the local EC2 → Metal reconciler (`crates/local-reconciler`) |
 | `bun run e2e:offline` | Execute the full 8-stage offline scale-to-zero E2E test (`scripts/e2e-offline.ts`) |
+| `bun run bench` | Run `@neargpu/bench` (`--suite local-polyglot` or `--suite swebench`) |
 | `bun test` | Run TypeScript unit & hosting-adapter tests |
 | `bun run typecheck` | Type-check all TypeScript workspaces (`tsc --noEmit`) |
 | `cargo test --workspace --offline` | Run all Rust workspace unit & integration tests offline |

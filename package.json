@@ -15,6 +15,7 @@
     "emulator:up": "docker compose -f infra/aws-emulator/docker-compose.yml up -d --build",
     "emulator:down": "docker compose -f infra/aws-emulator/docker-compose.yml down",
     "e2e:offline": "bun run scripts/e2e-offline.ts",
+    "bench": "bun run packages/bench/src/cli.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
