@@ -15,7 +15,7 @@
 
 ## 4. Offline End-to-End Integration Verification
 
-- [ ] 4.1 Extend `scripts/e2e-offline.ts` to assert non-zero streamed `promptTokens`, `completionTokens`, and `ttftMs` in Control Plane usage telemetry and execute an offline `local-polyglot` benchmark run against `aws/aws-emulator` and local Metal `Qwen3-4B`, verifying `bun test`, `cargo test --workspace --offline`, and `bun run e2e:offline` pass
+- [x] 4.1 Extend `scripts/e2e-offline.ts` to assert non-zero streamed `promptTokens`, `completionTokens`, and `ttftMs` in Control Plane usage telemetry and execute an offline `local-polyglot` benchmark run against `aws/aws-emulator` and local Metal `Qwen3-4B`, verifying `bun test`, `cargo test --workspace --offline`, and `bun run e2e:offline` pass
 
 ## Workflow follow-up
 

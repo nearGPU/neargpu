@@ -1,4 +1,8 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { spawn, type Subprocess } from "bun";
+import { runBenchmark } from "../packages/bench/src/index.ts";
 
 const MODEL_LOCAL_PATH =
   ".data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
@@ -50,7 +54,7 @@ async function main() {
   });
 
   try {
-    console.log("==> [1/8] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
+    console.log("==> [1/9] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
     const seedProc = spawn({
       cmd: [
         "./target/debug/neargpu-node-agent",
@@ -69,7 +73,7 @@ async function main() {
     const seedExit = await seedProc.exited;
     assert(seedExit === 0, `seed-s3 exited with code ${seedExit}`);
 
-    console.log("==> [2/8] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...");
+    console.log("==> [2/9] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...");
     const cpProc = spawn({
       cmd: ["bun", "apps/control-plane/src/server.ts"],
       env: {
@@ -86,7 +90,7 @@ async function main() {
     children.push(cpProc);
     await waitForHttpOk(`${CONTROL_PLANE_URL}/health`);
 
-    console.log("==> [3/8] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
+    console.log("==> [3/9] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
     const gwProc = spawn({
       cmd: ["./target/debug/neargpu-gateway"],
       env: {
@@ -117,7 +121,7 @@ async function main() {
     });
     children.push(recProc);
 
-    console.log("==> [4/8] Issuing Better Auth session & scoped `ngpu_sk_...` harness API key...");
+    console.log("==> [4/9] Issuing Better Auth session & scoped `ngpu_sk_...` harness API key...");
     const unauthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`);
     assert(unauthRes.status === 401, `Expected 401 without key, got ${unauthRes.status}`);
 
@@ -146,8 +150,11 @@ async function main() {
       }),
     });
     assert(keyRes.status === 201, `Key creation failed: ${keyRes.status}`);
-    const { rawKey: apiKey } = (await keyRes.json()) as { rawKey: string };
-    console.log(`    Issued key: ${apiKey.slice(0, 14)}...`);
+    const { id: apiKeyId, rawKey: apiKey } = (await keyRes.json()) as {
+      id: string;
+      rawKey: string;
+    };
+    console.log(`    Issued key: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`);
 
     const unauthFleetRes = await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`);
     assert(
@@ -166,7 +173,7 @@ async function main() {
     );
     console.log("    Verified initial scale = 0 (zero active GPU workers).");
 
-    console.log("==> [5/8] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...");
+    console.log("==> [5/9] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...");
     const t0 = performance.now();
     const streamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -261,7 +268,7 @@ async function main() {
       `    Active Worker: ${fleetWarm.workers[0]!.workerId} (EC2 ${fleetWarm.workers[0]!.providerInstanceId})`,
     );
 
-    console.log("==> [6/8] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
+    console.log("==> [6/9] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
     const tWarm = performance.now();
     const warmRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -287,7 +294,7 @@ async function main() {
       `    Warm response in ${warmMs}ms: "${warmJson.choices[0]?.message.content.trim()}"`,
     );
 
-    console.log("==> [7/8] Running real `opencode` CLI harness against private gateway...");
+    console.log("==> [7/9] Running real `opencode` CLI harness against private gateway...");
     const ocTmpHome = "/tmp/neargpu-opencode-home";
     const ocWorkdir = "/tmp/neargpu-opencode-work";
     await Bun.$`mkdir -p ${ocTmpHome} ${ocWorkdir}`.quiet();
@@ -332,7 +339,56 @@ async function main() {
     assert(ocExit === 0 && ocStdout.toUpperCase().includes("PONG"), "OpenCode CLI run failed");
 
     console.log(
-      `==> [8/8] Waiting ${IDLE_TIMEOUT_SEC + 4}s for Idle Scale-to-Zero Reaper & aws-emulator EC2 termination...`,
+      "==> [8/9] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) against live Metal worker...",
+    );
+    const benchOutDir = await mkdtemp(join(tmpdir(), "neargpu-e2e-bench-"));
+    try {
+      const benchRes = await runBenchmark({
+        suite: "local-polyglot",
+        harness: "agent-loop",
+        modelId: "qwen-coder",
+        gatewayUrl: GATEWAY_PUBLIC_URL,
+        controlPlaneUrl: CONTROL_PLANE_URL,
+        outputDir: benchOutDir,
+        timeoutMs: 120_000,
+        maxTurns: 8,
+      });
+      console.log(
+        `    Benchmark Scorecard: ${benchRes.scorecard.resolvedTasks}/${benchRes.scorecard.totalTasks} resolved (${benchRes.scorecard.passRatePct}%) | promptTokens=${benchRes.scorecard.telemetry.promptTokens} completionTokens=${benchRes.scorecard.telemetry.completionTokens} avgTtft=${benchRes.scorecard.telemetry.avgTtftMs}ms`,
+      );
+      for (const r of benchRes.scorecard.results) {
+        console.log(
+          `      - ${r.instanceId} (${r.language}): status=${r.status} turns=${r.turns} duration=${r.durationMs}ms`,
+        );
+      }
+      assert(
+        benchRes.scorecard.totalTasks === 2,
+        `Expected 2 local-polyglot tasks, got ${benchRes.scorecard.totalTasks}`,
+      );
+      assert(
+        benchRes.scorecard.resolvedTasks >= 1,
+        `Expected at least 1 local-polyglot task resolved by Qwen3-4B, got ${benchRes.scorecard.resolvedTasks}/2`,
+      );
+      assert(
+        benchRes.scorecard.telemetry.promptTokens > 0 &&
+          benchRes.scorecard.telemetry.completionTokens > 0 &&
+          benchRes.scorecard.telemetry.avgTtftMs > 0,
+        `Expected non-zero streamed benchmark telemetry, got ${JSON.stringify(benchRes.scorecard.telemetry)}`,
+      );
+      assert(
+        await Bun.file(benchRes.predictionsPath).exists(),
+        "Expected predictions.jsonl to exist",
+      );
+      assert(
+        await Bun.file(benchRes.scorecardMdPath).exists(),
+        "Expected scorecard.md to exist",
+      );
+    } finally {
+      await rm(benchOutDir, { recursive: true, force: true });
+    }
+
+    console.log(
+      `==> [9/9] Waiting ${IDLE_TIMEOUT_SEC + 4}s for Idle Scale-to-Zero Reaper & verifying streamed SSE usage telemetry...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
 
@@ -346,13 +402,40 @@ async function main() {
       `Expected 0 workers after idle scale-down, found ${fleetAfter.workers.length}`,
     );
 
+    const keyUsageData = (await (
+      await fetch(
+        `${CONTROL_PLANE_URL}/api/v1/usage?apiKeyId=${encodeURIComponent(apiKeyId)}&limit=50`,
+      )
+    ).json()) as {
+      usage: Array<{
+        promptTokens: number;
+        completionTokens: number;
+        ttftMs: number;
+        coldStartMs: number;
+      }>;
+    };
+    assert(
+      keyUsageData.usage.length >= 3,
+      `Expected >=3 usage events for primary key, got ${keyUsageData.usage.length}`,
+    );
+    const coldStreamEvent = keyUsageData.usage.find((u) => u.coldStartMs > 0);
+    assert(
+      coldStreamEvent !== undefined,
+      "Expected cold-start streaming SSE event in usage telemetry",
+    );
+    assert(
+      coldStreamEvent.promptTokens > 0 &&
+        coldStreamEvent.completionTokens > 0 &&
+        coldStreamEvent.ttftMs > 0,
+      `Expected non-zero promptTokens, completionTokens, and ttftMs on cold-start SSE event, got ${JSON.stringify(coldStreamEvent)}`,
+    );
+
     const usageData = (await (
-      await fetch(`${CONTROL_PLANE_URL}/api/v1/usage`)
+      await fetch(`${CONTROL_PLANE_URL}/api/v1/usage?limit=200`)
     ).json()) as { usage: unknown[] };
-    assert(usageData.usage.length >= 2, "Expected recorded usage events in Control Plane DB");
 
     console.log(
-      `\n✅ ALL OFFLINE END-TO-END CHECKS PASSED! (${usageData.usage.length} usage events recorded, scaled cleanly 0 -> 1 -> 0)`,
+      `\n✅ ALL OFFLINE END-TO-END & BENCHMARK CHECKS PASSED! (${usageData.usage.length} total usage events recorded with exact SSE tokens & TTFT, scaled cleanly 0 -> 1 -> 0)`,
     );
   } finally {
     await cleanup();
