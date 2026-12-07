@@ -10,7 +10,7 @@
 
 ## 3. Agentic Benchmark Runner (`packages/bench`)
 
-- [ ] 3.1 Create `@neargpu/bench` (`packages/bench`) with `HarnessAdapter` drivers (`agent-loop`, `opencode`, `pi`, `fx`), isolated git workspace materialization, and the `local-polyglot` offline TypeScript (`bun test`) and Rust (`rustc --test`) fixture suite and grader, verifying unit tests pass via `bun test` and `bun run typecheck`
+- [x] 3.1 Create `@neargpu/bench` (`packages/bench`) with `HarnessAdapter` drivers (`agent-loop`, `opencode`, `pi`, `fx`), isolated git workspace materialization, and the `local-polyglot` offline TypeScript (`bun test`) and Rust (`rustc --test`) fixture suite and grader, verifying unit tests pass via `bun test` and `bun run typecheck`
 - [ ] 3.2 Add the `swebench` suite (`--dataset`, `--limit`, `--instance`), `predictions.jsonl` writer, optional `--docker-eval` offline container grader (`FAIL_TO_PASS` / `PASS_TO_PASS`), Control Plane usage-attributed `scorecard.json` / `scorecard.md` generator, root `package.json` `bench` script, and `docs/benchmarks.md` (linked from `README.md`), verifying unit tests pass via `bun test` and `bun run typecheck`
 
 ## 4. Offline End-to-End Integration Verification
