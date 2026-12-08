@@ -7,6 +7,7 @@ import {
   eq,
   models,
   usageEvents,
+  workerLeases,
 } from "@neargpu/db";
 import { Hono } from "hono";
 import { z } from "zod";
@@ -16,7 +17,12 @@ import {
   decryptProviderCredentials,
   encryptProviderCredentials,
 } from "./crypto.ts";
-import { issueInferenceApiKey, verifyInferenceApiKey } from "./keys.ts";
+import {
+  issueInferenceApiKey,
+  listInferenceApiKeys,
+  revokeInferenceApiKey,
+  verifyInferenceApiKey,
+} from "./keys.ts";
 
 export interface ControlPlaneDeps {
   db: AppDatabase;
@@ -84,6 +90,28 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     return c.json(created, 201);
   });
 
+  app.get("/api/v1/keys", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const keys = await listInferenceApiKeys(db, session.user.id);
+    return c.json({ keys });
+  });
+
+  app.delete("/api/v1/keys/:id", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const keyId = c.req.param("id");
+    const revoked = await revokeInferenceApiKey(db, session.user.id, keyId);
+    if (!revoked) {
+      return c.json({ error: "API key not found" }, 404);
+    }
+    return c.json({ id: keyId, revoked: true });
+  });
+
   // Public/authenticated catalog endpoints (redacts encryptedCredentials at rest)
   app.get("/api/v1/providers", async (c) => {
     const rows = await db.select().from(computeProviders);
@@ -109,6 +137,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         "openstack",
         "prime-intellect",
         "runpod",
+        "remote-node",
       ]),
       endpointUrl: z.string().url().optional(),
       region: z.string().min(1).default("us-east-1"),
@@ -205,9 +234,11 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       id: z.string().min(1),
       modelId: z.string().min(1),
       providerId: z.string().min(1),
+      fallbackProviderIds: z.array(z.string().min(1)).default([]),
       instanceType: z.string().min(1).default("g6e.xlarge"),
       minReplicas: z.number().int().nonnegative().default(0),
       maxReplicas: z.number().int().positive().default(2),
+      maxConcurrentPerWorker: z.number().int().positive().default(4),
       idleTimeoutSec: z.number().int().positive().default(600),
     });
     const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
@@ -219,9 +250,11 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       id: parsed.data.id,
       modelId: parsed.data.modelId,
       providerId: parsed.data.providerId,
+      fallbackProviderIds: parsed.data.fallbackProviderIds,
       instanceType: parsed.data.instanceType,
       minReplicas: parsed.data.minReplicas,
       maxReplicas: parsed.data.maxReplicas,
+      maxConcurrentPerWorker: parsed.data.maxConcurrentPerWorker,
       idleTimeoutSec: parsed.data.idleTimeoutSec,
       status: "scaled_to_zero",
     });
@@ -295,7 +328,25 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     return c.json({ valid: false }, 200);
   });
 
-  // Resolve full deployment + model + provider spec (including decrypted runtime credentials) for the Rust Gateway
+  async function decryptProviderRecord(
+    providerRow: typeof computeProviders.$inferSelect,
+  ) {
+    let decryptedCredentials: ProviderRuntimeCredentials | null = null;
+    if (providerRow.encryptedCredentials) {
+      decryptedCredentials = await decryptProviderCredentials(
+        providerRow.encryptedCredentials,
+        credentialsSecret,
+      );
+    }
+    const { encryptedCredentials: _redacted, ...providerPublic } = providerRow;
+    return {
+      ...providerPublic,
+      credentials: decryptedCredentials,
+      s3EndpointUrl: decryptedCredentials?.s3EndpointUrl ?? null,
+    };
+  }
+
+  // Resolve full deployment + model + primary & fallback providers (including decrypted runtime credentials) for the Rust Gateway
   app.get("/internal/deployments/:modelId", async (c) => {
     if (c.req.header("x-internal-secret") !== internalSecret) {
       return c.json({ error: "Forbidden" }, 403);
@@ -316,38 +367,119 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       .from(models)
       .where(eq(models.id, dep.modelId))
       .limit(1);
-    const [providerRow] = await db
-      .select()
-      .from(computeProviders)
-      .where(eq(computeProviders.id, dep.providerId))
-      .limit(1);
+    const allProviderRows = await db.select().from(computeProviders);
+    const providerMap = new Map(allProviderRows.map((p) => [p.id, p]));
+    const providerRow = providerMap.get(dep.providerId);
 
     if (!model || !providerRow) {
       return c.json({ error: "Incomplete deployment topology" }, 500);
     }
 
-    let decryptedCredentials: ProviderRuntimeCredentials | null = null;
-    if (providerRow.encryptedCredentials) {
-      try {
-        decryptedCredentials = await decryptProviderCredentials(
-          providerRow.encryptedCredentials,
-          credentialsSecret,
-        );
-      } catch {
-        return c.json({ error: "Failed decrypting provider credentials" }, 500);
+    try {
+      const primaryProvider = await decryptProviderRecord(providerRow);
+      const fallbackProviders = [];
+      for (const fbId of dep.fallbackProviderIds ?? []) {
+        const fbRow = providerMap.get(fbId);
+        if (fbRow && fbRow.enabled) {
+          fallbackProviders.push(await decryptProviderRecord(fbRow));
+        }
       }
+
+      return c.json({
+        deployment: dep,
+        model,
+        provider: primaryProvider,
+        fallbackProviders,
+      });
+    } catch {
+      return c.json({ error: "Failed decrypting provider credentials" }, 500);
+    }
+  });
+
+  app.get("/internal/leases", async (c) => {
+    if (c.req.header("x-internal-secret") !== internalSecret) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    const leaseRows = await db
+      .select()
+      .from(workerLeases)
+      .orderBy(desc(workerLeases.updatedAt));
+    const allProviderRows = await db.select().from(computeProviders);
+    const providerMap = new Map(allProviderRows.map((p) => [p.id, p]));
+
+    const resolvedLeases = [];
+    for (const row of leaseRows) {
+      const provRow = providerMap.get(row.providerId);
+      let resolvedProv = null;
+      if (provRow) {
+        try {
+          resolvedProv = await decryptProviderRecord(provRow);
+        } catch {
+          resolvedProv = null;
+        }
+      }
+      resolvedLeases.push({
+        ...row,
+        provider: resolvedProv,
+      });
+    }
+    return c.json({ leases: resolvedLeases });
+  });
+
+  app.post("/internal/leases", async (c) => {
+    if (c.req.header("x-internal-secret") !== internalSecret) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    const schema = z.object({
+      workerId: z.string().min(1),
+      deploymentId: z.string().min(1).optional(),
+      modelId: z.string().min(1),
+      providerId: z.string().min(1),
+      providerInstanceId: z.string().min(1),
+      inferenceBaseUrl: z.string().min(1),
+      idleTimeoutSec: z.number().int().positive().default(600),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
     }
 
-    const { encryptedCredentials: _redacted, ...providerPublic } = providerRow;
-    return c.json({
-      deployment: dep,
-      model,
-      provider: {
-        ...providerPublic,
-        credentials: decryptedCredentials,
-        s3EndpointUrl: decryptedCredentials?.s3EndpointUrl ?? null,
-      },
-    });
+    const now = new Date();
+    await db
+      .insert(workerLeases)
+      .values({
+        workerId: parsed.data.workerId,
+        deploymentId: parsed.data.deploymentId ?? null,
+        modelId: parsed.data.modelId,
+        providerId: parsed.data.providerId,
+        providerInstanceId: parsed.data.providerInstanceId,
+        inferenceBaseUrl: parsed.data.inferenceBaseUrl,
+        idleTimeoutSec: parsed.data.idleTimeoutSec,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: workerLeases.workerId,
+        set: {
+          deploymentId: parsed.data.deploymentId ?? null,
+          modelId: parsed.data.modelId,
+          providerId: parsed.data.providerId,
+          providerInstanceId: parsed.data.providerInstanceId,
+          inferenceBaseUrl: parsed.data.inferenceBaseUrl,
+          idleTimeoutSec: parsed.data.idleTimeoutSec,
+          updatedAt: now,
+        },
+      });
+
+    return c.json({ workerId: parsed.data.workerId }, 201);
+  });
+
+  app.delete("/internal/leases/:workerId", async (c) => {
+    if (c.req.header("x-internal-secret") !== internalSecret) {
+      return c.json({ error: "Forbidden" }, 403);
+    }
+    const workerId = c.req.param("workerId");
+    await db.delete(workerLeases).where(eq(workerLeases.workerId, workerId));
+    return c.json({ workerId, deleted: true });
   });
 
   app.post("/internal/usage", async (c) => {

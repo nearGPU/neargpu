@@ -143,11 +143,28 @@ CREATE TABLE IF NOT EXISTS "deployments" (
   "id" text PRIMARY KEY NOT NULL,
   "model_id" text NOT NULL REFERENCES "models"("id") ON DELETE CASCADE,
   "provider_id" text NOT NULL REFERENCES "compute_providers"("id") ON DELETE RESTRICT,
+  "fallback_provider_ids" jsonb NOT NULL DEFAULT '[]'::jsonb,
   "instance_type" text NOT NULL DEFAULT 'g6e.xlarge',
   "min_replicas" integer NOT NULL DEFAULT 0,
   "max_replicas" integer NOT NULL DEFAULT 2,
+  "max_concurrent_per_worker" integer NOT NULL DEFAULT 4,
   "idle_timeout_sec" integer NOT NULL DEFAULT 600,
   "status" text NOT NULL DEFAULT 'scaled_to_zero',
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now()
+);
+
+ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "fallback_provider_ids" jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "max_concurrent_per_worker" integer NOT NULL DEFAULT 4;
+
+CREATE TABLE IF NOT EXISTS "worker_leases" (
+  "worker_id" text PRIMARY KEY NOT NULL,
+  "deployment_id" text REFERENCES "deployments"("id") ON DELETE CASCADE,
+  "model_id" text NOT NULL,
+  "provider_id" text NOT NULL,
+  "provider_instance_id" text NOT NULL,
+  "inference_base_url" text NOT NULL,
+  "idle_timeout_sec" integer NOT NULL DEFAULT 600,
   "created_at" timestamp NOT NULL DEFAULT now(),
   "updated_at" timestamp NOT NULL DEFAULT now()
 );

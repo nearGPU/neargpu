@@ -1,4 +1,4 @@
-import { type AppDatabase, apikey, eq } from "@neargpu/db";
+import { type AppDatabase, and, apikey, desc, eq } from "@neargpu/db";
 
 export interface CreateInferenceKeyInput {
   userId: string;
@@ -112,4 +112,60 @@ export async function verifyInferenceApiKey(
     organizationId: parsedMeta.organizationId ?? undefined,
     allowedModels: parsedMeta.allowedModels ?? ["*"],
   };
+}
+
+export async function listInferenceApiKeys(db: AppDatabase, userId: string) {
+  const rows = await db
+    .select()
+    .from(apikey)
+    .where(eq(apikey.userId, userId))
+    .orderBy(desc(apikey.createdAt));
+
+  return rows.map((row) => {
+    let parsedMeta: { organizationId?: string | null; allowedModels?: string[] } = {};
+    if (row.metadata) {
+      try {
+        parsedMeta = JSON.parse(row.metadata);
+      } catch {
+        parsedMeta = {};
+      }
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      prefix: row.prefix,
+      start: row.start,
+      enabled: row.enabled ?? true,
+      requestCount: row.requestCount ?? 0,
+      lastRequest: row.lastRequest,
+      createdAt: row.createdAt,
+      organizationId: parsedMeta.organizationId ?? null,
+      allowedModels: parsedMeta.allowedModels ?? ["*"],
+    };
+  });
+}
+
+export async function revokeInferenceApiKey(
+  db: AppDatabase,
+  userId: string,
+  keyId: string,
+): Promise<boolean> {
+  const existing = await db
+    .select({ id: apikey.id })
+    .from(apikey)
+    .where(and(eq(apikey.id, keyId), eq(apikey.userId, userId)))
+    .limit(1);
+
+  if (existing.length === 0) {
+    return false;
+  }
+
+  await db
+    .update(apikey)
+    .set({
+      enabled: false,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(apikey.id, keyId), eq(apikey.userId, userId)));
+  return true;
 }

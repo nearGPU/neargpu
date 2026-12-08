@@ -88,6 +88,20 @@ Issues a scoped `ngpu_sk_...` API key for coding harnesses and inference clients
 
 ---
 
+### `GET /api/v1/keys` & `DELETE /api/v1/keys/:id`
+
+Lists (`GET`) or revokes (`DELETE`) the authenticated operator's `ngpu_sk_` API keys (`Authorization: Bearer <SESSION_TOKEN>`). Secret SHA-256 digests and raw keys are never returned on `GET /api/v1/keys`. Once revoked, `POST /internal/verify-key` returns `{"valid": false}`.
+
+```bash
+curl http://127.0.0.1:3001/api/v1/keys \
+  -H "Authorization: Bearer <SESSION_TOKEN>"
+
+curl -X DELETE http://127.0.0.1:3001/api/v1/keys/b15d907a-1a42-4c0c-9a91-82b5a2fd8a10 \
+  -H "Authorization: Bearer <SESSION_TOKEN>"
+```
+
+---
+
 ### `GET /api/v1/providers`
 
 Lists registered compute providers with `encryptedCredentials` redacted (`hasCredentials: boolean`).
@@ -120,7 +134,7 @@ curl http://127.0.0.1:3001/api/v1/providers
 
 Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentials at rest using WebCrypto **AES-256-GCM** (`PROVIDER_CREDENTIALS_KEY`).
 
-- Supported `kind` values: `"aws-ec2"`, `"akash"`, `"openstack"`, `"prime-intellect"`, `"runpod"`.
+- Supported `kind` values: `"aws-ec2"`, `"akash"`, `"openstack"`, `"prime-intellect"`, `"runpod"`, `"remote-node"`.
 
 **Request (`Authorization: Bearer <SESSION_TOKEN>`):**
 
@@ -197,10 +211,12 @@ Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
 {
   "id": "dep-qwen-coder",
   "modelId": "qwen-coder",
-  "providerId": "runpod-prod",
+  "providerId": "mac-studio-standby",
+  "fallbackProviderIds": ["runpod-prod"],
   "instanceType": "NVIDIA RTX A6000",
   "minReplicas": 0,
   "maxReplicas": 2,
+  "maxConcurrentPerWorker": 4,
   "idleTimeoutSec": 600
 }
 ```
@@ -231,7 +247,10 @@ Used exclusively by the Rust Gateway:
 | Method & Path | Description |
 | :--- | :--- |
 | `POST /internal/verify-key` | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels }`. Cached in the Gateway for 60 seconds. |
-| `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider }` for `:modelId`, decrypting AES-256-GCM `provider.credentials` in memory for worker provisioning. |
+| `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider, fallbackProviders }` for `:modelId`, decrypting AES-256-GCM credentials on primary and ordered fallback providers in memory. |
+| `GET /internal/leases` | Lists persisted active `worker_leases` rows enriched with decrypted `provider` records so a restarting Gateway can re-adopt or terminate orphaned cloud workers. |
+| `POST /internal/leases` | Upserts an active worker lease (`workerId`, `deploymentId`, `modelId`, `providerId`, `providerInstanceId`, `inferenceBaseUrl`, `idleTimeoutSec`). |
+| `DELETE /internal/leases/:workerId` | Deletes a persisted worker lease once terminated. |
 | `POST /internal/usage` | Records per-request `promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, and `totalLatencyMs`. |
 
 ---

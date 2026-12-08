@@ -2,7 +2,7 @@
 
 ## 1. Control Plane Fallback Topologies, Worker Leases & Key Revocation
 
-- [ ] 1.1 Add `"remote-node"` provider kind, idempotent `fallback_provider_ids` and `max_concurrent_per_worker` columns on `deployments`, `worker_leases` table and `/internal/leases` CRUD endpoints, and `GET /api/v1/keys` + `DELETE /api/v1/keys/:id` routes (`packages/db`, `apps/control-plane`, `docs/api-reference.md`), verifying unit and migration tests pass via `bun test` and `bun run typecheck`
+- [x] 1.1 Add `"remote-node"` provider kind, idempotent `fallback_provider_ids` and `max_concurrent_per_worker` columns on `deployments`, `worker_leases` table and `/internal/leases` CRUD endpoints, and `GET /api/v1/keys` + `DELETE /api/v1/keys/:id` routes (`packages/db`, `apps/control-plane`, `docs/api-reference.md`), verifying unit and migration tests pass via `bun test` and `bun run typecheck`
 
 ## 2. Reverse WebSocket Worker Tunnel & Standby Node Mode
 

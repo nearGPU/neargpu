@@ -146,7 +146,8 @@ export type ProviderKind =
   | "akash"
   | "openstack"
   | "prime-intellect"
-  | "runpod";
+  | "runpod"
+  | "remote-node";
 
 export type EngineKind = "llama-server" | "mistral-rs";
 
@@ -198,11 +199,32 @@ export const deployments = pgTable("deployments", {
   providerId: text("provider_id")
     .notNull()
     .references(() => computeProviders.id, { onDelete: "restrict" }),
+  fallbackProviderIds: jsonb("fallback_provider_ids")
+    .$type<string[]>()
+    .notNull()
+    .default([]),
   instanceType: text("instance_type").notNull().default("g6e.xlarge"),
   minReplicas: integer("min_replicas").notNull().default(0),
   maxReplicas: integer("max_replicas").notNull().default(2),
+  maxConcurrentPerWorker: integer("max_concurrent_per_worker")
+    .notNull()
+    .default(4),
   idleTimeoutSec: integer("idle_timeout_sec").notNull().default(600),
   status: text("status").notNull().default("scaled_to_zero"), // "scaled_to_zero" | "provisioning" | "ready" | "draining"
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const workerLeases = pgTable("worker_leases", {
+  workerId: text("worker_id").primaryKey(),
+  deploymentId: text("deployment_id").references(() => deployments.id, {
+    onDelete: "cascade",
+  }),
+  modelId: text("model_id").notNull(),
+  providerId: text("provider_id").notNull(),
+  providerInstanceId: text("provider_instance_id").notNull(),
+  inferenceBaseUrl: text("inference_base_url").notNull(),
+  idleTimeoutSec: integer("idle_timeout_sec").notNull().default(600),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });

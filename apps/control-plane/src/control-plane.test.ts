@@ -346,12 +346,196 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         "http://localhost:3001/api/v1/usage?limit=0",
       );
       expect(badLimitRes.status).toBe(400);
+
+      // 8. Remote-node primary provider + ordered fallbackProviders + worker_leases CRUD
+      const remoteProvRes = await app.request(
+        "http://localhost:3001/api/v1/providers",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "mac-studio-m2-ultra",
+            name: "Home Mac Studio Standby Metal",
+            kind: "remote-node",
+            region: "lan",
+          }),
+        },
+      );
+      expect(remoteProvRes.status).toBe(201);
+
+      const hybridModelRes = await app.request(
+        "http://localhost:3001/api/v1/models",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "qwen3-hybrid",
+            displayName: "Qwen3 Hybrid Standby -> Cloud Burst",
+            hfRepo: "unsloth/Qwen3-8B-GGUF",
+            s3Uri: "s3://r2-weights/Qwen3-8B-Q4_K_M.gguf",
+          }),
+        },
+      );
+      expect(hybridModelRes.status).toBe(201);
+
+      const hybridDepRes = await app.request(
+        "http://localhost:3001/api/v1/deployments",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "dep-qwen3-hybrid",
+            modelId: "qwen3-hybrid",
+            providerId: "mac-studio-m2-ultra",
+            fallbackProviderIds: ["runpod-eu-r2", "local-aws-emulator"],
+            instanceType: "NVIDIA L40S",
+            minReplicas: 0,
+            maxReplicas: 3,
+            maxConcurrentPerWorker: 2,
+            idleTimeoutSec: 300,
+          }),
+        },
+      );
+      expect(hybridDepRes.status).toBe(201);
+
+      const resolvedHybridRes = await app.request(
+        "http://localhost:3001/internal/deployments/qwen3-hybrid",
+        { headers: { "x-internal-secret": "test-gateway-secret" } },
+      );
+      expect(resolvedHybridRes.status).toBe(200);
+      const resolvedHybrid = (await resolvedHybridRes.json()) as {
+        deployment: {
+          fallbackProviderIds: string[];
+          maxReplicas: number;
+          maxConcurrentPerWorker: number;
+        };
+        provider: { id: string; kind: string };
+        fallbackProviders: Array<{
+          id: string;
+          kind: string;
+          credentials: { apiKey?: string } | null;
+        }>;
+      };
+      expect(resolvedHybrid.provider.kind).toBe("remote-node");
+      expect(resolvedHybrid.deployment.maxConcurrentPerWorker).toBe(2);
+      expect(resolvedHybrid.fallbackProviders.map((p) => p.id)).toEqual([
+        "runpod-eu-r2",
+        "local-aws-emulator",
+      ]);
+      expect(resolvedHybrid.fallbackProviders[0]?.credentials?.apiKey).toBe(
+        "rpa_super_secret_cloud_key",
+      );
+
+      // Persist, list, and delete a cloud worker lease
+      const putLeaseRes = await app.request(
+        "http://localhost:3001/internal/leases",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-internal-secret": "test-gateway-secret",
+          },
+          body: JSON.stringify({
+            workerId: "wrk-lease-1",
+            deploymentId: "dep-qwen3-hybrid",
+            modelId: "qwen3-hybrid",
+            providerId: "runpod-eu-r2",
+            providerInstanceId: "pod-xyz-99",
+            inferenceBaseUrl: "http://10.20.0.4:8080",
+            idleTimeoutSec: 300,
+          }),
+        },
+      );
+      expect(putLeaseRes.status).toBe(201);
+
+      const getLeasesRes = await app.request(
+        "http://localhost:3001/internal/leases",
+        { headers: { "x-internal-secret": "test-gateway-secret" } },
+      );
+      expect(getLeasesRes.status).toBe(200);
+      const getLeasesJson = (await getLeasesRes.json()) as {
+        leases: Array<{
+          workerId: string;
+          providerInstanceId: string;
+          provider: { id: string; credentials: { apiKey?: string } | null } | null;
+        }>;
+      };
+      expect(getLeasesJson.leases.length).toBe(1);
+      expect(getLeasesJson.leases[0]?.workerId).toBe("wrk-lease-1");
+      expect(getLeasesJson.leases[0]?.provider?.credentials?.apiKey).toBe(
+        "rpa_super_secret_cloud_key",
+      );
+
+      const delLeaseRes = await app.request(
+        "http://localhost:3001/internal/leases/wrk-lease-1",
+        {
+          method: "DELETE",
+          headers: { "x-internal-secret": "test-gateway-secret" },
+        },
+      );
+      expect(delLeaseRes.status).toBe(200);
+
+      const afterDelLeases = (await (
+        await app.request("http://localhost:3001/internal/leases", {
+          headers: { "x-internal-secret": "test-gateway-secret" },
+        })
+      ).json()) as { leases: unknown[] };
+      expect(afterDelLeases.leases.length).toBe(0);
+
+      // 9. List redacted API keys & revoke key
+      const listKeysRes = await app.request(
+        "http://localhost:3001/api/v1/keys",
+        { headers: { Authorization: `Bearer ${bearerToken}` } },
+      );
+      expect(listKeysRes.status).toBe(200);
+      const listKeysText = await listKeysRes.text();
+      expect(listKeysText.includes(keyData.rawKey)).toBe(false);
+      const listKeysJson = JSON.parse(listKeysText) as {
+        keys: Array<{ id: string; enabled: boolean; allowedModels: string[] }>;
+      };
+      expect(listKeysJson.keys.length).toBe(1);
+      expect(listKeysJson.keys[0]?.id).toBe(keyDataWithId.id);
+      expect(listKeysJson.keys[0]?.enabled).toBe(true);
+
+      const revokeRes = await app.request(
+        `http://localhost:3001/api/v1/keys/${keyDataWithId.id}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        },
+      );
+      expect(revokeRes.status).toBe(200);
+
+      const verifyRevokedRes = await app.request(
+        "http://localhost:3001/internal/verify-key",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-internal-secret": "test-gateway-secret",
+          },
+          body: JSON.stringify({ token: keyData.rawKey }),
+        },
+      );
+      const verifyRevokedJson = (await verifyRevokedRes.json()) as {
+        valid: boolean;
+      };
+      expect(verifyRevokedJson.valid).toBe(false);
     } finally {
       await close();
     }
   });
 
-  test("bootstrapSchema idempotently adds ttft_ms to pre-existing usage_events table", async () => {
+  test("bootstrapSchema idempotently migrates pre-existing deployments and usage_events tables and creates worker_leases", async () => {
     const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
     try {
       await pglite!.exec(`
@@ -372,10 +556,14 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         );
       `);
       await bootstrapSchema(db, pglite);
-      const res = await pglite!.query<{ column_name: string }>(
-        `SELECT column_name FROM information_schema.columns WHERE table_name = 'usage_events' AND column_name = 'ttft_ms'`,
+      const cols = await pglite!.query<{ table_name: string; column_name: string }>(
+        `SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('usage_events', 'deployments', 'worker_leases')`,
       );
-      expect(res.rows.length).toBe(1);
+      const pairs = new Set(cols.rows.map((r) => `${r.table_name}.${r.column_name}`));
+      expect(pairs.has("usage_events.ttft_ms")).toBe(true);
+      expect(pairs.has("deployments.fallback_provider_ids")).toBe(true);
+      expect(pairs.has("deployments.max_concurrent_per_worker")).toBe(true);
+      expect(pairs.has("worker_leases.worker_id")).toBe(true);
     } finally {
       await close();
     }
