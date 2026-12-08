@@ -1,6 +1,7 @@
 mod auth_cache;
 mod coordinator;
 mod proxy;
+mod tunnel;
 
 use anyhow::Result;
 use auth_cache::AuthVerifier;
@@ -99,10 +100,15 @@ pub fn build_worker_control_router(coordinator: Arc<ScaleToZeroCoordinator>) -> 
                     if !coord.verify_cluster_token(extract_cluster_token(&headers)) {
                         return StatusCode::UNAUTHORIZED.into_response();
                     }
-                    Json(json!({ "workers": coord.fleet_snapshot().await })).into_response()
+                    Json(json!({
+                        "workers": coord.fleet_snapshot().await,
+                        "standbyNodes": coord.tunnels.standby_snapshot().await,
+                    }))
+                    .into_response()
                 },
             ),
         )
+        .route("/internal/tunnel", get(tunnel::handle_tunnel_ws_upgrade))
         .with_state(coordinator)
 }
 
@@ -310,5 +316,264 @@ mod tests {
             ]
         });
         assert_eq!(compute_prefix_hash(&p1), compute_prefix_hash(&p2));
+    }
+
+    #[tokio::test]
+    async fn standby_websocket_tunnel_wakes_engine_streams_sse_and_stops_on_idle() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use futures_util::{SinkExt, StreamExt};
+        use neargpu_protocol::{GatewayToNodeFrame, NodeToGatewayFrame};
+        use tokio::net::TcpStream;
+        use tokio_tungstenite::{
+            client_async,
+            tungstenite::{client::IntoClientRequest, protocol::Message},
+        };
+
+        // 1. Mock Control Plane resolving a `remote-node` deployment with 1s idle timeout
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_app = Router::new()
+            .route(
+                "/internal/verify-key",
+                post(|| async {
+                    Json(json!({
+                        "valid": true,
+                        "keyId": "key-tunnel-test",
+                        "allowedModels": ["qwen-coder"]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/deployments/{model_id}",
+                get(|| async {
+                    Json(json!({
+                        "deployment": {
+                            "id": "dep-remote-mac",
+                            "modelId": "qwen-coder",
+                            "providerId": "mac-studio",
+                            "fallbackProviderIds": [],
+                            "instanceType": "apple-silicon",
+                            "minReplicas": 0,
+                            "maxReplicas": 1,
+                            "maxConcurrentPerWorker": 4,
+                            "idleTimeoutSec": 1,
+                            "status": "scaled_to_zero"
+                        },
+                        "model": {
+                            "id": "qwen-coder",
+                            "displayName": "Qwen3",
+                            "hfRepo": "unsloth/Qwen3",
+                            "s3Uri": "s3://w/qwen.gguf",
+                            "format": "gguf",
+                            "engine": "llama-server",
+                            "vramRequiredMb": 4096,
+                            "engineConfig": {
+                                "contextLength": 8192,
+                                "toolCallGrammar": true,
+                                "cacheReuseTokens": 256,
+                                "extraArgs": []
+                            }
+                        },
+                        "provider": {
+                            "id": "mac-studio",
+                            "name": "Mac Studio Standby",
+                            "kind": "remote-node",
+                            "endpointUrl": null,
+                            "region": "lan",
+                            "credentials": null,
+                            "s3EndpointUrl": null
+                        },
+                        "fallbackProviders": []
+                    }))
+                }),
+            )
+            .route(
+                "/internal/usage",
+                post(|| async { (StatusCode::CREATED, Json(json!({ "id": "u-tun" }))) }),
+            );
+        let cp_srv = tokio::spawn(async move {
+            let _ = axum::serve(cp_listener, cp_app).await;
+        });
+
+        // 2. Start Gateway with public + worker control routes
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let cp_url = format!("http://{cp_addr}");
+        let coord = ScaleToZeroCoordinator::new(
+            cp_url.clone(),
+            "sec".to_string(),
+            format!("http://{gw_addr}"),
+            Some("cluster-tok-ws".to_string()),
+        );
+        let pub_state = PublicGatewayState {
+            auth: Arc::new(AuthVerifier::new(cp_url, "sec".to_string())),
+            coordinator: Arc::clone(&coord),
+            http: reqwest::Client::new(),
+            control_plane_url: format!("http://{cp_addr}"),
+            internal_secret: "sec".to_string(),
+        };
+        let gw_app = Router::new()
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .with_state(pub_state)
+            .merge(build_worker_control_router(Arc::clone(&coord)));
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        // 3. Reject unauthenticated HTTP and WebSocket upgrade attempts on /internal/tunnel
+        let unauth_res = reqwest::Client::new()
+            .get(format!("http://{gw_addr}/internal/tunnel"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_res.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let unauth_ws_req = format!("ws://{gw_addr}/internal/tunnel")
+            .into_client_request()
+            .unwrap();
+        let unauth_tcp = TcpStream::connect(gw_addr).await.unwrap();
+        let unauth_ws_err = client_async(unauth_ws_req, unauth_tcp).await.unwrap_err();
+        assert!(
+            unauth_ws_err.to_string().contains("401"),
+            "expected 401 on unauthenticated WebSocket upgrade, got {unauth_ws_err}"
+        );
+
+        // 4. Connect simulated remote Mac standby node via outbound WebSocket
+        let ws_url = format!("ws://{gw_addr}/internal/tunnel");
+        let mut ws_req = ws_url.into_client_request().unwrap();
+        ws_req.headers_mut().insert(
+            "x-cluster-token",
+            axum::http::HeaderValue::from_static("cluster-tok-ws"),
+        );
+        let tcp = TcpStream::connect(gw_addr).await.unwrap();
+        let (ws_stream, _) = client_async(ws_req, tcp).await.unwrap();
+        let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+        let hello = serde_json::to_string(&NodeToGatewayFrame::StandbyHello {
+            node_id: "mac-studio-2".to_string(),
+            hostname: "mac-studio.local".to_string(),
+            vram_mb: 65536,
+        })
+        .unwrap();
+        ws_sink.send(Message::Text(hello.into())).await.unwrap();
+
+        let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<String>();
+        let node_task = tokio::spawn(async move {
+            let mut stopped_tx_opt = Some(stopped_tx);
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                match msg {
+                    Message::Text(txt) => {
+                        let frame: GatewayToNodeFrame = serde_json::from_str(&txt).unwrap();
+                        match frame {
+                            GatewayToNodeFrame::SpawnEngine {
+                                request_id,
+                                worker_id,
+                                bootstrap,
+                            } => {
+                                let ready = serde_json::to_string(&NodeToGatewayFrame::EngineReady {
+                                    request_id,
+                                    worker_id,
+                                    model_id: bootstrap.model_id,
+                                })
+                                .unwrap();
+                                ws_sink.send(Message::Text(ready.into())).await.unwrap();
+                            }
+                            GatewayToNodeFrame::HttpRequest { stream_id, .. } => {
+                                let head =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseHead {
+                                        stream_id: stream_id.clone(),
+                                        status: 200,
+                                        content_type: "text/event-stream".to_string(),
+                                    })
+                                    .unwrap();
+                                ws_sink.send(Message::Text(head.into())).await.unwrap();
+
+                                let sse_payload = concat!(
+                                    "data: {\"choices\":[{\"delta\":{\"content\":\"REMOTE_MAC_OK\"}}]}\n\n",
+                                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":6}}\n\n",
+                                    "data: [DONE]\n\n"
+                                );
+                                let chunk =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseChunk {
+                                        stream_id: stream_id.clone(),
+                                        chunk_b64: BASE64.encode(sse_payload.as_bytes()),
+                                    })
+                                    .unwrap();
+                                ws_sink.send(Message::Text(chunk.into())).await.unwrap();
+
+                                let end =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseEnd {
+                                        stream_id,
+                                        error: None,
+                                    })
+                                    .unwrap();
+                                ws_sink.send(Message::Text(end.into())).await.unwrap();
+                            }
+                            GatewayToNodeFrame::StopEngine {
+                                request_id,
+                                worker_id,
+                            } => {
+                                let stopped =
+                                    serde_json::to_string(&NodeToGatewayFrame::EngineStopped {
+                                        request_id,
+                                        worker_id: worker_id.clone(),
+                                    })
+                                    .unwrap();
+                                ws_sink.send(Message::Text(stopped.into())).await.unwrap();
+                                if let Some(tx) = stopped_tx_opt.take() {
+                                    let _ = tx.send(worker_id);
+                                }
+                            }
+                        }
+                    }
+                    Message::Ping(p) => {
+                        let _ = ws_sink.send(Message::Pong(p)).await;
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Wait briefly for StandbyHello registration
+        for _ in 0..20 {
+            if !coord.tunnels.standby_snapshot().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(coord.tunnels.standby_snapshot().await.len(), 1);
+
+        // 5. Send cold-start streaming completion -> wakes standby Mac over WebSocket & streams SSE back!
+        let chat_res = reqwest::Client::new()
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_tunnel")
+            .json(&json!({
+                "model": "qwen-coder",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "Hello remote Mac!" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_res.status(), reqwest::StatusCode::OK);
+        let sse_text = chat_res.text().await.unwrap();
+        assert!(sse_text.contains(": keepalive"));
+        assert!(sse_text.contains("REMOTE_MAC_OK"));
+
+        // 6. Wait for 1s idle timeout -> Gateway sends StopEngine over WebSocket & standby returns to busy=false
+        let stopped_worker_id = tokio::time::timeout(Duration::from_secs(4), stopped_rx)
+            .await
+            .expect("timed out waiting for StopEngine over WebSocket")
+            .unwrap();
+        assert!(stopped_worker_id.starts_with("wrk-standby-"));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let snap = coord.tunnels.standby_snapshot().await;
+        assert_eq!(snap.len(), 1);
+        assert!(!snap[0].busy);
+
+        node_task.abort();
+        gw_srv.abort();
+        cp_srv.abort();
     }
 }

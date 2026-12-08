@@ -1,7 +1,9 @@
+use crate::tunnel::TunnelRegistry;
 use anyhow::{Context, Result, anyhow};
 use dashmap::DashMap;
 use neargpu_protocol::{
-    NodeRegistrationRequest, ProviderRecord, ResolvedDeploymentTopology, WorkerBootstrapPayload,
+    NodeRegistrationRequest, ProviderKind, ProviderRecord, ResolvedDeploymentTopology,
+    WorkerBootstrapPayload,
 };
 use neargpu_provisioner::{InstanceHandle, SpawnWorkerRequest, build_provider_from_record};
 use serde::Serialize;
@@ -87,6 +89,7 @@ pub struct ScaleToZeroCoordinator {
     worker_image: String,
     slots: DashMap<String, Arc<Mutex<ModelSlot>>>,
     pending_joins: DashMap<String, PendingJoin>,
+    pub tunnels: Arc<TunnelRegistry>,
 }
 
 impl ScaleToZeroCoordinator {
@@ -107,6 +110,7 @@ impl ScaleToZeroCoordinator {
                 .unwrap_or_else(|_| "ghcr.io/neargpu/node-agent:latest".to_string()),
             slots: DashMap::new(),
             pending_joins: DashMap::new(),
+            tunnels: TunnelRegistry::new(),
         });
 
         let reaper_ref = Arc::clone(&coord);
@@ -197,6 +201,15 @@ impl ScaleToZeroCoordinator {
         let guard = slot.lock().await;
         if let Some(_w) = guard.workers.iter().find(|w| w.worker_id == worker_id) {
             // Note: heartbeats intentionally do NOT reset `last_active_ms`; only real inference traffic keeps the GPU warm!
+        }
+    }
+
+    pub async fn evict_worker_by_id(&self, worker_id: &str) {
+        let keys: Vec<String> = self.slots.iter().map(|e| e.key().clone()).collect();
+        for key in keys {
+            let slot = self.slot_for(&key);
+            let mut guard = slot.lock().await;
+            guard.workers.retain(|w| w.worker_id != worker_id);
         }
     }
 
@@ -348,6 +361,39 @@ impl ScaleToZeroCoordinator {
             },
         );
 
+        if topo.provider.kind == ProviderKind::RemoteNode {
+            self.pending_joins.remove(&join_token);
+            let Some((node_id, worker_id)) = self
+                .tunnels
+                .claim_and_spawn_standby(topo.model.vram_required_mb, bootstrap)
+                .await?
+            else {
+                return Err(anyhow!(
+                    "no connected idle standby remote-node with >= {} MiB VRAM",
+                    topo.model.vram_required_mb
+                ));
+            };
+
+            let worker = Arc::new(WarmWorker {
+                worker_id: worker_id.clone(),
+                provider_instance_id: node_id,
+                deployment_id: topo.deployment.id,
+                model_id: topo.model.id.clone(),
+                inference_base_url: format!("tunnel://{worker_id}"),
+                provider_record: topo.provider,
+                idle_timeout_sec: idle_override,
+                in_flight: AtomicUsize::new(0),
+                last_active_ms: AtomicU64::new(now_epoch_ms()),
+            });
+            let slot = self.slot_for(&topo.model.id);
+            let mut guard = slot.lock().await;
+            guard.workers.push(worker);
+            if let Some(notify) = guard.waking.take() {
+                notify.notify_waiters();
+            }
+            return Ok(());
+        }
+
         let provider = build_provider_from_record(&topo.provider).await?;
         if let Err(err) = provider
             .spawn(&SpawnWorkerRequest {
@@ -398,6 +444,17 @@ impl ScaleToZeroCoordinator {
                         idle_timeout_sec = expired.idle_timeout_sec,
                         "idle TTL reached -> scaling worker down to zero"
                     );
+                    if expired.provider_record.kind == ProviderKind::RemoteNode {
+                        if let Err(err) = self.tunnels.stop_standby_worker(&expired.worker_id).await
+                        {
+                            warn!(
+                                worker_id = %expired.worker_id,
+                                error = %err,
+                                "failed stopping standby tunnel worker"
+                            );
+                        }
+                        continue;
+                    }
                     match build_provider_from_record(&expired.provider_record).await {
                         Ok(provider) => {
                             let handle = InstanceHandle {

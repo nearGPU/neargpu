@@ -9,10 +9,12 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use bytes::Bytes;
-use futures_util::StreamExt;
+use bytes::{Bytes, BytesMut};
+use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use std::{
+    io,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -197,21 +199,17 @@ async fn proxy_inference_request(
             };
 
             let cold_start_ms = lease.cold_start_ms;
-            let upstream_url = format!("{}{}", lease.worker.inference_base_url, upstream_path);
-            let mut req_builder = state_bg
-                .http
-                .post(&upstream_url)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(upstream_body);
-
-            if let Some(anth_ver) = headers.get("anthropic-version") {
-                req_builder = req_builder.header("anthropic-version", anth_ver);
-            }
-
             let mut sse_observer = SseUsageObserver::new();
-            match req_builder.send().await {
-                Ok(up_resp) => {
-                    let mut byte_stream = up_resp.bytes_stream();
+            match dispatch_upstream_request(
+                &state_bg,
+                &lease.worker.inference_base_url,
+                upstream_path,
+                &headers,
+                upstream_body,
+            )
+            .await
+            {
+                Ok((_status, _ct, mut byte_stream)) => {
                     while let Some(chunk_res) = byte_stream.next().await {
                         match chunk_res {
                             Ok(chunk) => {
@@ -272,29 +270,18 @@ async fn proxy_inference_request(
     };
 
     let cold_start_ms = lease.cold_start_ms;
-    let upstream_url = format!("{}{}", lease.worker.inference_base_url, upstream_path);
-    let mut req_builder = state
-        .http
-        .post(&upstream_url)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(upstream_body);
-
-    if let Some(anth_ver) = headers.get("anthropic-version") {
-        req_builder = req_builder.header("anthropic-version", anth_ver);
-    }
-
-    let up_resp = match req_builder.send().await {
-        Ok(r) => r,
+    let (status, content_type, mut byte_stream) = match dispatch_upstream_request(
+        &state,
+        &lease.worker.inference_base_url,
+        upstream_path,
+        &headers,
+        upstream_body,
+    )
+    .await
+    {
+        Ok(res) => res,
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     };
-
-    let status = StatusCode::from_u16(up_resp.status().as_u16()).unwrap_or(StatusCode::OK);
-    let content_type = up_resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json")
-        .to_string();
 
     if is_streaming {
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
@@ -303,7 +290,6 @@ async fn proxy_inference_request(
 
         tokio::spawn(async move {
             let mut sse_observer = SseUsageObserver::new();
-            let mut byte_stream = up_resp.bytes_stream();
             while let Some(chunk_res) = byte_stream.next().await {
                 if let Ok(chunk) = chunk_res {
                     sse_observer.observe_chunk(
@@ -342,11 +328,15 @@ async fn proxy_inference_request(
             .unwrap();
     }
 
-    // Non-streaming JSON response: extract exact token usage before releasing worker lease
-    let resp_bytes = match up_resp.bytes().await {
-        Ok(b) => b,
-        Err(err) => return json_error(StatusCode::BAD_GATEWAY, err.to_string()),
-    };
+    // Non-streaming JSON response: collect body bytes from unified stream before releasing worker lease
+    let mut collected = BytesMut::new();
+    while let Some(chunk_res) = byte_stream.next().await {
+        match chunk_res {
+            Ok(chunk) => collected.extend_from_slice(&chunk),
+            Err(err) => return json_error(StatusCode::BAD_GATEWAY, err.to_string()),
+        }
+    }
+    let resp_bytes = collected.freeze();
 
     let (prompt_tokens, completion_tokens) = serde_json::from_slice::<Value>(&resp_bytes)
         .ok()
@@ -394,6 +384,58 @@ async fn proxy_inference_request(
         .header(header::CONTENT_TYPE, content_type)
         .body(Body::from(resp_bytes))
         .unwrap()
+}
+
+pub type BoxedByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>;
+
+async fn dispatch_upstream_request(
+    state: &PublicGatewayState,
+    inference_base_url: &str,
+    upstream_path: &str,
+    client_headers: &HeaderMap,
+    body: Bytes,
+) -> anyhow::Result<(StatusCode, String, BoxedByteStream)> {
+    if let Some(worker_id) = inference_base_url.strip_prefix("tunnel://") {
+        let mut fwd_headers = vec![("content-type".to_string(), "application/json".to_string())];
+        if let Some(anth_ver) = client_headers
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok())
+        {
+            fwd_headers.push(("anthropic-version".to_string(), anth_ver.to_string()));
+        }
+        let (raw_status, content_type, rx_stream) = state
+            .coordinator
+            .tunnels
+            .proxy_http(worker_id, upstream_path, fwd_headers, body)
+            .await?;
+        let status = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::OK);
+        return Ok((status, content_type, Box::pin(rx_stream)));
+    }
+
+    let upstream_url = format!("{}{}", inference_base_url, upstream_path);
+    let mut req_builder = state
+        .http
+        .post(&upstream_url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+
+    if let Some(anth_ver) = client_headers.get("anthropic-version") {
+        req_builder = req_builder.header("anthropic-version", anth_ver);
+    }
+
+    let up_resp = req_builder.send().await?;
+    let status = StatusCode::from_u16(up_resp.status().as_u16()).unwrap_or(StatusCode::OK);
+    let content_type = up_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    let mapped = up_resp
+        .bytes_stream()
+        .map(|res| res.map_err(io::Error::other));
+    Ok((status, content_type, Box::pin(mapped)))
 }
 
 pub fn prepare_upstream_body(

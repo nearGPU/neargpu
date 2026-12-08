@@ -93,6 +93,9 @@ pub async fn build_provider_from_record(
                 .unwrap_or_else(|| "https://rest.runpod.io/v1".to_string()),
             resolve_api_key(record, "RUNPOD_API_KEY"),
         ))),
+        ProviderKind::RemoteNode => Err(anyhow::anyhow!(
+            "remote-node providers operate over /internal/tunnel WebSockets rather than ComputeProvider::spawn"
+        )),
     }
 }
 

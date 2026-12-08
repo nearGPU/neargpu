@@ -6,7 +6,7 @@
 
 ## 2. Reverse WebSocket Worker Tunnel & Standby Node Mode
 
-- [ ] 2.1 Add WebSocket tunnel frames and `ProviderKind::RemoteNode` in `crates/protocol`, implement `GET /internal/tunnel` WebSocket termination and `tunnel://<worker_id>` HTTP/SSE stream multiplexing in `crates/gateway`, and implement `neargpu-node-agent standby` (and `WORKER_USE_TUNNEL` transport) using locked `tokio-tungstenite` / `tokio-rustls` with `20s` `Ping`/`Pong` keepalives in `crates/node-agent`, verifying tunnel unit tests pass via `cargo test --workspace --offline`
+- [x] 2.1 Add WebSocket tunnel frames and `ProviderKind::RemoteNode` in `crates/protocol`, implement `GET /internal/tunnel` WebSocket termination and `tunnel://<worker_id>` HTTP/SSE stream multiplexing in `crates/gateway`, and implement `neargpu-node-agent standby` (and `WORKER_USE_TUNNEL` transport) using locked `tokio-tungstenite` / `tokio-rustls` with `20s` `Ping`/`Pong` keepalives in `crates/node-agent`, verifying tunnel unit tests pass via `cargo test --workspace --offline`
 
 ## 3. Multi-Replica Autoscaling, Local-First Failover & Lease Reconciliation
 

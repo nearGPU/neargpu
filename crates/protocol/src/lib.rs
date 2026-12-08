@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+fn default_max_concurrent_per_worker() -> u32 {
+    4
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
@@ -8,6 +12,7 @@ pub enum ProviderKind {
     Openstack,
     PrimeIntellect,
     Runpod,
+    RemoteNode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +109,8 @@ pub struct ResolvedDeploymentTopology {
     pub deployment: DeploymentRecord,
     pub model: ModelRecord,
     pub provider: ProviderRecord,
+    #[serde(default)]
+    pub fallback_providers: Vec<ProviderRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,9 +119,13 @@ pub struct DeploymentRecord {
     pub id: String,
     pub model_id: String,
     pub provider_id: String,
+    #[serde(default)]
+    pub fallback_provider_ids: Vec<String>,
     pub instance_type: String,
     pub min_replicas: u32,
     pub max_replicas: u32,
+    #[serde(default = "default_max_concurrent_per_worker")]
+    pub max_concurrent_per_worker: u32,
     pub idle_timeout_sec: u64,
     pub status: String,
 }
@@ -144,4 +155,92 @@ pub struct ProviderRecord {
     pub credentials: Option<ProviderRuntimeCredentials>,
     #[serde(default)]
     pub s3_endpoint_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedWorkerLease {
+    pub worker_id: String,
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+    pub model_id: String,
+    pub provider_id: String,
+    pub provider_instance_id: String,
+    pub inference_base_url: String,
+    pub idle_timeout_sec: u64,
+    #[serde(default)]
+    pub provider: Option<ProviderRecord>,
+}
+
+/// Frames sent from `neargpu-node-agent` to `crates/gateway` over `/internal/tunnel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum NodeToGatewayFrame {
+    #[serde(rename_all = "camelCase")]
+    StandbyHello {
+        node_id: String,
+        hostname: String,
+        vram_mb: u32,
+    },
+    #[serde(rename_all = "camelCase")]
+    EphemeralHello {
+        registration: NodeRegistrationRequest,
+    },
+    #[serde(rename_all = "camelCase")]
+    EngineReady {
+        request_id: String,
+        worker_id: String,
+        model_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    EngineError {
+        request_id: String,
+        message: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    EngineStopped {
+        request_id: String,
+        worker_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    HttpResponseHead {
+        stream_id: String,
+        status: u16,
+        content_type: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    HttpResponseChunk {
+        stream_id: String,
+        chunk_b64: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    HttpResponseEnd {
+        stream_id: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+}
+
+/// Frames sent from `crates/gateway` to `neargpu-node-agent` over `/internal/tunnel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum GatewayToNodeFrame {
+    #[serde(rename_all = "camelCase")]
+    SpawnEngine {
+        request_id: String,
+        worker_id: String,
+        bootstrap: WorkerBootstrapPayload,
+    },
+    #[serde(rename_all = "camelCase")]
+    StopEngine {
+        request_id: String,
+        worker_id: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    HttpRequest {
+        stream_id: String,
+        path: String,
+        headers: Vec<(String, String)>,
+        body_b64: String,
+    },
 }

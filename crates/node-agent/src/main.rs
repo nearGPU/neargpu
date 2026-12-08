@@ -1,5 +1,6 @@
 mod engine;
 mod s3_sync;
+pub mod tunnel;
 
 use anyhow::{Context, Result, anyhow};
 use engine::build_engine_backend;
@@ -7,8 +8,12 @@ use neargpu_protocol::{
     NodeHeartbeatRequest, NodeRegistrationRequest, ProviderRuntimeCredentials,
     WorkerBootstrapPayload,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use tracing::{info, warn};
+use tunnel::{
+    RealS3EngineSpawner, SpawnedLocalEngine, StandbyTunnelConfig, run_ephemeral_worker_tunnel,
+    run_standby_daemon,
+};
 use uuid::Uuid;
 
 pub fn build_s3_credentials_override(
@@ -49,6 +54,64 @@ async fn main() -> Result<()> {
             .await;
     }
 
+    if args.get(1).map(|s| s.as_str()) == Some("standby") {
+        let mut gateway_url = std::env::var("GATEWAY_CONTROL_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
+        let mut cluster_token = std::env::var("GATEWAY_CLUSTER_TOKEN").ok();
+        let mut node_id = std::env::var("NODE_ID")
+            .unwrap_or_else(|_| format!("standby-{}", &Uuid::new_v4().to_string()[..8]));
+        let mut vram_mb = std::env::var("NODE_VRAM_MB")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(32768);
+        let mut connect_once = std::env::var("STANDBY_CONNECT_ONCE").as_deref() == Ok("1");
+
+        let mut i = 2;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--gateway-url" if i + 1 < args.len() => {
+                    gateway_url = args[i + 1].clone();
+                    i += 2;
+                }
+                "--cluster-token" if i + 1 < args.len() => {
+                    cluster_token = Some(args[i + 1].clone());
+                    i += 2;
+                }
+                "--node-id" if i + 1 < args.len() => {
+                    node_id = args[i + 1].clone();
+                    i += 2;
+                }
+                "--vram-mb" if i + 1 < args.len() => {
+                    vram_mb = args[i + 1].parse().context("invalid --vram-mb integer")?;
+                    i += 2;
+                }
+                "--once" => {
+                    connect_once = true;
+                    i += 1;
+                }
+                other => return Err(anyhow!("unknown standby flag '{other}'")),
+            }
+        }
+
+        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| node_id.clone());
+        let cache_dir = PathBuf::from(
+            std::env::var("WORKER_CACHE_DIR").unwrap_or_else(|_| ".data/worker-cache".to_string()),
+        );
+        let spawner = Arc::new(RealS3EngineSpawner { cache_dir });
+        return run_standby_daemon(
+            StandbyTunnelConfig {
+                gateway_url,
+                cluster_token,
+                node_id,
+                hostname,
+                vram_mb,
+                connect_once,
+            },
+            spawner,
+        )
+        .await;
+    }
+
     let bootstrap_raw = std::env::var("WORKER_BOOTSTRAP_JSON")
         .context("missing WORKER_BOOTSTRAP_JSON env var")?;
     let bootstrap: WorkerBootstrapPayload =
@@ -77,6 +140,28 @@ async fn main() -> Result<()> {
     let mut running = backend
         .start(&bootstrap.model_id, &weights_path, &bootstrap.engine_config)
         .await?;
+
+    // Optional zero-inbound-port reverse WebSocket tunnel mode (`WORKER_USE_TUNNEL=1`)
+    if std::env::var("WORKER_USE_TUNNEL").as_deref() == Ok("1") {
+        let registration = NodeRegistrationRequest {
+            worker_id: worker_id.clone(),
+            provider_instance_id: provider_instance_id.clone(),
+            deployment_id: bootstrap.deployment_id.clone(),
+            model_id: bootstrap.model_id.clone(),
+            inference_base_url: format!("tunnel://{worker_id}"),
+            join_token: bootstrap.join_token.clone(),
+        };
+        return run_ephemeral_worker_tunnel(
+            &bootstrap.gateway_control_url,
+            bootstrap.cluster_token.as_deref(),
+            registration,
+            SpawnedLocalEngine {
+                base_url: running.base_url,
+                child: Some(running.child),
+            },
+        )
+        .await;
+    }
 
     // 3. Register outbound with Rust Gateway control plane (sending `x-cluster-token` when configured)
     let http = reqwest::Client::new();
@@ -178,5 +263,22 @@ mod tests {
 
         bootstrap.s3_access_key_id = None;
         assert!(build_s3_credentials_override(&bootstrap).is_none());
+    }
+
+    #[test]
+    fn normalizes_http_and_https_gateway_urls_to_ws_tunnel_endpoints() {
+        use crate::tunnel::normalize_tunnel_ws_url;
+        assert_eq!(
+            normalize_tunnel_ws_url("http://127.0.0.1:8080/"),
+            "ws://127.0.0.1:8080/internal/tunnel"
+        );
+        assert_eq!(
+            normalize_tunnel_ws_url("https://gw.example.com"),
+            "wss://gw.example.com/internal/tunnel"
+        );
+        assert_eq!(
+            normalize_tunnel_ws_url("wss://gw.example.com/internal/tunnel"),
+            "wss://gw.example.com/internal/tunnel"
+        );
     }
 }
