@@ -10,7 +10,7 @@
 
 ## 3. Multi-Replica Autoscaling, Local-First Failover & Lease Reconciliation
 
-- [ ] 3.1 Extend `ScaleToZeroCoordinator` in `crates/gateway/src/coordinator.rs` to autoscale `1 -> maxReplicas` when active workers reach `maxConcurrentPerWorker`, prefer connected `"remote-node"` standby workers before failing over across ordered `fallbackProviders`, and persist/reconcile `worker_leases` on startup, verifying autoscaling, failover, and lease-reconcile unit tests pass via `cargo test --workspace --offline`
+- [x] 3.1 Extend `ScaleToZeroCoordinator` in `crates/gateway/src/coordinator.rs` to autoscale `1 -> maxReplicas` when active workers reach `maxConcurrentPerWorker`, prefer connected `"remote-node"` standby workers before failing over across ordered `fallbackProviders`, and persist/reconcile `worker_leases` on startup, verifying autoscaling, failover, and lease-reconcile unit tests pass via `cargo test --workspace --offline`
 
 ## 4. Operator CLI (`ngpu`) & Cloudflare Durable-Object Gateway Target
 

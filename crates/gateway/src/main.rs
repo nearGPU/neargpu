@@ -576,4 +576,608 @@ mod tests {
         gw_srv.abort();
         cp_srv.abort();
     }
+
+    #[tokio::test]
+    async fn autoscaling_prefers_standby_remote_node_bursts_to_cloud_fallback_and_caps_at_max_replicas()
+     {
+        use axum::routing::delete;
+        use base64::Engine as _;
+        use futures_util::{SinkExt, StreamExt};
+        use neargpu_protocol::{
+            DeploymentRecord, GatewayToNodeFrame, ModelRecord, NodeToGatewayFrame,
+            PersistedWorkerLease, ProviderKind, ProviderRecord, ProviderRuntimeCredentials,
+            ResolvedDeploymentTopology,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpStream;
+        use tokio::sync::Mutex;
+        use tokio_tungstenite::{
+            client_async,
+            tungstenite::{Message, client::IntoClientRequest},
+        };
+
+        // 1. Mock broken primary cloud fallback (returns HTTP 500 on POST /pods)
+        let broken_calls = Arc::new(AtomicUsize::new(0));
+        let broken_calls_h = Arc::clone(&broken_calls);
+        let broken_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broken_addr = broken_listener.local_addr().unwrap();
+        let broken_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/pods",
+                post(move || {
+                    let c = Arc::clone(&broken_calls_h);
+                    async move {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                }),
+            );
+            let _ = axum::serve(broken_listener, app).await;
+        });
+
+        // 2. Mock healthy secondary cloud fallback (RunPod REST v1) + simulated cloud worker HTTP server
+        let cloud_wrk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_wrk_addr = cloud_wrk_listener.local_addr().unwrap();
+        let cloud_wrk_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/chat/completions",
+                    post(|| async { Json(json!({ "ok": true })) }),
+                );
+            let _ = axum::serve(cloud_wrk_listener, app).await;
+        });
+
+        let spawned_pods = Arc::new(AtomicUsize::new(0));
+        let terminated_pods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawned_pods_h = Arc::clone(&spawned_pods);
+        let terminated_pods_h = Arc::clone(&terminated_pods);
+
+        let runpod_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runpod_addr = runpod_listener.local_addr().unwrap();
+        let runpod_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/pods",
+                    post(move |Json(payload): Json<serde_json::Value>| {
+                        let count = spawned_pods_h.fetch_add(1, Ordering::SeqCst) + 1;
+                        let pod_id = format!("pod_overflow_{count}");
+                        let pod_id_reg = pod_id.clone();
+                        let bootstrap_str = payload["env"]["WORKER_BOOTSTRAP_JSON"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        let bootstrap: WorkerBootstrapPayload =
+                            serde_json::from_str(&bootstrap_str).unwrap();
+                        let worker_base = format!("http://{cloud_wrk_addr}");
+
+                        tokio::spawn(async move {
+                            let mut req = reqwest::Client::new()
+                                .post(format!(
+                                    "{}/internal/nodes/register",
+                                    bootstrap.gateway_control_url
+                                ))
+                                .json(&NodeRegistrationRequest {
+                                    worker_id: format!("wrk-cloud-{count}"),
+                                    provider_instance_id: pod_id_reg,
+                                    deployment_id: bootstrap.deployment_id,
+                                    model_id: bootstrap.model_id,
+                                    inference_base_url: worker_base,
+                                    join_token: bootstrap.join_token,
+                                });
+                            if let Some(tok) = bootstrap.cluster_token {
+                                req = req.header("x-cluster-token", tok);
+                            }
+                            let _ = req.send().await;
+                        });
+
+                        async move { (StatusCode::CREATED, Json(json!({ "id": pod_id }))) }
+                    }),
+                )
+                .route(
+                    "/pods/{pod_id}",
+                    delete(move |Path(pod_id): Path<String>| {
+                        let term = Arc::clone(&terminated_pods_h);
+                        async move {
+                            term.lock().await.push(pod_id);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                );
+            let _ = axum::serve(runpod_listener, app).await;
+        });
+
+        // 3. Mock Control Plane serving deployment topology and tracking persisted worker_leases
+        let persisted_leases: Arc<Mutex<Vec<PersistedWorkerLease>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let leases_get = Arc::clone(&persisted_leases);
+        let leases_post = Arc::clone(&persisted_leases);
+        let leases_del = Arc::clone(&persisted_leases);
+
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/internal/deployments/{model_id}",
+                    get(move |Path(model_id): Path<String>| async move {
+                        Json(ResolvedDeploymentTopology {
+                            deployment: DeploymentRecord {
+                                id: "dep-autoscale".to_string(),
+                                model_id: model_id.clone(),
+                                provider_id: "mac-pool".to_string(),
+                                fallback_provider_ids: vec![
+                                    "broken-cloud".to_string(),
+                                    "runpod-burst".to_string(),
+                                ],
+                                instance_type: "NVIDIA RTX A6000".to_string(),
+                                min_replicas: 0,
+                                max_replicas: 2,
+                                max_concurrent_per_worker: 1,
+                                idle_timeout_sec: 1,
+                                status: "ready".to_string(),
+                            },
+                            model: ModelRecord {
+                                id: model_id,
+                                display_name: "Qwen Scale".to_string(),
+                                hf_repo: "Qwen/Qwen3".to_string(),
+                                s3_uri: "s3://weights/qwen.gguf".to_string(),
+                                format: "gguf".to_string(),
+                                engine: EngineKind::LlamaServer,
+                                vram_required_mb: 8192,
+                                engine_config: ModelEngineConfig {
+                                    context_length: 8192,
+                                    tool_call_grammar: true,
+                                    cache_reuse_tokens: 256,
+                                    extra_args: vec![],
+                                },
+                            },
+                            provider: ProviderRecord {
+                                id: "mac-pool".to_string(),
+                                name: "Standby Mac Pool".to_string(),
+                                kind: ProviderKind::RemoteNode,
+                                endpoint_url: None,
+                                region: "local".to_string(),
+                                credentials: None,
+                                s3_endpoint_url: None,
+                            },
+                            fallback_providers: vec![
+                                ProviderRecord {
+                                    id: "broken-cloud".to_string(),
+                                    name: "Broken Cloud".to_string(),
+                                    kind: ProviderKind::Runpod,
+                                    endpoint_url: Some(format!("http://{broken_addr}")),
+                                    region: "us-east-1".to_string(),
+                                    credentials: Some(ProviderRuntimeCredentials {
+                                        api_key: Some("rp_broken".to_string()),
+                                        ..Default::default()
+                                    }),
+                                    s3_endpoint_url: None,
+                                },
+                                ProviderRecord {
+                                    id: "runpod-burst".to_string(),
+                                    name: "RunPod Burst".to_string(),
+                                    kind: ProviderKind::Runpod,
+                                    endpoint_url: Some(format!("http://{runpod_addr}")),
+                                    region: "eu-ro-1".to_string(),
+                                    credentials: Some(ProviderRuntimeCredentials {
+                                        api_key: Some("rp_valid".to_string()),
+                                        s3_endpoint_url: Some(
+                                            "https://acct.r2.cloudflarestorage.com".to_string(),
+                                        ),
+                                        s3_access_key_id: Some("r2-key".to_string()),
+                                        s3_secret_access_key: Some("r2-sec".to_string()),
+                                        ..Default::default()
+                                    }),
+                                    s3_endpoint_url: Some(
+                                        "https://acct.r2.cloudflarestorage.com".to_string(),
+                                    ),
+                                },
+                            ],
+                        })
+                    }),
+                )
+                .route(
+                    "/internal/leases",
+                    get(move || {
+                        let l = Arc::clone(&leases_get);
+                        async move {
+                            let rows = l.lock().await.clone();
+                            Json(json!({ "leases": rows }))
+                        }
+                    })
+                    .post(move |Json(payload): Json<PersistedWorkerLease>| {
+                        let l = Arc::clone(&leases_post);
+                        async move {
+                            let mut guard = l.lock().await;
+                            guard.retain(|x| x.worker_id != payload.worker_id);
+                            guard.push(payload);
+                            (StatusCode::CREATED, Json(json!({ "ok": true })))
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/leases/{worker_id}",
+                    delete(move |Path(worker_id): Path<String>| {
+                        let l = Arc::clone(&leases_del);
+                        async move {
+                            l.lock().await.retain(|x| x.worker_id != worker_id);
+                            Json(json!({ "workerId": worker_id, "deleted": true }))
+                        }
+                    }),
+                );
+            let _ = axum::serve(cp_listener, app).await;
+        });
+
+        // 4. Start Gateway worker control router
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let coord = ScaleToZeroCoordinator::new(
+            format!("http://{cp_addr}"),
+            "internal-sec".to_string(),
+            format!("http://{gw_addr}"),
+            Some("cluster-tok-scale".to_string()),
+        );
+        let gw_app = build_worker_control_router(Arc::clone(&coord));
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        // PHASE A: No standby Mac connected -> fails over across mac-pool -> broken-cloud -> runpod-burst
+        {
+            let lease_a = coord.acquire_worker("qwen-scale", 11).await.unwrap();
+            assert_eq!(lease_a.worker.provider_record.id, "runpod-burst");
+            assert_eq!(broken_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(spawned_pods.load(Ordering::SeqCst), 1);
+            assert_eq!(persisted_leases.lock().await.len(), 1);
+        }
+        // Wait for 1s idle timeout -> cloud pod is terminated and its persisted lease deleted
+        for _ in 0..40 {
+            if !coord.has_warm_worker("qwen-scale").await
+                && persisted_leases.lock().await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!coord.has_warm_worker("qwen-scale").await);
+        assert_eq!(
+            terminated_pods.lock().await.as_slice(),
+            &["pod_overflow_1".to_string()]
+        );
+        assert!(persisted_leases.lock().await.is_empty());
+
+        // PHASE B: Connect 1 standby Mac -> prefers local standby first, then scales out 1 -> 2 to cloud on concurrency saturation
+        let ws_url = format!("ws://{gw_addr}/internal/tunnel");
+        let mut ws_req = ws_url.into_client_request().unwrap();
+        ws_req.headers_mut().insert(
+            "x-cluster-token",
+            axum::http::HeaderValue::from_static("cluster-tok-scale"),
+        );
+        let tcp = TcpStream::connect(gw_addr).await.unwrap();
+        let (ws_stream, _) = client_async(ws_req, tcp).await.unwrap();
+        let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+        let hello = serde_json::to_string(&NodeToGatewayFrame::StandbyHello {
+            node_id: "mac-mini-m4".to_string(),
+            hostname: "mac-mini.local".to_string(),
+            vram_mb: 32768,
+        })
+        .unwrap();
+        ws_sink.send(Message::Text(hello.into())).await.unwrap();
+
+        let node_task = tokio::spawn(async move {
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                if let Message::Text(txt) = msg {
+                    if let Ok(frame) = serde_json::from_str::<GatewayToNodeFrame>(&txt) {
+                        match frame {
+                            GatewayToNodeFrame::SpawnEngine {
+                                request_id,
+                                worker_id,
+                                bootstrap,
+                            } => {
+                                // Verify S3 fallback metadata propagated from topology to credential-free remote-node!
+                                assert_eq!(
+                                    bootstrap.s3_endpoint_url.as_deref(),
+                                    Some("https://acct.r2.cloudflarestorage.com")
+                                );
+                                assert_eq!(bootstrap.s3_access_key_id.as_deref(), Some("r2-key"));
+                                let ready =
+                                    serde_json::to_string(&NodeToGatewayFrame::EngineReady {
+                                        request_id,
+                                        worker_id,
+                                        model_id: bootstrap.model_id,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(ready.into())).await;
+                            }
+                            GatewayToNodeFrame::StopEngine {
+                                request_id,
+                                worker_id,
+                            } => {
+                                let stopped =
+                                    serde_json::to_string(&NodeToGatewayFrame::EngineStopped {
+                                        request_id,
+                                        worker_id,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(stopped.into())).await;
+                            }
+                            GatewayToNodeFrame::HttpRequest { stream_id, .. } => {
+                                let head =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseHead {
+                                        stream_id: stream_id.clone(),
+                                        status: 200,
+                                        content_type: "application/json".to_string(),
+                                    })
+                                    .unwrap();
+                                let chunk =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseChunk {
+                                        stream_id: stream_id.clone(),
+                                        chunk_b64: base64::engine::general_purpose::STANDARD
+                                            .encode(b"{}"),
+                                    })
+                                    .unwrap();
+                                let end =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseEnd {
+                                        stream_id,
+                                        error: None,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(head.into())).await;
+                                let _ = ws_sink.send(Message::Text(chunk.into())).await;
+                                let _ = ws_sink.send(Message::Text(end.into())).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        for _ in 0..20 {
+            if !coord.tunnels.standby_snapshot().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Request #1 wakes local standby Mac without spawning any new cloud pod!
+        let lease_1 = coord.acquire_worker("qwen-scale", 100).await.unwrap();
+        assert_eq!(lease_1.worker.provider_record.kind, ProviderKind::RemoteNode);
+        assert!(lease_1.worker.inference_base_url.starts_with("tunnel://"));
+        assert_eq!(spawned_pods.load(Ordering::SeqCst), 1); // unchanged from Phase A
+
+        // Request #2 arrives while lease_1 is still in_flight (1 >= max_concurrent_per_worker=1):
+        // immediately routes to warm worker without blocking AND triggers background 1 -> 2 burst to runpod-burst!
+        let lease_2 = coord.acquire_worker("qwen-scale", 200).await.unwrap();
+        assert_eq!(lease_2.worker.worker_id, lease_1.worker.worker_id);
+
+        // Wait for background overflow replica #2 to finish registering
+        for _ in 0..40 {
+            if coord.fleet_snapshot().await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(coord.fleet_snapshot().await.len(), 2);
+        assert_eq!(spawned_pods.load(Ordering::SeqCst), 2); // pod_overflow_2 spawned!
+        assert_eq!(persisted_leases.lock().await.len(), 1); // only cloud pod persisted to worker_leases
+
+        // Request #3 lands directly on the unsaturated cloud overflow replica #2!
+        let lease_3 = coord.acquire_worker("qwen-scale", 300).await.unwrap();
+        assert_eq!(lease_3.worker.provider_record.id, "runpod-burst");
+        assert!(lease_3.worker.inference_base_url.starts_with("http://"));
+
+        // Request #4 arrives while BOTH replicas are saturated -> capped at maxReplicas=2 (no 3rd pod spawned!)
+        let _lease_4 = coord.acquire_worker("qwen-scale", 400).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(spawned_pods.load(Ordering::SeqCst), 2);
+        assert_eq!(coord.fleet_snapshot().await.len(), 2);
+
+        drop(_lease_4);
+        drop(lease_3);
+        drop(lease_2);
+        drop(lease_1);
+
+        node_task.abort();
+        gw_srv.abort();
+        cp_srv.abort();
+        runpod_srv.abort();
+        cloud_wrk_srv.abort();
+        broken_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_readopts_healthy_http_leases_and_terminates_orphaned_cloud_pods()
+     {
+        use axum::routing::delete;
+        use neargpu_protocol::{
+            DeploymentRecord, ModelRecord, PersistedWorkerLease, ProviderKind, ProviderRecord,
+            ProviderRuntimeCredentials, ResolvedDeploymentTopology,
+        };
+        use tokio::sync::Mutex;
+
+        // 1. Live HTTP worker that survived Gateway restart
+        let live_wrk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_wrk_addr = live_wrk_listener.local_addr().unwrap();
+        let live_wrk_srv = tokio::spawn(async move {
+            let app = Router::new().route("/health", get(|| async { StatusCode::OK }));
+            let _ = axum::serve(live_wrk_listener, app).await;
+        });
+
+        // Obtain an unreachable port by binding and immediately dropping the listener
+        let dead_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+
+        // 2. Mock RunPod API recording DELETE /pods/{id} termination calls
+        let terminated_pods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let term_h = Arc::clone(&terminated_pods);
+        let runpod_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runpod_addr = runpod_listener.local_addr().unwrap();
+        let runpod_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/pods/{pod_id}",
+                delete(move |Path(pod_id): Path<String>| {
+                    let t = Arc::clone(&term_h);
+                    async move {
+                        t.lock().await.push(pod_id);
+                        StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+            let _ = axum::serve(runpod_listener, app).await;
+        });
+
+        let runpod_record = ProviderRecord {
+            id: "runpod-reconcile".to_string(),
+            name: "RunPod Reconcile".to_string(),
+            kind: ProviderKind::Runpod,
+            endpoint_url: Some(format!("http://{runpod_addr}")),
+            region: "eu-ro-1".to_string(),
+            credentials: Some(ProviderRuntimeCredentials {
+                api_key: Some("rp_reconcile_secret".to_string()),
+                ..Default::default()
+            }),
+            s3_endpoint_url: None,
+        };
+
+        // 3. Seed 3 persisted leases in mock Control Plane:
+        //    - wrk-healthy-1: reachable /health -> should be re-adopted and kept
+        //    - wrk-orphan-2: unreachable HTTP port -> should be terminated & lease deleted
+        //    - wrk-stale-tunnel-3: tunnel:// from dead WS session -> should be terminated & lease deleted
+        let leases_store: Arc<Mutex<Vec<PersistedWorkerLease>>> = Arc::new(Mutex::new(vec![
+            PersistedWorkerLease {
+                worker_id: "wrk-healthy-1".to_string(),
+                deployment_id: Some("dep-rec".to_string()),
+                model_id: "qwen-rec".to_string(),
+                provider_id: "runpod-reconcile".to_string(),
+                provider_instance_id: "pod_healthy_1".to_string(),
+                inference_base_url: format!("http://{live_wrk_addr}"),
+                idle_timeout_sec: 300,
+                provider: Some(runpod_record.clone()),
+            },
+            PersistedWorkerLease {
+                worker_id: "wrk-orphan-2".to_string(),
+                deployment_id: Some("dep-rec".to_string()),
+                model_id: "qwen-rec".to_string(),
+                provider_id: "runpod-reconcile".to_string(),
+                provider_instance_id: "pod_orphan_77".to_string(),
+                inference_base_url: format!("http://127.0.0.1:{dead_port}"),
+                idle_timeout_sec: 300,
+                provider: Some(runpod_record.clone()),
+            },
+            PersistedWorkerLease {
+                worker_id: "wrk-stale-tunnel-3".to_string(),
+                deployment_id: Some("dep-rec".to_string()),
+                model_id: "qwen-rec".to_string(),
+                provider_id: "runpod-reconcile".to_string(),
+                provider_instance_id: "pod_tunnel_88".to_string(),
+                inference_base_url: "tunnel://wrk-stale-tunnel-3".to_string(),
+                idle_timeout_sec: 300,
+                provider: Some(runpod_record.clone()),
+            },
+        ]));
+
+        let leases_get = Arc::clone(&leases_store);
+        let leases_del = Arc::clone(&leases_store);
+        let topo_prov = runpod_record.clone();
+
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/internal/deployments/{model_id}",
+                    get(move |Path(model_id): Path<String>| {
+                        let p = topo_prov.clone();
+                        async move {
+                            Json(ResolvedDeploymentTopology {
+                                deployment: DeploymentRecord {
+                                    id: "dep-rec".to_string(),
+                                    model_id: model_id.clone(),
+                                    provider_id: "runpod-reconcile".to_string(),
+                                    fallback_provider_ids: vec![],
+                                    instance_type: "NVIDIA RTX A6000".to_string(),
+                                    min_replicas: 0,
+                                    max_replicas: 3,
+                                    max_concurrent_per_worker: 2,
+                                    idle_timeout_sec: 300,
+                                    status: "ready".to_string(),
+                                },
+                                model: ModelRecord {
+                                    id: model_id,
+                                    display_name: "Qwen Rec".to_string(),
+                                    hf_repo: "Qwen/Qwen3".to_string(),
+                                    s3_uri: "s3://weights/qwen.gguf".to_string(),
+                                    format: "gguf".to_string(),
+                                    engine: EngineKind::LlamaServer,
+                                    vram_required_mb: 8192,
+                                    engine_config: ModelEngineConfig {
+                                        context_length: 8192,
+                                        tool_call_grammar: true,
+                                        cache_reuse_tokens: 256,
+                                        extra_args: vec![],
+                                    },
+                                },
+                                provider: p,
+                                fallback_providers: vec![],
+                            })
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/leases",
+                    get(move || {
+                        let l = Arc::clone(&leases_get);
+                        async move {
+                            let rows = l.lock().await.clone();
+                            Json(json!({ "leases": rows }))
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/leases/{worker_id}",
+                    delete(move |Path(worker_id): Path<String>| {
+                        let l = Arc::clone(&leases_del);
+                        async move {
+                            l.lock().await.retain(|x| x.worker_id != worker_id);
+                            Json(json!({ "workerId": worker_id, "deleted": true }))
+                        }
+                    }),
+                );
+            let _ = axum::serve(cp_listener, app).await;
+        });
+
+        let coord = ScaleToZeroCoordinator::new(
+            format!("http://{cp_addr}"),
+            "internal-sec".to_string(),
+            "http://127.0.0.1:8081".to_string(),
+            None,
+        );
+
+        // Wait deterministically for startup reconciliation (idempotent via reconcile_lock)
+        let _ = coord.reconcile_persisted_leases().await.unwrap();
+
+        let fleet = coord.fleet_snapshot().await;
+        assert_eq!(fleet.len(), 1);
+        assert_eq!(fleet[0].worker_id, "wrk-healthy-1");
+        assert_eq!(fleet[0].max_concurrent, 2);
+
+        let mut term = terminated_pods.lock().await.clone();
+        term.sort();
+        assert_eq!(
+            term,
+            vec!["pod_orphan_77".to_string(), "pod_tunnel_88".to_string()]
+        );
+
+        let remaining_leases = leases_store.lock().await.clone();
+        assert_eq!(remaining_leases.len(), 1);
+        assert_eq!(remaining_leases[0].worker_id, "wrk-healthy-1");
+
+        cp_srv.abort();
+        runpod_srv.abort();
+        live_wrk_srv.abort();
+    }
 }
