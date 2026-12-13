@@ -14,7 +14,7 @@
 
 ## 4. Operator CLI (`ngpu`) & Cloudflare Durable-Object Gateway Target
 
-- [ ] 4.1 Create `@neargpu/cli` (`packages/cli` and root `package.json` `ngpu` script) implementing `login` (email and `deviceAuthorization` flow), `providers`, `models push/list`, `deployments`, `keys create/list/revoke`, `node join`, `fleet`, and `usage` with `0600` config file persistence, verifying CLI unit tests pass via `bun test` and `bun run typecheck`
+- [x] 4.1 Create `@neargpu/cli` (`packages/cli` and root `package.json` `ngpu` script) implementing `login` (email and `deviceAuthorization` flow), `providers`, `models push/list`, `deployments`, `keys create/list/revoke`, `node join`, `fleet`, and `usage` with `0600` config file persistence, verifying CLI unit tests pass via `bun test` and `bun run typecheck`
 - [ ] 4.2 Add Cloudflare Containers Durable-Object Gateway wrapper (`infra/cloudflare-gateway/wrangler.jsonc`, `infra/cloudflare-gateway/src/index.ts`) pinning HTTP/SSE and `Upgrade: websocket` `/internal/tunnel` requests to a singleton `gateway.Dockerfile` instance, and document multi-Mac standby, Cloudflare Tunnel/Containers, and `ngpu` CLI workflows in `docs/local-development.md`, `docs/cloud-deployment.md`, and `README.md`, verifying unit tests and typecheck via `bun test` and `bun run typecheck`
 
 ## 5. Offline End-to-End Standby Tunnel & Failover Verification
