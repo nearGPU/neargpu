@@ -19,7 +19,7 @@
 
 ## 5. Offline End-to-End Standby Tunnel & Failover Verification
 
-- [ ] 5.1 Extend `scripts/e2e-offline.ts` to verify `ngpu` CLI key/catalog operations, streaming inference over a reverse-WebSocket `neargpu-node-agent standby` worker on `/internal/tunnel`, and automatic failover to `aws/aws-emulator` EC2 when standby capacity is offline, verifying `bun test`, `cargo test --workspace --offline`, and `bun run e2e:offline` pass
+- [x] 5.1 Extend `scripts/e2e-offline.ts` to verify `ngpu` CLI key/catalog operations, streaming inference over a reverse-WebSocket `neargpu-node-agent standby` worker on `/internal/tunnel`, and automatic failover to `aws/aws-emulator` EC2 when standby capacity is offline, verifying `bun test`, `cargo test --workspace --offline`, and `bun run e2e:offline` pass
 
 ## Workflow follow-up
 

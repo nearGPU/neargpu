@@ -1,8 +1,9 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type Subprocess } from "bun";
 import { runBenchmark } from "../packages/bench/src/index.ts";
+import { runNgpuCli } from "../packages/cli/src/index.ts";
 
 const MODEL_LOCAL_PATH =
   ".data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
@@ -13,7 +14,8 @@ const AWS_EMULATOR_URL =
 const CONTROL_PLANE_URL = "http://127.0.0.1:3001";
 const GATEWAY_PUBLIC_URL = "http://127.0.0.1:8080";
 const GATEWAY_CLUSTER_TOKEN = "e2e-cluster-token-secret-2026";
-const IDLE_TIMEOUT_SEC = 12;
+const INTERNAL_CONTROL_SECRET = "dev-internal-gateway-secret";
+const IDLE_TIMEOUT_SEC = 10;
 
 function assert(cond: unknown, message: string): asserts cond {
   if (!cond) {
@@ -35,10 +37,47 @@ async function waitForHttpOk(url: string, timeoutMs = 20_000) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
+function collectSseTextContent(rawSse: string): string {
+  let content = "";
+  for (const line of rawSse.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:") || trimmed === "data: [DONE]") continue;
+    try {
+      const evt = JSON.parse(trimmed.slice(5).trim()) as {
+        choices?: Array<{ delta?: { content?: string | null } }>;
+      };
+      const piece = evt.choices?.[0]?.delta?.content;
+      if (piece) content += piece;
+    } catch {
+      // ignore non-JSON frame
+    }
+  }
+  return content;
+}
+
 async function main() {
   const children: Subprocess[] = [];
+  const cliTmpDir = await mkdtemp(join(tmpdir(), "neargpu-e2e-cli-"));
+  const cliConfigPath = join(cliTmpDir, "config.json");
+
+  const execNgpuJson = async <T>(args: string[]): Promise<T> => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runNgpuCli([...args, "--json"], {
+      configPath: cliConfigPath,
+      stdout: (l) => out.push(l),
+      stderr: (l) => err.push(l),
+      env: {},
+    });
+    assert(
+      code === 0,
+      `ngpu ${args.join(" ")} failed (exit=${code}): ${err.join("\n")}`,
+    );
+    return JSON.parse(out.join("\n")) as T;
+  };
+
   const cleanup = async () => {
-    for (const proc of children.reverse()) {
+    for (const proc of [...children].reverse()) {
       try {
         proc.kill("SIGTERM");
       } catch {
@@ -46,6 +85,7 @@ async function main() {
       }
     }
     await Bun.sleep(500);
+    await rm(cliTmpDir, { recursive: true, force: true });
   };
 
   process.on("SIGINT", async () => {
@@ -54,7 +94,7 @@ async function main() {
   });
 
   try {
-    console.log("==> [1/9] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
+    console.log("==> [1/11] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
     const seedProc = spawn({
       cmd: [
         "./target/debug/neargpu-node-agent",
@@ -73,13 +113,14 @@ async function main() {
     const seedExit = await seedProc.exited;
     assert(seedExit === 0, `seed-s3 exited with code ${seedExit}`);
 
-    console.log("==> [2/9] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...");
+    console.log("==> [2/11] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...");
     const cpProc = spawn({
       cmd: ["bun", "apps/control-plane/src/server.ts"],
       env: {
         ...process.env,
         CONTROL_PLANE_PORT: "3001",
         DATABASE_URL: `memory://`,
+        INTERNAL_CONTROL_SECRET,
         AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
         DEFAULT_MODEL_S3_URI: MODEL_S3_URI,
         DEFAULT_IDLE_TIMEOUT_SEC: String(IDLE_TIMEOUT_SEC),
@@ -90,12 +131,13 @@ async function main() {
     children.push(cpProc);
     await waitForHttpOk(`${CONTROL_PLANE_URL}/health`);
 
-    console.log("==> [3/9] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
+    console.log("==> [3/11] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
     const gwProc = spawn({
       cmd: ["./target/debug/neargpu-gateway"],
       env: {
         ...process.env,
         CONTROL_PLANE_URL,
+        INTERNAL_CONTROL_SECRET,
         GATEWAY_PUBLIC_CONTROL_URL: GATEWAY_PUBLIC_URL,
         GATEWAY_CLUSTER_TOKEN,
         AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
@@ -121,59 +163,130 @@ async function main() {
     });
     children.push(recProc);
 
-    console.log("==> [4/9] Issuing Better Auth session & scoped `ngpu_sk_...` harness API key...");
+    console.log(
+      "==> [4/11] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first failover topology...",
+    );
     const unauthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`);
     assert(unauthRes.status === 401, `Expected 401 without key, got ${unauthRes.status}`);
 
-    const signUpRes = await fetch(`${CONTROL_PLANE_URL}/api/auth/sign-up/email`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "E2E Harness User",
-        email: `e2e-${Date.now()}@local.inference`,
-        password: "e2e-test-password-123456!",
-      }),
-    });
-    assert(signUpRes.ok, `Better Auth sign-up failed: ${signUpRes.status}`);
-    const signUpJson = (await signUpRes.json()) as { token: string };
-    const bearer = signUpRes.headers.get("set-auth-token") ?? signUpJson.token;
+    await execNgpuJson([
+      "login",
+      "--control-plane-url",
+      CONTROL_PLANE_URL,
+      "--gateway-url",
+      GATEWAY_PUBLIC_URL,
+      "--cluster-token",
+      GATEWAY_CLUSTER_TOKEN,
+      "--email",
+      `e2e-${Date.now()}@local.inference`,
+      "--password",
+      "e2e-test-password-123456!",
+      "--name",
+      "E2E Harness Operator",
+      "--sign-up",
+    ]);
+    const cfgStat = await stat(cliConfigPath);
+    assert(
+      (cfgStat.mode & 0o777) === 0o600,
+      `Expected 0600 config permissions, got ${(cfgStat.mode & 0o777).toString(8)}`,
+    );
 
-    const keyRes = await fetch(`${CONTROL_PLANE_URL}/api/v1/keys`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${bearer}`,
-      },
-      body: JSON.stringify({
-        name: "e2e-opencode-key",
-        allowedModels: ["qwen-coder"],
-      }),
-    });
-    assert(keyRes.status === 201, `Key creation failed: ${keyRes.status}`);
-    const { id: apiKeyId, rawKey: apiKey } = (await keyRes.json()) as {
+    const { id: apiKeyId, rawKey: apiKey } = await execNgpuJson<{
       id: string;
       rawKey: string;
-    };
-    console.log(`    Issued key: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`);
+    }>([
+      "keys",
+      "create",
+      "--name",
+      "e2e-opencode-key",
+      "--models",
+      "qwen-coder,qwen-hybrid",
+    ]);
+    console.log(`    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`);
+
+    // Verify `ngpu keys create -> revoke` immediately blocks gateway authentication
+    const tempKey = await execNgpuJson<{ id: string; rawKey: string }>([
+      "keys",
+      "create",
+      "--name",
+      "e2e-ephemeral-revoked-key",
+      "--models",
+      "qwen-coder",
+    ]);
+    await execNgpuJson(["keys", "revoke", tempKey.id]);
+    const revokedModelsRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`, {
+      headers: { Authorization: `Bearer ${tempKey.rawKey}` },
+    });
+    assert(
+      revokedModelsRes.status === 401,
+      `Expected 401 for revoked ngpu_sk_ key, got ${revokedModelsRes.status}`,
+    );
+
+    // Register hybrid `remote-node` -> `local-aws-emulator` failover deployment via `ngpu` CLI
+    await execNgpuJson([
+      "providers",
+      "add",
+      "--id",
+      "mac-standby-e2e",
+      "--name",
+      "E2E Standby Metal Pool",
+      "--kind",
+      "remote-node",
+    ]);
+    await execNgpuJson([
+      "models",
+      "push",
+      "--id",
+      "qwen-hybrid",
+      "--name",
+      "Qwen3 4B Hybrid Standby + Cloud Failover",
+      "--s3-uri",
+      MODEL_S3_URI,
+      "--vram-mb",
+      "3200",
+      "--skip-seed",
+    ]);
+    await execNgpuJson([
+      "deployments",
+      "create",
+      "--id",
+      "dep-qwen-hybrid",
+      "--model",
+      "qwen-hybrid",
+      "--provider",
+      "mac-standby-e2e",
+      "--fallback-providers",
+      "local-aws-emulator",
+      "--max-replicas",
+      "2",
+      "--max-concurrent",
+      "2",
+      "--idle-timeout",
+      String(IDLE_TIMEOUT_SEC),
+    ]);
 
     const unauthFleetRes = await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`);
     assert(
       unauthFleetRes.status === 401,
       `Expected 401 on /internal/fleet without x-cluster-token, got ${unauthFleetRes.status}`,
     );
+    const unauthTunnelRes = await fetch(`${GATEWAY_PUBLIC_URL}/internal/tunnel`);
+    assert(
+      unauthTunnelRes.status === 401,
+      `Expected 401 on /internal/tunnel without x-cluster-token, got ${unauthTunnelRes.status}`,
+    );
 
-    const fleetBefore = (await (
-      await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`, {
-        headers: { "x-cluster-token": GATEWAY_CLUSTER_TOKEN },
-      })
-    ).json()) as { workers: unknown[] };
+    const fleetBefore = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: unknown[];
+    }>(["fleet"]);
     assert(
       fleetBefore.workers.length === 0,
       `Expected 0 warm workers initially, found ${fleetBefore.workers.length}`,
     );
     console.log("    Verified initial scale = 0 (zero active GPU workers).");
 
-    console.log("==> [5/9] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...");
+    console.log("==> [5/11] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...");
     const t0 = performance.now();
     const streamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -258,17 +371,15 @@ async function main() {
       `Expected structured tool call read_file(Cargo.toml), got tool=${assembledToolName} args=${assembledToolArgs} content=${assembledContent}`,
     );
 
-    const fleetWarm = (await (
-      await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`, {
-        headers: { "x-cluster-token": GATEWAY_CLUSTER_TOKEN },
-      })
-    ).json()) as { workers: Array<{ workerId: string; providerInstanceId: string }> };
+    const fleetWarm = await execNgpuJson<{
+      workers: Array<{ workerId: string; providerInstanceId: string }>;
+    }>(["fleet"]);
     assert(fleetWarm.workers.length === 1, "Expected 1 warm worker after cold start");
     console.log(
       `    Active Worker: ${fleetWarm.workers[0]!.workerId} (EC2 ${fleetWarm.workers[0]!.providerInstanceId})`,
     );
 
-    console.log("==> [6/9] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
+    console.log("==> [6/11] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
     const tWarm = performance.now();
     const warmRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -294,7 +405,7 @@ async function main() {
       `    Warm response in ${warmMs}ms: "${warmJson.choices[0]?.message.content.trim()}"`,
     );
 
-    console.log("==> [7/9] Running real `opencode` CLI harness against private gateway...");
+    console.log("==> [7/11] Running real `opencode` CLI harness against private gateway...");
     const ocTmpHome = "/tmp/neargpu-opencode-home";
     const ocWorkdir = "/tmp/neargpu-opencode-work";
     await Bun.$`mkdir -p ${ocTmpHome} ${ocWorkdir}`.quiet();
@@ -339,7 +450,7 @@ async function main() {
     assert(ocExit === 0 && ocStdout.toUpperCase().includes("PONG"), "OpenCode CLI run failed");
 
     console.log(
-      "==> [8/9] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) against live Metal worker...",
+      "==> [8/11] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) against live Metal worker...",
     );
     const benchOutDir = await mkdtemp(join(tmpdir(), "neargpu-e2e-bench-"));
     try {
@@ -388,18 +499,238 @@ async function main() {
     }
 
     console.log(
-      `==> [9/9] Waiting ${IDLE_TIMEOUT_SEC + 4}s for Idle Scale-to-Zero Reaper & verifying streamed SSE usage telemetry...`,
+      `==> [9/11] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
 
-    const fleetAfter = (await (
-      await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`, {
-        headers: { "x-cluster-token": GATEWAY_CLUSTER_TOKEN },
-      })
-    ).json()) as { workers: unknown[] };
+    const fleetAfterEc2 = await execNgpuJson<{ workers: unknown[] }>(["fleet"]);
     assert(
-      fleetAfter.workers.length === 0,
-      `Expected 0 workers after idle scale-down, found ${fleetAfter.workers.length}`,
+      fleetAfterEc2.workers.length === 0,
+      `Expected 0 workers after idle scale-down, found ${fleetAfterEc2.workers.length}`,
+    );
+
+    console.log(
+      "==> [10/11] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel) & streaming Metal inference...",
+    );
+    const standbyProc = spawn({
+      cmd: [
+        "bun",
+        "packages/cli/src/cli.ts",
+        "--config",
+        cliConfigPath,
+        "node",
+        "join",
+        "--node-id",
+        "e2e-mac-standby",
+        "--vram-mb",
+        "32768",
+        "--once",
+      ],
+      env: {
+        ...process.env,
+        AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+      },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    children.push(standbyProc);
+
+    for (let i = 0; i < 40; i += 1) {
+      const snap = await execNgpuJson<{
+        standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+      }>(["fleet"]);
+      if (snap.standbyNodes.some((n) => n.nodeId === "e2e-mac-standby")) {
+        break;
+      }
+      await Bun.sleep(200);
+    }
+    const standbyIdleSnap = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+    }>(["fleet"]);
+    assert(
+      standbyIdleSnap.standbyNodes.length === 1 &&
+        !standbyIdleSnap.standbyNodes[0]!.busy &&
+        standbyIdleSnap.workers.length === 0,
+      `Expected 1 idle standby node and 0 active workers before request, got ${JSON.stringify(standbyIdleSnap)}`,
+    );
+
+    const tunnelStreamRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid",
+          stream: true,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content: "Reply with the exact word TUNNEL_READY and nothing else.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      tunnelStreamRes.ok,
+      `Standby tunnel streaming completion failed: ${tunnelStreamRes.status}`,
+    );
+    const tunnelRawSse = await tunnelStreamRes.text();
+    const tunnelText = collectSseTextContent(tunnelRawSse);
+    console.log(`    Standby WebSocket tunnel streamed response: "${tunnelText.trim()}"`);
+    assert(
+      tunnelText.toUpperCase().includes("TUNNEL_READY"),
+      `Expected TUNNEL_READY over WebSocket tunnel, got "${tunnelText}"`,
+    );
+
+    const standbyActiveSnap = await execNgpuJson<{
+      workers: Array<{
+        workerId: string;
+        providerId: string;
+        inferenceBaseUrl: string;
+      }>;
+      standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+    }>(["fleet"]);
+    assert(
+      standbyActiveSnap.workers.length === 1 &&
+        standbyActiveSnap.workers[0]!.providerId === "mac-standby-e2e" &&
+        standbyActiveSnap.workers[0]!.inferenceBaseUrl.startsWith("tunnel://"),
+      `Expected active tunnel:// worker on mac-standby-e2e, got ${JSON.stringify(standbyActiveSnap)}`,
+    );
+    assert(
+      standbyActiveSnap.standbyNodes[0]?.busy === true,
+      "Expected standby node busy=true while warm",
+    );
+
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 3}s for standby StopEngine idle unload (returning to 0 MB GPU while keeping WS connected)...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 3) * 1000);
+
+    const standbyStoppedSnap = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+    }>(["fleet"]);
+    assert(
+      standbyStoppedSnap.workers.length === 0 &&
+        standbyStoppedSnap.standbyNodes.length === 1 &&
+        standbyStoppedSnap.standbyNodes[0]!.busy === false,
+      `Expected standby engine unloaded (workers=0, busy=false), got ${JSON.stringify(standbyStoppedSnap)}`,
+    );
+
+    console.log(
+      "==> [11/11] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
+    );
+    standbyProc.kill("SIGTERM");
+    await standbyProc.exited;
+    for (let i = 0; i < 30; i += 1) {
+      const snap = await execNgpuJson<{ standbyNodes: unknown[] }>(["fleet"]);
+      if (snap.standbyNodes.length === 0) break;
+      await Bun.sleep(150);
+    }
+    const disconnectedSnap = await execNgpuJson<{ standbyNodes: unknown[] }>([
+      "fleet",
+    ]);
+    assert(
+      disconnectedSnap.standbyNodes.length === 0,
+      "Expected 0 standby nodes after disconnecting standby daemon",
+    );
+
+    const failoverRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid",
+          stream: true,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content: "Reply with the exact word FAILOVER_READY and nothing else.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      failoverRes.ok,
+      `Failover streaming completion failed: ${failoverRes.status}`,
+    );
+    const failoverText = collectSseTextContent(await failoverRes.text());
+    console.log(`    Failover EC2 streamed response: "${failoverText.trim()}"`);
+    assert(
+      failoverText.toUpperCase().includes("FAILOVER_READY"),
+      `Expected FAILOVER_READY after failing over to local-aws-emulator, got "${failoverText}"`,
+    );
+
+    const failoverFleet = await execNgpuJson<{
+      workers: Array<{
+        workerId: string;
+        providerId: string;
+        inferenceBaseUrl: string;
+      }>;
+    }>(["fleet"]);
+    assert(
+      failoverFleet.workers.length === 1 &&
+        failoverFleet.workers[0]!.providerId === "local-aws-emulator" &&
+        failoverFleet.workers[0]!.inferenceBaseUrl.startsWith("http://"),
+      `Expected fallback worker on local-aws-emulator, got ${JSON.stringify(failoverFleet)}`,
+    );
+
+    const activeLeasesRes = (await (
+      await fetch(`${CONTROL_PLANE_URL}/internal/leases`, {
+        headers: { "x-internal-secret": INTERNAL_CONTROL_SECRET },
+      })
+    ).json()) as { leases: Array<{ workerId: string; providerId: string }> };
+    assert(
+      activeLeasesRes.leases.length === 1 &&
+        activeLeasesRes.leases[0]!.providerId === "local-aws-emulator",
+      `Expected 1 persisted worker_lease for fallback EC2 worker, got ${JSON.stringify(activeLeasesRes)}`,
+    );
+
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 4}s for fallback EC2 worker scale-to-zero & worker_leases cleanup...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
+
+    const finalFleet = await execNgpuJson<{ workers: unknown[] }>(["fleet"]);
+    assert(
+      finalFleet.workers.length === 0,
+      `Expected 0 workers after final idle scale-down, found ${finalFleet.workers.length}`,
+    );
+
+    const finalLeasesRes = (await (
+      await fetch(`${CONTROL_PLANE_URL}/internal/leases`, {
+        headers: { "x-internal-secret": INTERNAL_CONTROL_SECRET },
+      })
+    ).json()) as { leases: unknown[] };
+    assert(
+      finalLeasesRes.leases.length === 0,
+      `Expected 0 persisted worker_leases after idle termination, got ${JSON.stringify(finalLeasesRes)}`,
+    );
+
+    const hybridUsage = await execNgpuJson<{
+      events: number;
+      promptTokens: number;
+      completionTokens: number;
+      avgTtftMs: number | null;
+    }>(["usage", "--model", "qwen-hybrid"]);
+    assert(
+      hybridUsage.events === 2 &&
+        hybridUsage.promptTokens > 0 &&
+        hybridUsage.completionTokens > 0 &&
+        (hybridUsage.avgTtftMs ?? 0) > 0,
+      `Expected 2 streamed usage events for qwen-hybrid (tunnel + failover), got ${JSON.stringify(hybridUsage)}`,
     );
 
     const keyUsageData = (await (
@@ -415,19 +746,16 @@ async function main() {
       }>;
     };
     assert(
-      keyUsageData.usage.length >= 3,
-      `Expected >=3 usage events for primary key, got ${keyUsageData.usage.length}`,
+      keyUsageData.usage.length >= 5,
+      `Expected >=5 usage events for primary key, got ${keyUsageData.usage.length}`,
     );
     const coldStreamEvent = keyUsageData.usage.find((u) => u.coldStartMs > 0);
     assert(
-      coldStreamEvent !== undefined,
-      "Expected cold-start streaming SSE event in usage telemetry",
-    );
-    assert(
-      coldStreamEvent.promptTokens > 0 &&
+      coldStreamEvent !== undefined &&
+        coldStreamEvent.promptTokens > 0 &&
         coldStreamEvent.completionTokens > 0 &&
         coldStreamEvent.ttftMs > 0,
-      `Expected non-zero promptTokens, completionTokens, and ttftMs on cold-start SSE event, got ${JSON.stringify(coldStreamEvent)}`,
+      `Expected non-zero promptTokens, completionTokens, and ttftMs on cold-start SSE event`,
     );
 
     const usageData = (await (
@@ -435,7 +763,7 @@ async function main() {
     ).json()) as { usage: unknown[] };
 
     console.log(
-      `\n✅ ALL OFFLINE END-TO-END & BENCHMARK CHECKS PASSED! (${usageData.usage.length} total usage events recorded with exact SSE tokens & TTFT, scaled cleanly 0 -> 1 -> 0)`,
+      `\n✅ ALL 11 OFFLINE END-TO-END, STANDBY TUNNEL, FAILOVER & BENCHMARK STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
     );
   } finally {
     await cleanup();

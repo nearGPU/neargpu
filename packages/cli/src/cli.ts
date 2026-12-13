@@ -61,7 +61,28 @@ async function defaultSpawnCommand(req: SpawnCommandRequest): Promise<number> {
     stderr: "inherit",
     stdin: "inherit",
   });
-  return await proc.exited;
+  const forwardSigterm = () => {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  };
+  const forwardSigint = () => {
+    try {
+      proc.kill("SIGINT");
+    } catch {
+      // ignore
+    }
+  };
+  process.on("SIGTERM", forwardSigterm);
+  process.on("SIGINT", forwardSigint);
+  try {
+    return await proc.exited;
+  } finally {
+    process.off("SIGTERM", forwardSigterm);
+    process.off("SIGINT", forwardSigint);
+  }
 }
 
 function createDefaultDeps(): CliDeps {

@@ -226,6 +226,33 @@ async fn forward_http_request_to_local_engine(
     });
 }
 
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+enum StandbyExit {
+    Disconnected,
+    Shutdown,
+}
+
 pub struct StandbyTunnelConfig {
     pub gateway_url: String,
     pub cluster_token: Option<String>,
@@ -251,8 +278,11 @@ pub async fn run_standby_daemon(
         );
 
         let res = run_single_standby_session(&ws_url, &cfg, Arc::clone(&spawner)).await;
+        if let Ok(StandbyExit::Shutdown) = res {
+            return Ok(());
+        }
         if cfg.connect_once {
-            return res;
+            return res.map(|_| ());
         }
 
         if let Err(err) = res {
@@ -262,8 +292,8 @@ pub async fn run_standby_daemon(
         }
 
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!("received Ctrl-C, exiting standby daemon");
+            _ = wait_for_shutdown_signal() => {
+                info!("received shutdown signal, exiting standby daemon");
                 return Ok(());
             }
             _ = tokio::time::sleep(Duration::from_secs(backoff_sec)) => {}
@@ -276,7 +306,7 @@ async fn run_single_standby_session(
     ws_url: &str,
     cfg: &StandbyTunnelConfig,
     spawner: Arc<dyn LocalEngineSpawner>,
-) -> Result<()> {
+) -> Result<StandbyExit> {
     let mut req = ws_url
         .into_client_request()
         .context("failed building WebSocket upgrade request")?;
@@ -311,11 +341,11 @@ async fn run_single_standby_session(
     let mut ping_tick = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
     ping_tick.tick().await;
 
-    let result: Result<()> = loop {
+    let result: Result<StandbyExit> = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = wait_for_shutdown_signal() => {
                 let _ = sink.send(Message::Close(None)).await;
-                break Ok(());
+                break Ok(StandbyExit::Shutdown);
             }
             _ = ping_tick.tick() => {
                 if let Err(e) = sink.send(Message::Ping(b"node-ping".to_vec().into())).await {
@@ -397,7 +427,7 @@ async fn run_single_standby_session(
                         let _ = sink.send(Message::Pong(p)).await;
                     }
                     Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None => break Ok(()),
+                    Some(Ok(Message::Close(_))) | None => break Ok(StandbyExit::Disconnected),
                     Some(Err(e)) => break Err(anyhow!("WebSocket read error: {e}")),
                     _ => {}
                 }
@@ -444,7 +474,7 @@ pub async fn run_ephemeral_worker_tunnel(
 
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = wait_for_shutdown_signal() => {
                 let _ = sink.send(Message::Close(None)).await;
                 break;
             }
