@@ -1,0 +1,37 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "neargpu-gateway",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "observability": {
+    "enabled": true
+  },
+  "containers": [
+    {
+      "class_name": "InferenceGatewayContainer",
+      "image": "../containers/gateway.Dockerfile",
+      "max_instances": 1,
+      "scheduling_policy": "durable_object"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "INFERENCE_GATEWAY",
+        "class_name": "InferenceGatewayContainer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["InferenceGatewayContainer"]
+    }
+  ]
+  // Configure runtime secrets via `wrangler secret put`:
+  // - CONTROL_PLANE_URL
+  // - INTERNAL_CONTROL_SECRET
+  // - GATEWAY_CLUSTER_TOKEN
+  // - GATEWAY_PUBLIC_CONTROL_URL (optional; defaults to incoming HTTPS origin)
+  // - WORKER_CONTAINER_IMAGE (optional; CUDA worker container image)
+}

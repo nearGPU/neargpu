@@ -133,9 +133,80 @@ What happens automatically:
 
 ---
 
-## 6. One-Command Automated Offline E2E Suite
+## 6. Operator CLI (`bun run ngpu`) & Pooled Multi-Mac Standby Workers
 
-To verify the entire 8-stage lifecycle (including Better Auth sign-up, scoped `ngpu_sk_` key creation, `x-cluster-token` enforcement, OpenAI tool-calling cold start, warm sticky follow-up, live `opencode run`, and 12s idle scale-down to 0) in a single self-cleaning command:
+You can manage providers, model uploads, fallback deployments, API keys, and secondary Apple Silicon Metal workers with the `ngpu` operator CLI (`@neargpu/cli`).
+
+### Authenticate and manage keys or models
+
+Log in against your local Control Plane (`~/.config/neargpu/config.json` is written with `0600` permissions) and inspect live fleet or token telemetry:
+
+```bash
+# Authenticate with email/password (or pass --device for browser device-code flow)
+bun run ngpu login \
+  --control-plane-url http://127.0.0.1:3001 \
+  --gateway-url http://127.0.0.1:8080 \
+  --cluster-token local-dev-cluster-token \
+  --email operator@local.inference \
+  --password "your-strong-local-password" \
+  --sign-up
+
+# Upload a local .gguf file to S3 and register it in the catalog in one command
+bun run ngpu models push \
+  --id qwen-coder-4b \
+  --file .data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  --s3-uri s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  --s3-endpoint-url https://127.0.0.1:9297 \
+  --vram-mb 4096
+
+# Issue, list, or revoke scoped ngpu_sk_... harness keys
+bun run ngpu keys create --name macbook-opencode --models qwen-coder
+bun run ngpu keys list
+bun run ngpu fleet
+bun run ngpu usage --model qwen-coder
+```
+
+### Pool a second Mac over outbound WebSocket (`/internal/tunnel`)
+
+You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or Mac mini on your LAN, over Tailscale, or behind home NAT) without opening any inbound ports on that machine:
+
+1. Register a `"remote-node"` standby pool and bind a deployment with optional fallback/burst providers:
+
+   ```bash
+   bun run ngpu providers add \
+     --id mac-standby \
+     --name "Secondary Mac Metal Pool" \
+     --kind remote-node
+
+   bun run ngpu deployments create \
+     --id dep-qwen-hybrid \
+     --model qwen-coder-4b \
+     --provider mac-standby \
+     --fallback-providers local-aws-emulator \
+     --max-replicas 2 \
+     --max-concurrent 2 \
+     --idle-timeout 300
+   ```
+
+2. On the second Mac (with `llama-server` and `neargpu-node-agent` installed), join the Gateway outbound over `ws://` or `wss://`:
+
+   ```bash
+   bun run ngpu node join \
+     --gateway-url http://<gateway-lan-or-tunnel-host>:8080 \
+     --cluster-token local-dev-cluster-token \
+     --node-id mac-studio-m2 \
+     --vram-mb 65536
+   ```
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> While idle, `neargpu-node-agent standby` uses `0 MB` of Metal GPU memory and sends `20s` WebSocket `Ping` keepalives. When a coding request arrives, the Gateway wakes `llama-server` over the WebSocket, streams SSE tokens back, and sends `StopEngine` once `idleTimeoutSec` elapses. If the standby Mac is asleep, disconnected, or saturated past `maxConcurrentPerWorker`, the Gateway automatically fails over or scales out (`1 -> maxReplicas`) across `fallbackProviderIds`.
+
+---
+
+## 7. One-Command Automated Offline E2E Suite
+
+To verify the complete offline lifecycle (including Better Auth sign-up, `ngpu` CLI operations, `x-cluster-token` enforcement, reverse-WebSocket standby Metal inference, automatic failover to `aws/aws-emulator` EC2, live `opencode run` + `local-polyglot` benchmark, and idle scale-down to 0) in a single self-cleaning command:
 
 ```bash
 bun run e2e:offline
