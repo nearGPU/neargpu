@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createControlPlaneApp } from "../../../apps/control-plane/src/app.ts";
@@ -501,6 +501,348 @@ describe("@neargpu/cli (`ngpu`)", () => {
       expect(usageJson.promptTokens).toBe(420);
       expect(usageJson.completionTokens).toBe(85);
       expect(usageJson.avgTtftMs).toBe(140);
+    } finally {
+      await close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("pushes speculative models and LoRA adapters, binds --adapters on deployments, and runs adapt quantize/finetune/gate", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-adapt-"));
+    const configPath = join(tmp, "config.json");
+    const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+
+    try {
+      await bootstrapSchema(db, pglite);
+      const internalSecret = "internal-adapt-sec";
+      const auth = createAuth(db, {
+        baseURL: "http://cp.local",
+        secret: "test-secret-with-at-least-32-characters-long!!",
+      });
+      const app = createControlPlaneApp({
+        db,
+        auth,
+        internalSharedSecret: internalSecret,
+        credentialsEncryptionSecret: "test-provider-encryption-secret!!",
+      });
+
+      const fetchImpl: typeof fetch = (async (input, init) => {
+        if (input instanceof Request) return await app.fetch(input);
+        return await app.request(String(input), init);
+      }) as typeof fetch;
+
+      const spawned: SpawnCommandRequest[] = [];
+      const run = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const code = await runNgpuCli(args, {
+          fetchImpl,
+          configPath,
+          env: {},
+          stdout: (l) => out.push(l),
+          stderr: (l) => err.push(l),
+          spawnCommand: async (req) => {
+            spawned.push(req);
+            return 0;
+          },
+        });
+        return { code, out, err };
+      };
+
+      expect(
+        (
+          await run([
+            "login",
+            "--control-plane-url",
+            "http://cp.local",
+            "--gateway-url",
+            "http://gw.local",
+            "--email",
+            "adapt@local.inference",
+            "--password",
+            "AdaptSecurePassword123!",
+            "--sign-up",
+          ])
+        ).code,
+      ).toBe(0);
+
+      expect(
+        (
+          await run([
+            "providers",
+            "add",
+            "--id",
+            "mac-standby",
+            "--name",
+            "Mac Standby Pool",
+            "--kind",
+            "remote-node",
+          ])
+        ).code,
+      ).toBe(0);
+
+      // 1. Push model with zero-draft N-gram speculative decoding
+      const modelPush = await run([
+        "models",
+        "push",
+        "--id",
+        "qwen-spec",
+        "--file",
+        "/models/qwen-4b.gguf",
+        "--s3-uri",
+        "s3://inference-weights/qwen-4b.gguf",
+        "--spec-type",
+        "ngram-mod",
+        "--spec-ngram-min",
+        "16",
+        "--spec-ngram-max",
+        "48",
+        "--spec-ngram-match",
+        "12",
+        "--node-agent-bin",
+        "/usr/local/bin/neargpu-node-agent",
+        "--json",
+      ]);
+      expect(modelPush.code).toBe(0);
+
+      // 2. Push LoRA adapter (`seed-s3` + `POST /api/v1/adapters`) and bind via `--adapters`
+      const adapterPush = await run([
+        "adapters",
+        "push",
+        "--id",
+        "repo-lora",
+        "--name",
+        "Repo Coding Style",
+        "--base-model",
+        "qwen-spec",
+        "--file",
+        "/adapters/repo-lora.gguf",
+        "--s3-uri",
+        "s3://inference-weights/adapters/repo-lora.gguf",
+        "--default-scale",
+        "1.0",
+        "--node-agent-bin",
+        "/usr/local/bin/neargpu-node-agent",
+        "--json",
+      ]);
+      expect(adapterPush.code).toBe(0);
+      expect(spawned[1]!.cmd).toEqual([
+        "/usr/local/bin/neargpu-node-agent",
+        "seed-s3",
+        "/adapters/repo-lora.gguf",
+        "s3://inference-weights/adapters/repo-lora.gguf",
+      ]);
+
+      const adaptersList = await run([
+        "adapters",
+        "list",
+        "--base-model",
+        "qwen-spec",
+        "--json",
+      ]);
+      expect(adaptersList.code).toBe(0);
+      expect(JSON.parse(adaptersList.out[0]!).adapters.length).toBe(1);
+
+      const depCreate = await run([
+        "deployments",
+        "create",
+        "--id",
+        "dep-qwen-spec-lora",
+        "--model",
+        "qwen-spec",
+        "--provider",
+        "mac-standby",
+        "--adapters",
+        "repo-lora:0.8",
+        "--json",
+      ]);
+      expect(depCreate.code).toBe(0);
+
+      const resolvedRes = await fetchImpl(
+        "http://cp.local/internal/deployments/qwen-spec",
+        { headers: { "x-internal-secret": internalSecret } },
+      );
+      expect(resolvedRes.status).toBe(200);
+      const resolvedJson = (await resolvedRes.json()) as {
+        model: {
+          engineConfig: {
+            speculativeDecoding?: { mode: string; nMax?: number };
+          };
+        };
+        loraAdapters: Array<{ id: string; s3Uri: string; scale: number }>;
+      };
+      expect(resolvedJson.model.engineConfig.speculativeDecoding?.mode).toBe(
+        "ngram-mod",
+      );
+      expect(resolvedJson.loraAdapters).toEqual([
+        {
+          id: "repo-lora",
+          s3Uri: "s3://inference-weights/adapters/repo-lora.gguf",
+          scale: 0.8,
+        },
+      ]);
+
+      // 3. Execute `ngpu adapt quantize` -> `neargpu-node-agent run-job`
+      const quantRes = await run([
+        "adapt",
+        "quantize",
+        "--id",
+        "job-quant-cli",
+        "--base-model",
+        "qwen-spec",
+        "--dataset",
+        "s3://inference-weights/corpora/calib.txt",
+        "--output-s3-uri",
+        "s3://inference-weights/adapted/qwen-spec-imatrix.gguf",
+        "--target-quant",
+        "Q4_K_M",
+        "--chunks",
+        "8",
+        "--allow-requantize",
+        "--s3-endpoint-url",
+        "https://127.0.0.1:9297",
+        "--register-model",
+        "qwen-spec-imatrix",
+        "--node-agent-bin",
+        "/usr/local/bin/neargpu-node-agent",
+        "--json",
+      ]);
+      expect(quantRes.code).toBe(0);
+      expect(spawned[2]!.cmd[0]).toBe("/usr/local/bin/neargpu-node-agent");
+      expect(spawned[2]!.cmd[1]).toBe("run-job");
+      const runJobPayload = JSON.parse(spawned[2]!.cmd[2]!) as {
+        id: string;
+        kind: string;
+        baseS3Uri: string;
+        targetQuant: string;
+        params: { chunks: number; allowRequantize: boolean };
+      };
+      expect(runJobPayload.id).toBe("job-quant-cli");
+      expect(runJobPayload.kind).toBe("imatrix-quantize");
+      expect(runJobPayload.baseS3Uri).toBe(
+        "s3://inference-weights/qwen-4b.gguf",
+      );
+      expect(runJobPayload.targetQuant).toBe("Q4_K_M");
+      expect(runJobPayload.params).toEqual({
+        chunks: 8,
+        allowRequantize: true,
+      });
+
+      // 4. Execute `ngpu adapt finetune`
+      const ftRes = await run([
+        "adapt",
+        "finetune",
+        "--id",
+        "job-ft-cli",
+        "--base-model",
+        "qwen-spec",
+        "--dataset",
+        "s3://inference-weights/corpora/train.txt",
+        "--output-s3-uri",
+        "s3://inference-weights/adapted/qwen-spec-ft.gguf",
+        "--epochs",
+        "2",
+        "--learning-rate",
+        "0.00001",
+        "--node-agent-bin",
+        "/usr/local/bin/neargpu-node-agent",
+        "--json",
+      ]);
+      expect(ftRes.code).toBe(0);
+
+      // 5. Gate promotion (`ngpu adapt gate`) for both passing and failing candidates
+      const baseScPath = join(tmp, "baseline.json");
+      const passScPath = join(tmp, "candidate-pass.json");
+      const failScPath = join(tmp, "candidate-fail.json");
+
+      const makeSc = (runId: string, resolved: boolean) => ({
+        runId,
+        suite: "local-polyglot",
+        harness: "agent-loop",
+        modelId: "qwen-spec",
+        gatewayUrl: "http://gw.local",
+        startedAt: "2026-12-14T10:00:00.000Z",
+        completedAt: "2026-12-14T10:01:00.000Z",
+        totalTasks: 1,
+        resolvedTasks: resolved ? 1 : 0,
+        passRatePct: resolved ? 100 : 0,
+        failureTaxonomy: {
+          empty_patch: 0,
+          apply_failed: 0,
+          test_failed: resolved ? 0 : 1,
+          timeout: 0,
+          harness_error: 0,
+        },
+        telemetry: {
+          eventsCount: 2,
+          promptTokens: 500,
+          completionTokens: 150,
+          totalTokens: 650,
+          avgTtftMs: resolved ? 140 : 200,
+          maxColdStartMs: 400,
+          totalGatewayLatencyMs: 900,
+        },
+        results: [
+          {
+            instanceId: "ts-1",
+            language: "typescript",
+            status: resolved ? "resolved" : "test_failed",
+            resolved,
+            modelPatch: "diff",
+            durationMs: 300,
+            turns: 1,
+            graderOutput: "ok",
+          },
+        ],
+      });
+
+      await writeFile(baseScPath, JSON.stringify(makeSc("base", true)), "utf8");
+      await writeFile(passScPath, JSON.stringify(makeSc("pass", true)), "utf8");
+      await writeFile(failScPath, JSON.stringify(makeSc("fail", false)), "utf8");
+
+      const gatePass = await run([
+        "adapt",
+        "gate",
+        "--job-id",
+        "job-quant-cli",
+        "--baseline",
+        baseScPath,
+        "--candidate",
+        passScPath,
+        "--json",
+      ]);
+      expect(gatePass.code).toBe(0);
+      expect(JSON.parse(gatePass.out[0]!).status).toBe("promoted");
+
+      const gateFail = await run([
+        "adapt",
+        "gate",
+        "--job-id",
+        "job-ft-cli",
+        "--baseline",
+        baseScPath,
+        "--candidate",
+        failScPath,
+        "--json",
+      ]);
+      expect(gateFail.code).toBe(1);
+      expect(JSON.parse(gateFail.out[0]!).status).toBe("rejected");
+
+      const promotedJobs = await run([
+        "adapt",
+        "jobs",
+        "--status",
+        "promoted",
+        "--json",
+      ]);
+      expect(promotedJobs.code).toBe(0);
+      const jobsArr = JSON.parse(promotedJobs.out[0]!).jobs as Array<{
+        id: string;
+        status: string;
+        candidateScorePct: number;
+      }>;
+      expect(jobsArr.map((j) => j.id)).toEqual(["job-quant-cli"]);
+      expect(jobsArr[0]!.candidateScorePct).toBe(100);
     } finally {
       await close();
       await rm(tmp, { recursive: true, force: true });

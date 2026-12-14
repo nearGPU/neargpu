@@ -5,8 +5,8 @@
 - **`$0` idle GPU cost & crash-safe leases:** Deployments rest at `0` replicas and wake on the first `/v1/chat/completions` or `/v1/messages` request, streaming SSE `: keepalive` frames during cold start, persisting cloud `worker_leases` in PostgreSQL, and terminating automatically after `idleTimeoutSec`.
 - **Pooled remote Macs & local-first cloud spillover:** Secondary Macs join outbound over WebSocket (`/internal/tunnel` via `bun run ngpu node join`, `0 MB` idle GPU, zero inbound ports); when local capacity is offline or saturated past `maxConcurrentPerWorker`, the Gateway automatically fails over and scales out (`1 -> maxReplicas`) across `fallbackProviderIds`.
 - **Zero-egress weight streaming:** Shards `.gguf` / `.safetensors` models into concurrent 16 MiB objects + manifest across **Cloudflare R2** (`$0` egress), **AWS S3**, or local **`aws/aws-emulator` S3**.
-- **Sticky KV cache routing:** Prefix-hashes system prompts, tool schemas, and initial turns so multi-turn coding sessions stay pinned to warm `llama-server` KV slots.
-- **100% offline testable:** Full scale-from-zero → live tool-calling inference → standby WebSocket tunnel + cloud failover → idle scale-to-zero lifecycle runs locally against **`aws/aws-emulator`** (`:9297`) + Apple Silicon Metal (`bun run e2e:offline`).
+- **Sticky KV cache routing & speculative/LoRA acceleration:** Prefix-hashes system prompts, tool schemas, and initial turns to pin multi-turn coding sessions to warm `llama-server` KV slots, with first-class N-gram/draft speculative decoding (`--spec-type`), S3-synced LoRA mounting (`--lora-scaled`), and benchmark-gated `imatrix` quantization (`ngpu adapt`).
+- **100% offline testable:** Full scale-from-zero → live tool-calling & speculative inference → standby WebSocket tunnel + cloud failover → `imatrix` adaptation & benchmark gate → idle scale-to-zero lifecycle runs locally against **`aws/aws-emulator`** (`:9297`) + Apple Silicon Metal (`bun run e2e:offline`).
 
 ---
 
@@ -17,7 +17,7 @@
 | [**Local Development & Offline Emulation**](./docs/local-development.md) | Prerequisites, starting `aws/aws-emulator`, seeding `.gguf` models, `bun run ngpu` CLI, multi-Mac standby pooling, and troubleshooting. |
 | [**Cloud Deployment Guide**](./docs/cloud-deployment.md) | Deploying Control Plane (Vercel Fluid Compute, Cloudflare Workers, AWS), Gateway (Cloudflare Containers Durable Object, `cloudflared`, or AWS), R2 zero-egress storage, and local-first → cloud-burst topologies. |
 | [**Coding Harness Integration**](./docs/harnesses.md) | Step-by-step setup for **OpenCode**, **Pi**, **`fx`**, and `/v1/messages` clients, plus `idleTimeoutSec` and KV cache tuning. |
-| [**Agentic & SWE-bench Evaluation**](./docs/benchmarks.md) | Evaluating models, quantizations, and harnesses offline (`local-polyglot`) or on **SWE-bench** (`predictions.jsonl`, `--docker-eval`, and token/TTFT scorecards). |
+| [**Agentic & SWE-bench Evaluation**](./docs/benchmarks.md) | Evaluating models, quantizations, and harnesses offline (`local-polyglot`) or on **SWE-bench** (`predictions.jsonl`, `--docker-eval`, token/TTFT scorecards, and `--baseline` regression gates). |
 | [**API & Environment Reference**](./docs/api-reference.md) | Full HTTP reference for Control Plane (`/api/v1/*`, `/internal/*`) and Rust Gateway (`/v1/*`, `/internal/*`) plus all environment variables. |
 
 ---
@@ -51,9 +51,9 @@ NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode
 
 ## Workspace Architecture
 
-- **`packages/db`**: Drizzle PostgreSQL schema with automatic runtime switching between **PGlite** (offline filesystem / `memory://`) and **Neon Serverless** (`postgresql://...`), including `worker_leases` persistence and idempotent migrations.
-- **`packages/cli`**: Operator CLI (`@neargpu/cli`, `bun run ngpu`) for Better Auth email / `deviceAuthorization` login (`0600` config), model sharding & push, provider/deployment management, scoped API keys, `node join`, `fleet`, and `usage`.
-- **`packages/bench`**: Offline polyglot (`local-polyglot`) and **SWE-bench** (`swebench`) evaluation runner joining accuracy outcomes with streamed token and TTFT telemetry.
+- **`packages/db`**: Drizzle PostgreSQL schema with automatic runtime switching between **PGlite** (offline filesystem / `memory://`) and **Neon Serverless** (`postgresql://...`), including `worker_leases`, `lora_adapters`, and `adaptation_jobs` persistence and idempotent migrations.
+- **`packages/cli`**: Operator CLI (`@neargpu/cli`, `bun run ngpu`) for Better Auth email / `deviceAuthorization` login (`0600` config), model & LoRA sharding/push, speculative decoding & deployment management, `adapt quantize|finetune|jobs|gate`, scoped API keys, `node join`, `fleet`, and `usage`.
+- **`packages/bench`**: Offline polyglot (`local-polyglot`) and **SWE-bench** (`swebench`) evaluation runner joining accuracy outcomes with streamed token and TTFT telemetry plus baseline-vs-candidate promotion gates (`compareScorecards`).
 - **`apps/control-plane`**: Portable **Hono** Web Fetch app + **Better Auth** + SHA-256 `ngpu_sk_...` harness keys + WebCrypto **AES-256-GCM** provider credential encryption, with entrypoints for **Bun** ([`src/server.ts`](./apps/control-plane/src/server.ts)), **Vercel Fluid Compute** ([`src/index.ts`](./apps/control-plane/src/index.ts)), and **Cloudflare Workers** ([`src/worker.ts`](./apps/control-plane/src/worker.ts)).
 - **`crates/protocol`**: Shared Rust wire types for deployment topologies, fallback provider chains, persisted leases, and multiplexed WebSocket tunnel frames.
 - **`crates/provisioner`**: `ComputeProvider` trait and drivers for `AwsEc2Provider` (`aws-sdk-ec2` + dual-compatible bash `cloud-init` `UserData`), `RunPodProvider`, `AkashProvider`, `OpenStackProvider`, and `PrimeIntellectProvider`.
@@ -68,7 +68,7 @@ NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode
 
 | Command | Description |
 | :--- | :--- |
-| `bun run ngpu` | Run the operator CLI (`login`, `providers`, `models push/list`, `deployments`, `keys`, `node join`, `fleet`, `usage`) |
+| `bun run ngpu` | Run the operator CLI (`login`, `providers`, `models`, `adapters`, `deployments`, `adapt`, `keys`, `node join`, `fleet`, `usage`) |
 | `bun run emulator:up` | Build and start `aws/aws-emulator` on `https://127.0.0.1:9297` |
 | `bun run emulator:down` | Stop the `aws/aws-emulator` Docker Compose stack |
 | `bun run control-plane:start` | Start the standalone Bun Control Plane on `:3001` (seeds local dev catalog & key) |

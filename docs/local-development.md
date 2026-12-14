@@ -202,6 +202,53 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
 > [!NOTE]
 > While idle, `neargpu-node-agent standby` uses `0 MB` of Metal GPU memory and sends `20s` WebSocket `Ping` keepalives. When a coding request arrives, the Gateway wakes `llama-server` over the WebSocket, streams SSE tokens back, and sends `StopEngine` once `idleTimeoutSec` elapses. If the standby Mac is asleep, disconnected, or saturated past `maxConcurrentPerWorker`, the Gateway automatically fails over or scales out (`1 -> maxReplicas`) across `fallbackProviderIds`.
 
+### Speculative decoding, LoRA mounting & `imatrix` adaptation (`ngpu adapt`)
+
+Enable zero-draft N-gram speculative decoding (`ngram-mod`), attach S3-backed LoRA `.gguf` adapters, or run domain-calibrated importance-matrix quantization (`llama-imatrix` + `llama-quantize`) gated on `@neargpu/bench` scorecards:
+
+```bash
+# 1. Register a model with zero-draft N-gram speculative decoding
+bun run ngpu models push \
+  --id qwen-coder-ngram \
+  --s3-uri s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
+  --skip-seed \
+  --spec-type ngram-mod \
+  --spec-ngram-min 16 \
+  --spec-ngram-max 48 \
+  --spec-ngram-match 12
+
+# 2. Optional: upload a LoRA .gguf adapter and bind it to a deployment
+bun run ngpu adapters push \
+  --id repo-style-lora \
+  --base-model qwen-coder-ngram \
+  --file ./adapters/repo-style.gguf \
+  --s3-uri s3://inference-weights/adapters/repo-style.gguf \
+  --s3-endpoint-url https://127.0.0.1:9297
+
+bun run ngpu deployments create \
+  --id dep-qwen-ngram-lora \
+  --model qwen-coder-ngram \
+  --provider local-aws-emulator \
+  --adapters repo-style-lora:0.8
+
+# 3. Run a domain-calibrated imatrix quantization job & gate promotion on scorecards
+bun run ngpu adapt quantize \
+  --base-model qwen-coder \
+  --dataset ./corpora/repo-calibration.txt \
+  --output-s3-uri s3://inference-weights/adapted/qwen-coder-imatrix-q4km.gguf \
+  --target-quant Q4_K_M \
+  --chunks 16 \
+  --s3-endpoint-url https://127.0.0.1:9297
+
+bun run ngpu adapt gate \
+  --job-id <job-id> \
+  --baseline .data/bench/baseline/scorecard.json \
+  --candidate .data/bench/candidate/scorecard.json \
+  --max-regression-pct 0
+```
+
+> **Tip:** For production `imatrix` calibration, pass unquantized `BF16` or `F16` base `.gguf` weights rather than re-quantizing an already-quantized artifact (pass `--allow-requantize` only for offline smoke testing).
+
 ---
 
 ## 7. One-Command Automated Offline E2E Suite

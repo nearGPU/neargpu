@@ -14,7 +14,7 @@
 
 ## 4. `ngpu` CLI Speculative, LoRA Adapter & Adaptation Commands
 
-- [ ] 4.1 Extend `@neargpu/cli` (`packages/cli`) with speculative decoding flags on `ngpu models push`, `ngpu adapters push|list|delete`, `--adapters` bindings on `ngpu deployments create`, and `ngpu adapt quantize|finetune|jobs|gate`, and document speculative decoding, LoRA mounting, and `imatrix`/fine-tuning workflows in `docs/local-development.md`, `docs/cloud-deployment.md`, and `README.md`, verifying CLI unit tests pass via `bun test` and `bun run typecheck`
+- [x] 4.1 Extend `@neargpu/cli` (`packages/cli`) with speculative decoding flags on `ngpu models push`, `ngpu adapters push|list|delete`, `--adapters` bindings on `ngpu deployments create`, and `ngpu adapt quantize|finetune|jobs|gate`, and document speculative decoding, LoRA mounting, and `imatrix`/fine-tuning workflows in `docs/local-development.md`, `docs/cloud-deployment.md`, and `README.md`, verifying CLI unit tests pass via `bun test` and `bun run typecheck`
 
 ## 5. Offline End-to-End Speculative Decoding & Adaptation Gate Verification
 

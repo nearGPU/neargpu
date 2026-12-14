@@ -3,6 +3,10 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  compareScorecards,
+  loadScorecardFile,
+} from "../../bench/src/compare.ts";
+import {
   type NgpuConfig,
   loadConfig,
   resolveConfigPath,
@@ -105,9 +109,16 @@ function usageText(): string {
     "  ngpu providers list [--json]",
     "  ngpu providers add --id <id> --name <name> --kind <aws-ec2|akash|openstack|prime-intellect|runpod|remote-node> [options]",
     "  ngpu models list [--json]",
-    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--file <local.gguf> | --skip-seed] [options]",
+    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--file <local.gguf> | --skip-seed] [--spec-type <mode>] [options]",
+    "  ngpu adapters list [--base-model <modelId>] [--json]",
+    "  ngpu adapters push --id <id> --s3-uri <s3://bucket/key> [--base-model <modelId>] [--file <lora.gguf> | --skip-seed] [options]",
+    "  ngpu adapters delete <adapterId> [--json]",
     "  ngpu deployments list [--json]",
-    "  ngpu deployments create --id <id> --model <modelId> --provider <providerId> [--fallback-providers <id1,id2>] [options]",
+    "  ngpu deployments create --id <id> --model <modelId> --provider <providerId> [--fallback-providers <id1,id2>] [--adapters <id[:scale],...>] [options]",
+    "  ngpu adapt quantize --base-model <modelId> --dataset <uri_or_path> --output-s3-uri <s3://bucket/key> --target-quant <Q4_K_M> [options]",
+    "  ngpu adapt finetune --base-model <modelId> --dataset <uri_or_path> --output-s3-uri <s3://bucket/key> [--epochs <n>] [options]",
+    "  ngpu adapt jobs [--status <status>] [--base-model <modelId>] [--json]",
+    "  ngpu adapt gate --baseline <scorecard.json> --candidate <scorecard.json> [--job-id <id>] [--max-regression-pct <n>] [--json]",
     "  ngpu keys list [--json]",
     "  ngpu keys create [--name <label>] [--models <id1,id2>] [--json]",
     "  ngpu keys revoke <keyId> [--json]",
@@ -145,6 +156,19 @@ function asInt(
   return n;
 }
 
+function asFloat(
+  val: string | boolean | undefined,
+  flagName: string,
+): number | undefined {
+  const str = asString(val);
+  if (str === undefined) return undefined;
+  const n = Number(str);
+  if (!Number.isFinite(n)) {
+    throw new Error(`Expected number for --${flagName}, received '${str}'`);
+  }
+  return n;
+}
+
 function splitCsv(val: string | boolean | undefined): string[] {
   const str = asString(val);
   if (!str) return [];
@@ -152,6 +176,57 @@ function splitCsv(val: string | boolean | undefined): string[] {
     .split(",")
     .map((item) => item.trim())
     .filter((item) => item.length > 0);
+}
+
+function parseAdapterBindings(
+  val: string | boolean | undefined,
+): Array<{ id: string; scale?: number }> {
+  const entries = splitCsv(val);
+  return entries.map((entry) => {
+    const colonIdx = entry.indexOf(":");
+    if (colonIdx === -1) {
+      return { id: entry };
+    }
+    const id = entry.slice(0, colonIdx).trim();
+    const rawScale = entry.slice(colonIdx + 1).trim();
+    if (!id) {
+      throw new Error(`Invalid --adapters binding '${entry}'`);
+    }
+    if (!rawScale) {
+      return { id };
+    }
+    const scale = Number(rawScale);
+    if (!Number.isFinite(scale) || scale <= 0) {
+      throw new Error(
+        `Expected positive scale in --adapters binding '${entry}'`,
+      );
+    }
+    return { id, scale };
+  });
+}
+
+function buildS3SpawnEnv(
+  baseEnv: Record<string, string | undefined>,
+  opts: Record<string, string | boolean | undefined>,
+): Record<string, string | undefined> {
+  return {
+    ...baseEnv,
+    ...(asString(opts["s3-endpoint-url"])
+      ? { AWS_ENDPOINT_URL: asString(opts["s3-endpoint-url"]) }
+      : {}),
+    ...(asString(opts["s3-region"])
+      ? { AWS_REGION: asString(opts["s3-region"]) }
+      : {}),
+    ...(asString(opts["s3-access-key-id"])
+      ? { AWS_ACCESS_KEY_ID: asString(opts["s3-access-key-id"]) }
+      : {}),
+    ...(asString(opts["s3-secret-access-key"])
+      ? { AWS_SECRET_ACCESS_KEY: asString(opts["s3-secret-access-key"]) }
+      : {}),
+    ...(asString(opts["cache-dir"])
+      ? { WORKER_CACHE_DIR: asString(opts["cache-dir"]) }
+      : {}),
+  };
 }
 
 async function readJsonSafe(res: Response): Promise<Record<string, unknown>> {
@@ -216,7 +291,7 @@ export async function runNgpuCli(
       "s3-region": { type: "string" },
       "s3-access-key-id": { type: "string" },
       "s3-secret-access-key": { type: "string" },
-      // models
+      // models & speculative decoding
       file: { type: "string" },
       "s3-uri": { type: "string" },
       "hf-repo": { type: "string" },
@@ -226,7 +301,19 @@ export async function runNgpuCli(
       "context-length": { type: "string" },
       "skip-seed": { type: "boolean" },
       "node-agent-bin": { type: "string" },
-      // deployments
+      "spec-type": { type: "string" },
+      "spec-ngram-min": { type: "string" },
+      "spec-ngram-max": { type: "string" },
+      "spec-ngram-match": { type: "string" },
+      "spec-draft-s3-uri": { type: "string" },
+      "spec-draft-file": { type: "string" },
+      "spec-draft-max": { type: "string" },
+      "spec-draft-min": { type: "string" },
+      // adapters & deployments
+      "base-model": { type: "string" },
+      "base-model-id": { type: "string" },
+      "default-scale": { type: "string" },
+      adapters: { type: "string" },
       model: { type: "string" },
       "model-id": { type: "string" },
       provider: { type: "string" },
@@ -239,6 +326,24 @@ export async function runNgpuCli(
       "max-concurrent-per-worker": { type: "string" },
       "idle-timeout": { type: "string" },
       "idle-timeout-sec": { type: "string" },
+      // adapt jobs & promotion gate
+      "base-s3-uri": { type: "string" },
+      dataset: { type: "string" },
+      "dataset-s3-uri": { type: "string" },
+      "output-s3-uri": { type: "string" },
+      "target-quant": { type: "string" },
+      quant: { type: "string" },
+      chunks: { type: "string" },
+      "allow-requantize": { type: "boolean" },
+      epochs: { type: "string" },
+      "learning-rate": { type: "string" },
+      lr: { type: "string" },
+      "register-model": { type: "string" },
+      status: { type: "string" },
+      "job-id": { type: "string" },
+      baseline: { type: "string" },
+      candidate: { type: "string" },
+      "max-regression-pct": { type: "string" },
       // keys & usage
       models: { type: "string" },
       org: { type: "string" },
@@ -645,21 +750,7 @@ export async function runNgpuCli(
         if (!skipSeed && localFile) {
           const nodeAgentBin =
             asString(opts["node-agent-bin"]) ?? defaultNodeAgentBin(deps.env);
-          const seedEnv: Record<string, string | undefined> = {
-            ...deps.env,
-            ...(asString(opts["s3-endpoint-url"])
-              ? { AWS_ENDPOINT_URL: asString(opts["s3-endpoint-url"]) }
-              : {}),
-            ...(asString(opts["s3-region"])
-              ? { AWS_REGION: asString(opts["s3-region"]) }
-              : {}),
-            ...(asString(opts["s3-access-key-id"])
-              ? { AWS_ACCESS_KEY_ID: asString(opts["s3-access-key-id"]) }
-              : {}),
-            ...(asString(opts["s3-secret-access-key"])
-              ? { AWS_SECRET_ACCESS_KEY: asString(opts["s3-secret-access-key"]) }
-              : {}),
-          };
+          const seedEnv = buildS3SpawnEnv(deps.env, opts);
           const exitCode = await deps.spawnCommand({
             cmd: [nodeAgentBin, "seed-s3", localFile, s3Uri],
             env: seedEnv,
@@ -668,6 +759,20 @@ export async function runNgpuCli(
             throw new Error(
               `S3 weight upload (${nodeAgentBin} seed-s3) exited with code ${exitCode}`,
             );
+          }
+
+          const draftFile = asString(opts["spec-draft-file"]);
+          const draftS3 = asString(opts["spec-draft-s3-uri"]);
+          if (draftFile && draftS3) {
+            const draftExit = await deps.spawnCommand({
+              cmd: [nodeAgentBin, "seed-s3", draftFile, draftS3],
+              env: seedEnv,
+            });
+            if (draftExit !== 0) {
+              throw new Error(
+                `Draft model S3 upload (${nodeAgentBin} seed-s3) exited with code ${draftExit}`,
+              );
+            }
           }
         }
 
@@ -679,6 +784,26 @@ export async function runNgpuCli(
         const vramRequiredMb = asInt(opts["vram-mb"], "vram-mb") ?? 8192;
         const contextLength =
           asInt(opts["context-length"], "context-length") ?? 32768;
+
+        const specType = asString(opts["spec-type"]);
+        let speculativeDecoding: Record<string, unknown> | undefined;
+        if (specType) {
+          const nMin =
+            asInt(opts["spec-ngram-min"], "spec-ngram-min") ??
+            asInt(opts["spec-draft-min"], "spec-draft-min");
+          const nMax =
+            asInt(opts["spec-ngram-max"], "spec-ngram-max") ??
+            asInt(opts["spec-draft-max"], "spec-draft-max");
+          const nMatch = asInt(opts["spec-ngram-match"], "spec-ngram-match");
+          const draftModelS3Uri = asString(opts["spec-draft-s3-uri"]);
+          speculativeDecoding = {
+            mode: specType,
+            ...(nMin !== undefined ? { nMin } : {}),
+            ...(nMax !== undefined ? { nMax } : {}),
+            ...(nMatch !== undefined ? { nMatch } : {}),
+            ...(draftModelS3Uri ? { draftModelS3Uri } : {}),
+          };
+        }
 
         const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/models`, {
           method: "POST",
@@ -698,6 +823,7 @@ export async function runNgpuCli(
               contextLength,
               toolCallGrammar: true,
               cacheReuseTokens: 256,
+              ...(speculativeDecoding ? { speculativeDecoding } : {}),
             },
           }),
         });
@@ -714,6 +840,146 @@ export async function runNgpuCli(
       }
 
       throw new Error(`Unknown models subcommand '${action}'. Expected 'list' or 'push'.`);
+    }
+
+    // ========================================================================
+    // 3b. ngpu adapters [list|push|delete]
+    // ========================================================================
+    if (cmd === "adapters") {
+      const action = sub ?? "list";
+
+      if (action === "list") {
+        const baseModelId =
+          asString(opts["base-model"]) ?? asString(opts["base-model-id"]);
+        const qs = baseModelId
+          ? `?baseModelId=${encodeURIComponent(baseModelId)}`
+          : "";
+        const res = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/adapters${qs}`,
+        );
+        const body = await readJsonSafe(res);
+        if (!res.ok) {
+          throw new Error(
+            `GET /api/v1/adapters failed (${res.status}): ${JSON.stringify(body)}`,
+          );
+        }
+        const adapters = Array.isArray(body.adapters)
+          ? (body.adapters as Array<Record<string, unknown>>)
+          : [];
+        if (emitJson) {
+          deps.stdout(JSON.stringify({ adapters }, null, 2));
+        } else if (adapters.length === 0) {
+          deps.stdout("No LoRA adapters registered.");
+        } else {
+          for (const a of adapters) {
+            deps.stdout(
+              `${String(a.id)}\tbase=${String(a.baseModelId ?? "*")}\tscale=${String(a.defaultScale ?? 1)}\t${String(a.s3Uri)}`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (action === "push") {
+        const token = requireToken(cfg);
+        const id = asString(opts.id);
+        const s3Uri = asString(opts["s3-uri"]);
+        const localFile = asString(opts.file);
+        const skipSeed = Boolean(opts["skip-seed"]);
+        const baseModelId =
+          asString(opts["base-model"]) ?? asString(opts["base-model-id"]);
+        const defaultScale =
+          asFloat(opts["default-scale"], "default-scale") ?? 1.0;
+
+        if (!id || !s3Uri) {
+          throw new Error(
+            "Usage: ngpu adapters push --id <adapterId> --s3-uri <s3://bucket/key> [--base-model <modelId>] [--file <lora.gguf> | --skip-seed]",
+          );
+        }
+        if (!skipSeed && !localFile) {
+          throw new Error(
+            "Provide `--file <path>` to upload LoRA weights into S3/R2, or pass `--skip-seed` if already uploaded.",
+          );
+        }
+
+        if (!skipSeed && localFile) {
+          const nodeAgentBin =
+            asString(opts["node-agent-bin"]) ?? defaultNodeAgentBin(deps.env);
+          const seedEnv = buildS3SpawnEnv(deps.env, opts);
+          const exitCode = await deps.spawnCommand({
+            cmd: [nodeAgentBin, "seed-s3", localFile, s3Uri],
+            env: seedEnv,
+          });
+          if (exitCode !== 0) {
+            throw new Error(
+              `LoRA S3 upload (${nodeAgentBin} seed-s3) exited with code ${exitCode}`,
+            );
+          }
+        }
+
+        const name =
+          asString(opts.name) ?? (localFile ? basename(localFile) : id);
+        const res = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/adapters`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              id,
+              name,
+              ...(baseModelId ? { baseModelId } : {}),
+              s3Uri,
+              defaultScale,
+            }),
+          },
+        );
+        const body = await readJsonSafe(res);
+        if (!res.ok) {
+          throw new Error(
+            `POST /api/v1/adapters failed (${res.status}): ${JSON.stringify(body)}`,
+          );
+        }
+        if (emitJson) {
+          deps.stdout(JSON.stringify(body));
+        } else {
+          deps.stdout(`Pushed and registered LoRA adapter '${id}' -> ${s3Uri}`);
+        }
+        return 0;
+      }
+
+      if (action === "delete") {
+        const token = requireToken(cfg);
+        const adapterId = pos[2] ?? asString(opts.id);
+        if (!adapterId) {
+          throw new Error("Usage: ngpu adapters delete <adapterId>");
+        }
+        const res = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/adapters/${encodeURIComponent(adapterId)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        const body = await readJsonSafe(res);
+        if (!res.ok) {
+          throw new Error(
+            `DELETE /api/v1/adapters/${adapterId} failed (${res.status}): ${JSON.stringify(body)}`,
+          );
+        }
+        if (emitJson) {
+          deps.stdout(JSON.stringify(body));
+        } else {
+          deps.stdout(`Deleted LoRA adapter '${adapterId}'.`);
+        }
+        return 0;
+      }
+
+      throw new Error(
+        `Unknown adapters subcommand '${action}'. Expected 'list', 'push', or 'delete'.`,
+      );
     }
 
     // ========================================================================
@@ -764,6 +1030,7 @@ export async function runNgpuCli(
         }
 
         const fallbackProviderIds = splitCsv(opts["fallback-providers"]);
+        const loraAdapters = parseAdapterBindings(opts.adapters);
         const instanceType = asString(opts["instance-type"]) ?? "g6e.xlarge";
         const minReplicas = asInt(opts["min-replicas"], "min-replicas") ?? 0;
         const maxReplicas = asInt(opts["max-replicas"], "max-replicas") ?? 2;
@@ -792,6 +1059,7 @@ export async function runNgpuCli(
               modelId,
               providerId,
               fallbackProviderIds,
+              ...(loraAdapters.length > 0 ? { loraAdapters } : {}),
               instanceType,
               minReplicas,
               maxReplicas,
@@ -818,6 +1086,319 @@ export async function runNgpuCli(
 
       throw new Error(
         `Unknown deployments subcommand '${action}'. Expected 'list' or 'create'.`,
+      );
+    }
+
+    // ========================================================================
+    // 4b. ngpu adapt [quantize|finetune|jobs|gate]
+    // ========================================================================
+    if (cmd === "adapt") {
+      const action = sub ?? "jobs";
+
+      if (action === "jobs") {
+        const params = new URLSearchParams();
+        const statusFilter = asString(opts.status);
+        const baseModelFilter =
+          asString(opts["base-model"]) ?? asString(opts["base-model-id"]);
+        const limit = asInt(opts.limit, "limit");
+        if (statusFilter) params.set("status", statusFilter);
+        if (baseModelFilter) params.set("baseModelId", baseModelFilter);
+        if (limit !== undefined) params.set("limit", String(limit));
+
+        const qs = params.toString();
+        const res = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/jobs${qs ? `?${qs}` : ""}`,
+        );
+        const body = await readJsonSafe(res);
+        if (!res.ok) {
+          throw new Error(
+            `GET /api/v1/jobs failed (${res.status}): ${JSON.stringify(body)}`,
+          );
+        }
+        const jobs = Array.isArray(body.jobs)
+          ? (body.jobs as Array<Record<string, unknown>>)
+          : [];
+        if (emitJson) {
+          deps.stdout(JSON.stringify({ jobs }, null, 2));
+        } else if (jobs.length === 0) {
+          deps.stdout("No adaptation jobs found.");
+        } else {
+          for (const j of jobs) {
+            deps.stdout(
+              `${String(j.id)}\t${String(j.kind)}\tstatus=${String(j.status)}\tbase=${String(j.baseModelId ?? j.baseS3Uri)}\tout=${String(j.outputS3Uri)}`,
+            );
+          }
+        }
+        return 0;
+      }
+
+      if (action === "quantize" || action === "finetune") {
+        const token = requireToken(cfg);
+        const kind = action === "quantize" ? "imatrix-quantize" : "finetune";
+        const baseModelId =
+          asString(opts["base-model"]) ?? asString(opts["base-model-id"]);
+        const baseS3Uri = asString(opts["base-s3-uri"]);
+        const datasetInput = asString(opts.dataset);
+        const datasetS3Target = asString(opts["dataset-s3-uri"]);
+        const outputS3Uri = asString(opts["output-s3-uri"]);
+        const targetQuant =
+          asString(opts["target-quant"]) ?? asString(opts.quant);
+
+        if ((!baseModelId && !baseS3Uri) || !datasetInput || !outputS3Uri) {
+          throw new Error(
+            `Usage: ngpu adapt ${action} --base-model <modelId> --dataset <uri_or_path> --output-s3-uri <s3://bucket/key>${action === "quantize" ? " --target-quant <Q4_K_M>" : ""}`,
+          );
+        }
+        if (action === "quantize" && !targetQuant) {
+          throw new Error(
+            "Provide `--target-quant <type>` (e.g. Q4_K_M, Q4_0) for `ngpu adapt quantize`.",
+          );
+        }
+
+        const nodeAgentBin =
+          asString(opts["node-agent-bin"]) ?? defaultNodeAgentBin(deps.env);
+        const jobEnv = buildS3SpawnEnv(deps.env, opts);
+
+        let datasetS3Uri = datasetInput;
+        if (!datasetInput.startsWith("s3://") && datasetS3Target) {
+          const seedExit = await deps.spawnCommand({
+            cmd: [nodeAgentBin, "seed-s3", datasetInput, datasetS3Target],
+            env: jobEnv,
+          });
+          if (seedExit !== 0) {
+            throw new Error(
+              `Dataset S3 upload (${nodeAgentBin} seed-s3) exited with code ${seedExit}`,
+            );
+          }
+          datasetS3Uri = datasetS3Target;
+        }
+
+        const jobParams: Record<string, unknown> = {};
+        const chunks = asInt(opts.chunks, "chunks");
+        if (chunks !== undefined) jobParams.chunks = chunks;
+        if (opts["allow-requantize"]) jobParams.allowRequantize = true;
+        const epochs = asInt(opts.epochs, "epochs");
+        if (epochs !== undefined) jobParams.epochs = epochs;
+        const lr =
+          asFloat(opts["learning-rate"], "learning-rate") ??
+          asFloat(opts.lr, "lr");
+        if (lr !== undefined) jobParams.learningRate = lr;
+
+        const createRes = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/jobs`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              ...(asString(opts.id) ? { id: asString(opts.id) } : {}),
+              kind,
+              ...(baseModelId ? { baseModelId } : {}),
+              ...(baseS3Uri ? { baseS3Uri } : {}),
+              datasetS3Uri,
+              outputS3Uri,
+              ...(targetQuant ? { targetQuant } : {}),
+              params: jobParams,
+            }),
+          },
+        );
+        const createBody = await readJsonSafe(createRes);
+        if (!createRes.ok) {
+          throw new Error(
+            `POST /api/v1/jobs failed (${createRes.status}): ${JSON.stringify(createBody)}`,
+          );
+        }
+        const jobId = String(createBody.id);
+        const createdJob = (createBody.job ?? {}) as Record<string, unknown>;
+        const resolvedBaseS3Uri = String(createdJob.baseS3Uri ?? baseS3Uri ?? "");
+
+        await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`,
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ status: "running" }),
+          },
+        );
+
+        const runSpec: Record<string, unknown> = {
+          id: jobId,
+          kind,
+          baseS3Uri: resolvedBaseS3Uri,
+          datasetS3Uri,
+          outputS3Uri,
+          ...(targetQuant ? { targetQuant } : {}),
+          params: jobParams,
+          ...(asString(opts["s3-endpoint-url"])
+            ? { s3EndpointUrl: asString(opts["s3-endpoint-url"]) }
+            : {}),
+          ...(asString(opts["s3-region"])
+            ? { s3Region: asString(opts["s3-region"]) }
+            : {}),
+          ...(asString(opts["s3-access-key-id"])
+            ? { s3AccessKeyId: asString(opts["s3-access-key-id"]) }
+            : {}),
+          ...(asString(opts["s3-secret-access-key"])
+            ? { s3SecretAccessKey: asString(opts["s3-secret-access-key"]) }
+            : {}),
+        };
+
+        const runExit = await deps.spawnCommand({
+          cmd: [nodeAgentBin, "run-job", JSON.stringify(runSpec)],
+          env: jobEnv,
+        });
+        if (runExit !== 0) {
+          await deps.fetchImpl(
+            `${cfg.controlPlaneUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`,
+            {
+              method: "PATCH",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                status: "failed",
+                errorMessage: `${nodeAgentBin} run-job exited with code ${runExit}`,
+              }),
+            },
+          );
+          throw new Error(
+            `Adaptation job '${jobId}' failed (${nodeAgentBin} run-job exit ${runExit})`,
+          );
+        }
+
+        const completeRes = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`,
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ status: "completed" }),
+          },
+        );
+        const completeBody = await readJsonSafe(completeRes);
+
+        const registerModelId = asString(opts["register-model"]);
+        if (registerModelId) {
+          const regRes = await deps.fetchImpl(
+            `${cfg.controlPlaneUrl}/api/v1/models`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                id: registerModelId,
+                displayName: asString(opts.name) ?? registerModelId,
+                hfRepo: asString(opts["hf-repo"]) ?? `adapted/${registerModelId}`,
+                s3Uri: outputS3Uri,
+                format: "gguf",
+                engine: "llama-server",
+                vramRequiredMb: asInt(opts["vram-mb"], "vram-mb") ?? 8192,
+                engineConfig: {
+                  contextLength:
+                    asInt(opts["context-length"], "context-length") ?? 32768,
+                  toolCallGrammar: true,
+                  cacheReuseTokens: 256,
+                },
+              }),
+            },
+          );
+          if (!regRes.ok) {
+            const regErr = await readJsonSafe(regRes);
+            throw new Error(
+              `POST /api/v1/models for --register-model '${registerModelId}' failed (${regRes.status}): ${JSON.stringify(regErr)}`,
+            );
+          }
+        }
+
+        if (emitJson) {
+          deps.stdout(
+            JSON.stringify({
+              id: jobId,
+              job: completeBody.job ?? createdJob,
+              ...(registerModelId ? { registeredModelId: registerModelId } : {}),
+            }),
+          );
+        } else {
+          deps.stdout(
+            `Completed adaptation job '${jobId}' (${kind}) -> ${outputS3Uri}`,
+          );
+        }
+        return 0;
+      }
+
+      if (action === "gate") {
+        const baselinePath = asString(opts.baseline);
+        const candidatePath = asString(opts.candidate);
+        if (!baselinePath || !candidatePath) {
+          throw new Error(
+            "Usage: ngpu adapt gate --baseline <scorecard.json> --candidate <scorecard.json> [--job-id <id>] [--max-regression-pct <n>]",
+          );
+        }
+        const maxRegressionPct =
+          asFloat(opts["max-regression-pct"], "max-regression-pct") ?? 0;
+        const baselineSc = await loadScorecardFile(baselinePath);
+        const candidateSc = await loadScorecardFile(candidatePath);
+        const comparison = compareScorecards(baselineSc, candidateSc, {
+          maxRegressionPct,
+        });
+
+        const jobId = asString(opts["job-id"]) ?? asString(opts.id);
+        let updatedJob: unknown = null;
+        if (jobId) {
+          const token = requireToken(cfg);
+          const patchRes = await deps.fetchImpl(
+            `${cfg.controlPlaneUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`,
+            {
+              method: "PATCH",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({
+                status: comparison.passed ? "promoted" : "rejected",
+                baselineScorePct: comparison.baselinePassRatePct,
+                candidateScorePct: comparison.candidatePassRatePct,
+              }),
+            },
+          );
+          const patchBody = await readJsonSafe(patchRes);
+          if (!patchRes.ok) {
+            throw new Error(
+              `PATCH /api/v1/jobs/${jobId} failed (${patchRes.status}): ${JSON.stringify(patchBody)}`,
+            );
+          }
+          updatedJob = patchBody.job ?? null;
+        }
+
+        if (emitJson) {
+          deps.stdout(
+            JSON.stringify({
+              passed: comparison.passed,
+              status: comparison.passed ? "promoted" : "rejected",
+              comparison,
+              ...(jobId ? { jobId, job: updatedJob } : {}),
+            }),
+          );
+        } else {
+          deps.stdout(
+            `Promotion gate ${comparison.passed ? "PASSED (promoted)" : "FAILED (rejected)"}: ${comparison.baselinePassRatePct.toFixed(2)}% -> ${comparison.candidatePassRatePct.toFixed(2)}% (delta ${comparison.passRateDeltaPct >= 0 ? "+" : ""}${comparison.passRateDeltaPct.toFixed(2)}%, ttftDelta ${comparison.ttftDeltaMs}ms)`,
+          );
+        }
+        return comparison.passed ? 0 : 1;
+      }
+
+      throw new Error(
+        `Unknown adapt subcommand '${action}'. Expected 'quantize', 'finetune', 'jobs', or 'gate'.`,
       );
     }
 

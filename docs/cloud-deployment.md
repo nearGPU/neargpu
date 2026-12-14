@@ -233,3 +233,45 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
    ```
 
    Point `OpenCode`, `Pi`, or `fx` at `https://gw.example.com/v1` with that `ngpu_sk_...` key (see [`harnesses.md`](./harnesses.md)).
+
+---
+
+## 7. Speculative Decoding, LoRA Adapters & Benchmark-Gated Adaptation
+
+Once baseline telemetry and `@neargpu/bench` scorecards are established, accelerate generation speed and adapt models to your codebase without sacrificing accuracy:
+
+1. **Zero-Draft (`ngram-mod`) or Draft-Model (`draft-simple` / `draft-eagle3`) Speculative Decoding:**
+   ```bash
+   # Zero extra VRAM: N-gram speculative decoding works well on repetitive code edits & diffs
+   bun run ngpu models push \
+     --id qwen3-coder-30b-spec \
+     --s3-uri s3://inference-weights/Qwen3-Coder-30B-A3B-Q4_K_M.gguf \
+     --skip-seed \
+     --vram-mb 24576 \
+     --spec-type ngram-mod \
+     --spec-ngram-min 16 \
+     --spec-ngram-max 48 \
+     --spec-ngram-match 12
+   ```
+   *(For draft-model decoding, upload a smaller compatible draft `.gguf` and pass `--spec-type draft-simple --spec-draft-s3-uri s3://inference-weights/Qwen3-0.6B-Q8_0.gguf --spec-draft-max 16`.)*
+
+2. **S3/R2-Backed LoRA Adapter Mounting (`--lora-scaled`):**
+   ```bash
+   bun run ngpu adapters push \
+     --id org-repo-lora \
+     --base-model qwen3-coder-30b-spec \
+     --file ./org-repo-lora.gguf \
+     --s3-uri s3://inference-weights/adapters/org-repo-lora.gguf \
+     --s3-endpoint-url "https://<acct>.r2.cloudflarestorage.com" \
+     --s3-region auto
+
+   bun run ngpu deployments create \
+     --id dep-qwen3-spec-lora \
+     --model qwen3-coder-30b-spec \
+     --provider mac-pool \
+     --fallback-providers runpod-prod \
+     --adapters org-repo-lora:0.85
+   ```
+
+3. **Domain-Calibrated `imatrix` Quantization & Fine-Tuning Gated on `@neargpu/bench`:**
+   `infra/containers/worker-cuda.Dockerfile` bundles `llama-imatrix`, `llama-quantize`, and `llama-finetune` alongside `neargpu-node-agent` so you can run calibration or fine-tuning jobs on either a local Metal Mac or an ephemeral CUDA container (using `BF16`/`F16` base weights for production `imatrix` runs) and gate promotion via `bun run ngpu adapt gate` (see [`benchmarks.md`](./benchmarks.md)).
