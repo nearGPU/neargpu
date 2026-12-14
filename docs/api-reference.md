@@ -192,18 +192,46 @@ Lists (`GET`) or registers (`POST`, requires `Authorization: Bearer <SESSION_TOK
     "contextLength": 32768,
     "toolCallGrammar": true,
     "cacheReuseTokens": 256,
+    "speculativeDecoding": {
+      "mode": "ngram-mod",
+      "nMin": 16,
+      "nMax": 48,
+      "nMatch": 12
+    },
     "extraArgs": []
   }
 }
 ```
 
+- Optional `engineConfig.speculativeDecoding.mode`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"`, `"draft-simple"`, or `"draft-eagle3"` (`draftModelS3Uri` starting with `s3://` is required for `"draft-simple"` and `"draft-eagle3"`).
+
 **Response (`201 Created`):** `{"id": "qwen-coder"}`
+
+---
+
+### `GET /api/v1/adapters`, `POST /api/v1/adapters` & `DELETE /api/v1/adapters/:id`
+
+Lists (`GET`, optional `?baseModelId=<id>`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), or deletes (`DELETE`) S3/R2-backed `.gguf` LoRA adapters.
+
+**`POST /api/v1/adapters` Request:**
+
+```json
+{
+  "id": "repo-style-lora",
+  "name": "Repository Style LoRA",
+  "baseModelId": "qwen-coder",
+  "s3Uri": "s3://inference-weights/adapters/repo-style-lora.gguf",
+  "defaultScale": 1.0
+}
+```
+
+**Response (`201 Created`):** `{"id": "repo-style-lora"}`
 
 ---
 
 ### `GET /api/v1/deployments` & `POST /api/v1/deployments`
 
-Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) a scale-to-zero binding between a `modelId` and a `providerId`.
+Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds` and `loraAdapters` bindings).
 
 **`POST /api/v1/deployments` Request:**
 
@@ -213,6 +241,9 @@ Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
   "modelId": "qwen-coder",
   "providerId": "mac-studio-standby",
   "fallbackProviderIds": ["runpod-prod"],
+  "loraAdapters": [
+    { "id": "repo-style-lora", "scale": 0.8 }
+  ],
   "instanceType": "NVIDIA RTX A6000",
   "minReplicas": 0,
   "maxReplicas": 2,
@@ -222,6 +253,34 @@ Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
 ```
 
 **Response (`201 Created`):** `{"id": "dep-qwen-coder"}`
+
+---
+
+### `GET /api/v1/jobs`, `POST /api/v1/jobs` & `PATCH /api/v1/jobs/:id`
+
+Tracks ephemeral `imatrix-quantize` (`llama-imatrix` + `llama-quantize`) and `finetune` (`llama-finetune`) adaptation jobs and their benchmark promotion outcomes.
+
+- `GET /api/v1/jobs`: Supports optional `?status=<pending|running|completed|failed|promoted|rejected>&baseModelId=<id>&limit=<1..500>`.
+- `POST /api/v1/jobs` (`Authorization: Bearer <SESSION_TOKEN>`): Creates a job record (resolving `baseS3Uri` automatically when `baseModelId` references a cataloged model; requires `targetQuant` for `"imatrix-quantize"`).
+- `PATCH /api/v1/jobs/:id` (`Authorization: Bearer <SESSION_TOKEN>`): Updates `status`, `baselineScorePct`, `candidateScorePct`, or `errorMessage`.
+
+**`POST /api/v1/jobs` Request:**
+
+```json
+{
+  "kind": "imatrix-quantize",
+  "baseModelId": "qwen-coder",
+  "datasetS3Uri": "s3://inference-weights/corpora/repo-calibration.txt",
+  "outputS3Uri": "s3://inference-weights/adapted/qwen-coder-imatrix-q4km.gguf",
+  "targetQuant": "Q4_K_M",
+  "params": {
+    "chunks": 32,
+    "allowRequantize": false
+  }
+}
+```
+
+**Response (`201 Created`):** `{"id": "<uuid>", "job": { ... }}`
 
 ---
 
@@ -247,7 +306,7 @@ Used exclusively by the Rust Gateway:
 | Method & Path | Description |
 | :--- | :--- |
 | `POST /internal/verify-key` | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels }`. Cached in the Gateway for 60 seconds. |
-| `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider, fallbackProviders }` for `:modelId`, decrypting AES-256-GCM credentials on primary and ordered fallback providers in memory. |
+| `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider, fallbackProviders, loraAdapters }` for `:modelId`, decrypting AES-256-GCM credentials on primary and ordered fallback providers and resolving attached LoRA adapter S3 URIs and scale factors. |
 | `GET /internal/leases` | Lists persisted active `worker_leases` rows enriched with decrypted `provider` records so a restarting Gateway can re-adopt or terminate orphaned cloud workers. |
 | `POST /internal/leases` | Upserts an active worker lease (`workerId`, `deploymentId`, `modelId`, `providerId`, `providerInstanceId`, `inferenceBaseUrl`, `idleTimeoutSec`). |
 | `DELETE /internal/leases/:workerId` | Deletes a persisted worker lease once terminated. |

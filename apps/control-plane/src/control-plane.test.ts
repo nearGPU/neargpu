@@ -530,12 +530,257 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         valid: boolean;
       };
       expect(verifyRevokedJson.valid).toBe(false);
+
+      // 10. Speculative decoding validation, LoRA adapter lifecycle, and adaptation jobs ledger
+      const invalidDraftModelRes = await app.request(
+        "http://localhost:3001/api/v1/models",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "qwen3-bad-draft",
+            displayName: "Qwen3 Missing Draft URI",
+            hfRepo: "Qwen/Qwen3-30B",
+            s3Uri: "s3://inference-weights/qwen3-30b.gguf",
+            engineConfig: {
+              contextLength: 32768,
+              toolCallGrammar: true,
+              cacheReuseTokens: 256,
+              speculativeDecoding: {
+                mode: "draft-simple",
+              },
+            },
+          }),
+        },
+      );
+      expect(invalidDraftModelRes.status).toBe(400);
+
+      const specModelRes = await app.request(
+        "http://localhost:3001/api/v1/models",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "qwen3-spec-lora",
+            displayName: "Qwen3 Ngram + LoRA",
+            hfRepo: "Qwen/Qwen3-8B",
+            s3Uri: "s3://inference-weights/qwen3-8b.gguf",
+            engineConfig: {
+              contextLength: 32768,
+              toolCallGrammar: true,
+              cacheReuseTokens: 256,
+              speculativeDecoding: {
+                mode: "ngram-mod",
+                nMin: 16,
+                nMax: 48,
+                nMatch: 12,
+              },
+            },
+          }),
+        },
+      );
+      expect(specModelRes.status).toBe(201);
+
+      const addAdapterRes = await app.request(
+        "http://localhost:3001/api/v1/adapters",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "lora-repo-style",
+            name: "Repo Coding Style LoRA",
+            baseModelId: "qwen3-spec-lora",
+            s3Uri: "s3://inference-weights/adapters/lora-repo-style.gguf",
+            defaultScale: 0.9,
+          }),
+        },
+      );
+      expect(addAdapterRes.status).toBe(201);
+
+      const otherAdapterRes = await app.request(
+        "http://localhost:3001/api/v1/adapters",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "lora-wrong-base",
+            name: "Other Base LoRA",
+            baseModelId: "qwen3-hybrid",
+            s3Uri: "s3://inference-weights/adapters/other.gguf",
+          }),
+        },
+      );
+      expect(otherAdapterRes.status).toBe(201);
+
+      // Reject deployment binding an adapter targeting a different baseModelId
+      const mismatchDepRes = await app.request(
+        "http://localhost:3001/api/v1/deployments",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "dep-mismatch-lora",
+            modelId: "qwen3-spec-lora",
+            providerId: "mac-studio-m2-ultra",
+            loraAdapters: [{ id: "lora-wrong-base" }],
+          }),
+        },
+      );
+      expect(mismatchDepRes.status).toBe(400);
+
+      const validLoraDepRes = await app.request(
+        "http://localhost:3001/api/v1/deployments",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "dep-spec-lora",
+            modelId: "qwen3-spec-lora",
+            providerId: "mac-studio-m2-ultra",
+            loraAdapters: [{ id: "lora-repo-style", scale: 0.75 }],
+          }),
+        },
+      );
+      expect(validLoraDepRes.status).toBe(201);
+
+      const resolvedLoraTopo = (await (
+        await app.request(
+          "http://localhost:3001/internal/deployments/qwen3-spec-lora",
+          { headers: { "x-internal-secret": "test-gateway-secret" } },
+        )
+      ).json()) as {
+        model: {
+          engineConfig: {
+            speculativeDecoding?: { mode: string; nMax?: number };
+          };
+        };
+        loraAdapters: Array<{ id: string; s3Uri: string; scale: number }>;
+      };
+      expect(resolvedLoraTopo.model.engineConfig.speculativeDecoding?.mode).toBe(
+        "ngram-mod",
+      );
+      expect(resolvedLoraTopo.model.engineConfig.speculativeDecoding?.nMax).toBe(
+        48,
+      );
+      expect(resolvedLoraTopo.loraAdapters).toEqual([
+        {
+          id: "lora-repo-style",
+          s3Uri: "s3://inference-weights/adapters/lora-repo-style.gguf",
+          scale: 0.75,
+        },
+      ]);
+
+      const delOtherAdapterRes = await app.request(
+        "http://localhost:3001/api/v1/adapters/lora-wrong-base",
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        },
+      );
+      expect(delOtherAdapterRes.status).toBe(200);
+
+      // Adaptation jobs lifecycle
+      const missingQuantJobRes = await app.request(
+        "http://localhost:3001/api/v1/jobs",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            kind: "imatrix-quantize",
+            baseModelId: "qwen3-spec-lora",
+            datasetS3Uri: "s3://inference-weights/corpora/calib.txt",
+            outputS3Uri: "s3://inference-weights/out/qwen-imatrix.gguf",
+          }),
+        },
+      );
+      expect(missingQuantJobRes.status).toBe(400);
+
+      const createJobRes = await app.request(
+        "http://localhost:3001/api/v1/jobs",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "job-imatrix-1",
+            kind: "imatrix-quantize",
+            baseModelId: "qwen3-spec-lora",
+            datasetS3Uri: "s3://inference-weights/corpora/calib.txt",
+            outputS3Uri: "s3://inference-weights/out/qwen-imatrix.gguf",
+            targetQuant: "Q4_K_M",
+            params: { chunks: 16, allowRequantize: true },
+          }),
+        },
+      );
+      expect(createJobRes.status).toBe(201);
+      const createdJobBody = (await createJobRes.json()) as {
+        id: string;
+        job: { baseS3Uri: string; status: string };
+      };
+      expect(createdJobBody.job.baseS3Uri).toBe(
+        "s3://inference-weights/qwen3-8b.gguf",
+      );
+      expect(createdJobBody.job.status).toBe("pending");
+
+      const patchJobRes = await app.request(
+        "http://localhost:3001/api/v1/jobs/job-imatrix-1",
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            status: "promoted",
+            baselineScorePct: 50,
+            candidateScorePct: 100,
+          }),
+        },
+      );
+      expect(patchJobRes.status).toBe(200);
+
+      const promotedJobsRes = (await (
+        await app.request("http://localhost:3001/api/v1/jobs?status=promoted")
+      ).json()) as {
+        jobs: Array<{
+          id: string;
+          status: string;
+          baselineScorePct: number;
+          candidateScorePct: number;
+        }>;
+      };
+      expect(promotedJobsRes.jobs.length).toBe(1);
+      expect(promotedJobsRes.jobs[0]?.id).toBe("job-imatrix-1");
+      expect(promotedJobsRes.jobs[0]?.candidateScorePct).toBe(100);
     } finally {
       await close();
     }
   });
 
-  test("bootstrapSchema idempotently migrates pre-existing deployments and usage_events tables and creates worker_leases", async () => {
+  test("bootstrapSchema idempotently migrates pre-existing deployments and usage_events tables and creates worker_leases, lora_adapters, and adaptation_jobs", async () => {
     const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
     try {
       await pglite!.exec(`
@@ -557,13 +802,16 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       `);
       await bootstrapSchema(db, pglite);
       const cols = await pglite!.query<{ table_name: string; column_name: string }>(
-        `SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('usage_events', 'deployments', 'worker_leases')`,
+        `SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('usage_events', 'deployments', 'worker_leases', 'lora_adapters', 'adaptation_jobs')`,
       );
       const pairs = new Set(cols.rows.map((r) => `${r.table_name}.${r.column_name}`));
       expect(pairs.has("usage_events.ttft_ms")).toBe(true);
       expect(pairs.has("deployments.fallback_provider_ids")).toBe(true);
       expect(pairs.has("deployments.max_concurrent_per_worker")).toBe(true);
+      expect(pairs.has("deployments.lora_adapters")).toBe(true);
       expect(pairs.has("worker_leases.worker_id")).toBe(true);
+      expect(pairs.has("lora_adapters.default_scale")).toBe(true);
+      expect(pairs.has("adaptation_jobs.target_quant")).toBe(true);
     } finally {
       await close();
     }

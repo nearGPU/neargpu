@@ -2,7 +2,7 @@
 
 ## 1. Control Plane LoRA Catalog, Speculative Schema & Adaptation Job Ledger
 
-- [ ] 1.1 Add `speculativeDecoding` validation on `ModelEngineConfig`, create `lora_adapters` and `adaptation_jobs` tables plus idempotent `deployments.lora_adapters` DDL in `packages/db`, implement `GET/POST/DELETE /api/v1/adapters`, `GET/POST/PATCH /api/v1/jobs`, and resolved `loraAdapters` on `GET /internal/deployments/:modelId` in `apps/control-plane`, and document the new endpoints in `docs/api-reference.md`, verifying unit and migration tests pass via `bun test` and `bun run typecheck`
+- [x] 1.1 Add `speculativeDecoding` validation on `ModelEngineConfig`, create `lora_adapters` and `adaptation_jobs` tables plus idempotent `deployments.lora_adapters` DDL in `packages/db`, implement `GET/POST/DELETE /api/v1/adapters`, `GET/POST/PATCH /api/v1/jobs`, and resolved `loraAdapters` on `GET /internal/deployments/:modelId` in `apps/control-plane`, and document the new endpoints in `docs/api-reference.md`, verifying unit and migration tests pass via `bun test` and `bun run typecheck`
 
 ## 2. Worker Runtime Speculative Decoding, LoRA Mounting & `run-job` Executor
 

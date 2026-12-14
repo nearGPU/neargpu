@@ -1,10 +1,12 @@
 import {
   type AppDatabase,
+  adaptationJobs,
   and,
   computeProviders,
   deployments,
   desc,
   eq,
+  loraAdapters,
   models,
   usageEvents,
   workerLeases,
@@ -182,6 +184,34 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     return c.json({ models: rows });
   });
 
+  const speculativeDecodingSchema = z
+    .object({
+      mode: z.enum([
+        "ngram-mod",
+        "ngram-simple",
+        "ngram-cache",
+        "draft-simple",
+        "draft-eagle3",
+      ]),
+      nMin: z.number().int().positive().optional(),
+      nMax: z.number().int().positive().optional(),
+      nMatch: z.number().int().positive().optional(),
+      draftModelS3Uri: z.string().startsWith("s3://").optional(),
+    })
+    .superRefine((val, ctx) => {
+      if (
+        (val.mode === "draft-simple" || val.mode === "draft-eagle3") &&
+        !val.draftModelS3Uri
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["draftModelS3Uri"],
+          message:
+            "draftModelS3Uri is required when speculativeDecoding.mode uses a draft model",
+        });
+      }
+    });
+
   app.post("/api/v1/models", async (c) => {
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session?.user) {
@@ -200,11 +230,12 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
           contextLength: z.number().int().positive().default(32768),
           toolCallGrammar: z.boolean().default(true),
           cacheReuseTokens: z.number().int().nonnegative().default(256),
+          speculativeDecoding: speculativeDecodingSchema.optional(),
           extraArgs: z.array(z.string()).optional(),
         })
         .optional(),
     });
-    const parsed = schema.safeParse(await c.req.json());
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -217,6 +248,66 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       },
     });
     return c.json({ id: parsed.data.id }, 201);
+  });
+
+  app.get("/api/v1/adapters", async (c) => {
+    const baseModelId = c.req.query("baseModelId") || undefined;
+    const rows = baseModelId
+      ? await db
+          .select()
+          .from(loraAdapters)
+          .where(eq(loraAdapters.baseModelId, baseModelId))
+          .orderBy(desc(loraAdapters.createdAt))
+      : await db
+          .select()
+          .from(loraAdapters)
+          .orderBy(desc(loraAdapters.createdAt));
+    return c.json({ adapters: rows });
+  });
+
+  app.post("/api/v1/adapters", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const schema = z.object({
+      id: z.string().min(1),
+      name: z.string().min(1),
+      baseModelId: z.string().min(1).optional(),
+      s3Uri: z.string().startsWith("s3://"),
+      defaultScale: z.number().positive().max(4).default(1.0),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    await db.insert(loraAdapters).values({
+      id: parsed.data.id,
+      name: parsed.data.name,
+      baseModelId: parsed.data.baseModelId ?? null,
+      s3Uri: parsed.data.s3Uri,
+      defaultScale: parsed.data.defaultScale,
+    });
+    return c.json({ id: parsed.data.id }, 201);
+  });
+
+  app.delete("/api/v1/adapters/:id", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const adapterId = c.req.param("id");
+    const existing = await db
+      .select()
+      .from(loraAdapters)
+      .where(eq(loraAdapters.id, adapterId))
+      .limit(1);
+    if (existing.length === 0) {
+      return c.json({ error: "LoRA adapter not found" }, 404);
+    }
+    await db.delete(loraAdapters).where(eq(loraAdapters.id, adapterId));
+    return c.json({ id: adapterId, deleted: true });
   });
 
   app.get("/api/v1/deployments", async (c) => {
@@ -235,6 +326,14 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       modelId: z.string().min(1),
       providerId: z.string().min(1),
       fallbackProviderIds: z.array(z.string().min(1)).default([]),
+      loraAdapters: z
+        .array(
+          z.object({
+            id: z.string().min(1),
+            scale: z.number().positive().max(4).optional(),
+          }),
+        )
+        .default([]),
       instanceType: z.string().min(1).default("g6e.xlarge"),
       minReplicas: z.number().int().nonnegative().default(0),
       maxReplicas: z.number().int().positive().default(2),
@@ -246,11 +345,34 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
 
+    if (parsed.data.loraAdapters.length > 0) {
+      const allAdapters = await db.select().from(loraAdapters);
+      const adapterMap = new Map(allAdapters.map((a) => [a.id, a]));
+      for (const binding of parsed.data.loraAdapters) {
+        const found = adapterMap.get(binding.id);
+        if (!found) {
+          return c.json(
+            { error: `Unknown LoRA adapter '${binding.id}'` },
+            400,
+          );
+        }
+        if (found.baseModelId && found.baseModelId !== parsed.data.modelId) {
+          return c.json(
+            {
+              error: `LoRA adapter '${binding.id}' targets base model '${found.baseModelId}', not '${parsed.data.modelId}'`,
+            },
+            400,
+          );
+        }
+      }
+    }
+
     await db.insert(deployments).values({
       id: parsed.data.id,
       modelId: parsed.data.modelId,
       providerId: parsed.data.providerId,
       fallbackProviderIds: parsed.data.fallbackProviderIds,
+      loraAdapters: parsed.data.loraAdapters,
       instanceType: parsed.data.instanceType,
       minReplicas: parsed.data.minReplicas,
       maxReplicas: parsed.data.maxReplicas,
@@ -260,6 +382,190 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     });
 
     return c.json({ id: parsed.data.id }, 201);
+  });
+
+  app.get("/api/v1/jobs", async (c) => {
+    const querySchema = z.object({
+      status: z
+        .enum([
+          "pending",
+          "running",
+          "completed",
+          "failed",
+          "promoted",
+          "rejected",
+        ])
+        .optional(),
+      baseModelId: z.string().min(1).optional(),
+      limit: z.coerce.number().int().min(1).max(500).default(50),
+    });
+    const parsed = querySchema.safeParse({
+      status: c.req.query("status") || undefined,
+      baseModelId: c.req.query("baseModelId") || undefined,
+      limit: c.req.query("limit") || undefined,
+    });
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    const conditions = [];
+    if (parsed.data.status) {
+      conditions.push(eq(adaptationJobs.status, parsed.data.status));
+    }
+    if (parsed.data.baseModelId) {
+      conditions.push(eq(adaptationJobs.baseModelId, parsed.data.baseModelId));
+    }
+
+    const baseQuery = db.select().from(adaptationJobs);
+    const filteredQuery =
+      conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
+    const rows = await filteredQuery
+      .orderBy(desc(adaptationJobs.createdAt))
+      .limit(parsed.data.limit);
+    return c.json({ jobs: rows });
+  });
+
+  app.post("/api/v1/jobs", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const schema = z
+      .object({
+        id: z.string().min(1).optional(),
+        kind: z.enum(["imatrix-quantize", "finetune"]),
+        baseModelId: z.string().min(1).optional(),
+        baseS3Uri: z.string().min(1).optional(),
+        datasetS3Uri: z.string().min(1),
+        outputS3Uri: z.string().startsWith("s3://"),
+        targetQuant: z.string().min(1).optional(),
+        params: z
+          .object({
+            chunks: z.number().int().positive().optional(),
+            epochs: z.number().int().positive().optional(),
+            learningRate: z.number().positive().optional(),
+            allowRequantize: z.boolean().optional(),
+          })
+          .default({}),
+      })
+      .superRefine((val, ctx) => {
+        if (val.kind === "imatrix-quantize" && !val.targetQuant) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["targetQuant"],
+            message: "targetQuant is required for imatrix-quantize jobs",
+          });
+        }
+      });
+
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    let resolvedBaseS3Uri = parsed.data.baseS3Uri;
+    if (!resolvedBaseS3Uri && parsed.data.baseModelId) {
+      const [baseModel] = await db
+        .select()
+        .from(models)
+        .where(eq(models.id, parsed.data.baseModelId))
+        .limit(1);
+      if (!baseModel) {
+        return c.json(
+          { error: `Unknown baseModelId '${parsed.data.baseModelId}'` },
+          400,
+        );
+      }
+      resolvedBaseS3Uri = baseModel.s3Uri;
+    }
+
+    if (!resolvedBaseS3Uri) {
+      return c.json(
+        { error: "Provide either baseS3Uri or a valid registered baseModelId" },
+        400,
+      );
+    }
+
+    const jobId = parsed.data.id ?? crypto.randomUUID();
+    const now = new Date();
+    const [created] = await db
+      .insert(adaptationJobs)
+      .values({
+        id: jobId,
+        kind: parsed.data.kind,
+        baseModelId: parsed.data.baseModelId ?? null,
+        baseS3Uri: resolvedBaseS3Uri,
+        datasetS3Uri: parsed.data.datasetS3Uri,
+        outputS3Uri: parsed.data.outputS3Uri,
+        targetQuant: parsed.data.targetQuant ?? null,
+        params: parsed.data.params,
+        status: "pending",
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning();
+
+    return c.json({ id: jobId, job: created }, 201);
+  });
+
+  app.patch("/api/v1/jobs/:id", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const jobId = c.req.param("id");
+    const schema = z.object({
+      status: z
+        .enum([
+          "pending",
+          "running",
+          "completed",
+          "failed",
+          "promoted",
+          "rejected",
+        ])
+        .optional(),
+      baselineScorePct: z.number().min(0).max(100).nullable().optional(),
+      candidateScorePct: z.number().min(0).max(100).nullable().optional(),
+      errorMessage: z.string().nullable().optional(),
+    });
+    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    const [existing] = await db
+      .select()
+      .from(adaptationJobs)
+      .where(eq(adaptationJobs.id, jobId))
+      .limit(1);
+    if (!existing) {
+      return c.json({ error: "Adaptation job not found" }, 404);
+    }
+
+    const [updated] = await db
+      .update(adaptationJobs)
+      .set({
+        ...(parsed.data.status !== undefined
+          ? { status: parsed.data.status }
+          : {}),
+        ...(parsed.data.baselineScorePct !== undefined
+          ? { baselineScorePct: parsed.data.baselineScorePct }
+          : {}),
+        ...(parsed.data.candidateScorePct !== undefined
+          ? { candidateScorePct: parsed.data.candidateScorePct }
+          : {}),
+        ...(parsed.data.errorMessage !== undefined
+          ? { errorMessage: parsed.data.errorMessage }
+          : {}),
+        updatedAt: new Date(),
+      })
+      .where(eq(adaptationJobs.id, jobId))
+      .returning();
+
+    return c.json({ job: updated });
   });
 
   app.get("/api/v1/usage", async (c) => {
@@ -385,11 +691,33 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         }
       }
 
+      const resolvedLoraAdapters: Array<{
+        id: string;
+        s3Uri: string;
+        scale: number;
+      }> = [];
+      const bindings = dep.loraAdapters ?? [];
+      if (bindings.length > 0) {
+        const adapterRows = await db.select().from(loraAdapters);
+        const adapterMap = new Map(adapterRows.map((a) => [a.id, a]));
+        for (const binding of bindings) {
+          const adapterRow = adapterMap.get(binding.id);
+          if (adapterRow) {
+            resolvedLoraAdapters.push({
+              id: adapterRow.id,
+              s3Uri: adapterRow.s3Uri,
+              scale: binding.scale ?? adapterRow.defaultScale,
+            });
+          }
+        }
+      }
+
       return c.json({
         deployment: dep,
         model,
         provider: primaryProvider,
         fallbackProviders,
+        loraAdapters: resolvedLoraAdapters,
       });
     } catch {
       return c.json({ error: "Failed decrypting provider credentials" }, 500);

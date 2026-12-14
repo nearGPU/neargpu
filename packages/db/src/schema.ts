@@ -1,5 +1,6 @@
 import {
   boolean,
+  doublePrecision,
   integer,
   jsonb,
   pgTable,
@@ -151,11 +152,49 @@ export type ProviderKind =
 
 export type EngineKind = "llama-server" | "mistral-rs";
 
+export type SpeculativeDecodingMode =
+  | "ngram-mod"
+  | "ngram-simple"
+  | "ngram-cache"
+  | "draft-simple"
+  | "draft-eagle3";
+
+export interface SpeculativeDecodingConfig {
+  mode: SpeculativeDecodingMode;
+  nMin?: number;
+  nMax?: number;
+  nMatch?: number;
+  draftModelS3Uri?: string;
+}
+
 export interface ModelEngineConfig {
   contextLength: number;
   toolCallGrammar: boolean;
   cacheReuseTokens: number;
+  speculativeDecoding?: SpeculativeDecodingConfig;
   extraArgs?: string[];
+}
+
+export interface DeploymentLoraBinding {
+  id: string;
+  scale?: number;
+}
+
+export type AdaptationJobKind = "imatrix-quantize" | "finetune";
+
+export type AdaptationJobStatus =
+  | "pending"
+  | "running"
+  | "completed"
+  | "failed"
+  | "promoted"
+  | "rejected";
+
+export interface AdaptationJobParams {
+  chunks?: number;
+  epochs?: number;
+  learningRate?: number;
+  allowRequantize?: boolean;
 }
 
 export const computeProviders = pgTable("compute_providers", {
@@ -191,6 +230,17 @@ export const models = pgTable("models", {
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
+export const loraAdapters = pgTable("lora_adapters", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  baseModelId: text("base_model_id").references(() => models.id, {
+    onDelete: "set null",
+  }),
+  s3Uri: text("s3_uri").notNull(),
+  defaultScale: doublePrecision("default_scale").notNull().default(1.0),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
 export const deployments = pgTable("deployments", {
   id: text("id").primaryKey(),
   modelId: text("model_id")
@@ -203,6 +253,10 @@ export const deployments = pgTable("deployments", {
     .$type<string[]>()
     .notNull()
     .default([]),
+  loraAdapters: jsonb("lora_adapters")
+    .$type<DeploymentLoraBinding[]>()
+    .notNull()
+    .default([]),
   instanceType: text("instance_type").notNull().default("g6e.xlarge"),
   minReplicas: integer("min_replicas").notNull().default(0),
   maxReplicas: integer("max_replicas").notNull().default(2),
@@ -211,6 +265,28 @@ export const deployments = pgTable("deployments", {
     .default(4),
   idleTimeoutSec: integer("idle_timeout_sec").notNull().default(600),
   status: text("status").notNull().default("scaled_to_zero"), // "scaled_to_zero" | "provisioning" | "ready" | "draining"
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
+});
+
+export const adaptationJobs = pgTable("adaptation_jobs", {
+  id: text("id").primaryKey(),
+  kind: text("kind").$type<AdaptationJobKind>().notNull(),
+  baseModelId: text("base_model_id").references(() => models.id, {
+    onDelete: "set null",
+  }),
+  baseS3Uri: text("base_s3_uri").notNull(),
+  datasetS3Uri: text("dataset_s3_uri").notNull(),
+  outputS3Uri: text("output_s3_uri").notNull(),
+  targetQuant: text("target_quant"),
+  params: jsonb("params").$type<AdaptationJobParams>().notNull().default({}),
+  status: text("status")
+    .$type<AdaptationJobStatus>()
+    .notNull()
+    .default("pending"),
+  baselineScorePct: doublePrecision("baseline_score_pct"),
+  candidateScorePct: doublePrecision("candidate_score_pct"),
+  errorMessage: text("error_message"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });

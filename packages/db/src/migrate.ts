@@ -139,11 +139,21 @@ CREATE TABLE IF NOT EXISTS "models" (
   "created_at" timestamp NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS "lora_adapters" (
+  "id" text PRIMARY KEY NOT NULL,
+  "name" text NOT NULL,
+  "base_model_id" text REFERENCES "models"("id") ON DELETE SET NULL,
+  "s3_uri" text NOT NULL,
+  "default_scale" double precision NOT NULL DEFAULT 1.0,
+  "created_at" timestamp NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS "deployments" (
   "id" text PRIMARY KEY NOT NULL,
   "model_id" text NOT NULL REFERENCES "models"("id") ON DELETE CASCADE,
   "provider_id" text NOT NULL REFERENCES "compute_providers"("id") ON DELETE RESTRICT,
   "fallback_provider_ids" jsonb NOT NULL DEFAULT '[]'::jsonb,
+  "lora_adapters" jsonb NOT NULL DEFAULT '[]'::jsonb,
   "instance_type" text NOT NULL DEFAULT 'g6e.xlarge',
   "min_replicas" integer NOT NULL DEFAULT 0,
   "max_replicas" integer NOT NULL DEFAULT 2,
@@ -156,6 +166,24 @@ CREATE TABLE IF NOT EXISTS "deployments" (
 
 ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "fallback_provider_ids" jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "max_concurrent_per_worker" integer NOT NULL DEFAULT 4;
+ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "lora_adapters" jsonb NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS "adaptation_jobs" (
+  "id" text PRIMARY KEY NOT NULL,
+  "kind" text NOT NULL,
+  "base_model_id" text REFERENCES "models"("id") ON DELETE SET NULL,
+  "base_s3_uri" text NOT NULL,
+  "dataset_s3_uri" text NOT NULL,
+  "output_s3_uri" text NOT NULL,
+  "target_quant" text,
+  "params" jsonb NOT NULL DEFAULT '{}'::jsonb,
+  "status" text NOT NULL DEFAULT 'pending',
+  "baseline_score_pct" double precision,
+  "candidate_score_pct" double precision,
+  "error_message" text,
+  "created_at" timestamp NOT NULL DEFAULT now(),
+  "updated_at" timestamp NOT NULL DEFAULT now()
+);
 
 CREATE TABLE IF NOT EXISTS "worker_leases" (
   "worker_id" text PRIMARY KEY NOT NULL,
