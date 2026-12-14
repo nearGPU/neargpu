@@ -1,3 +1,4 @@
+export * from "./compare.ts";
 export * from "./harnesses.ts";
 export * from "./polyglot.ts";
 export * from "./runner.ts";

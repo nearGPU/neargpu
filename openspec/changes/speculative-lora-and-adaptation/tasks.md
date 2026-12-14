@@ -10,7 +10,7 @@
 
 ## 3. Benchmark Scorecard Regression Comparison & Promotion Gate
 
-- [ ] 3.1 Implement `compareScorecards` and `--baseline <scorecard.json> --max-regression-pct <n>` promotion gating in `packages/bench` (`src/compare.ts`, `src/cli.ts`, `src/index.ts`) and document baseline-vs-candidate regression gating in `docs/benchmarks.md`, verifying comparison unit tests pass via `bun test` and `bun run typecheck`
+- [x] 3.1 Implement `compareScorecards` and `--baseline <scorecard.json> --max-regression-pct <n>` promotion gating in `packages/bench` (`src/compare.ts`, `src/cli.ts`, `src/index.ts`) and document baseline-vs-candidate regression gating in `docs/benchmarks.md`, verifying comparison unit tests pass via `bun test` and `bun run typecheck`
 
 ## 4. `ngpu` CLI Speculative, LoRA Adapter & Adaptation Commands
 

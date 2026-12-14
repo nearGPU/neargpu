@@ -79,7 +79,47 @@ Each run writes three files into `--out-dir` (default `.data/bench/run-<timestam
 
 ---
 
-## 4. CLI Options Reference
+## 4. Baseline-vs-Candidate Regression & Promotion Gate (`--baseline`)
+
+Before promoting a domain-calibrated `imatrix` quantization, a fine-tuned `.gguf` artifact, a mounted LoRA adapter, or a speculative decoding configuration (`ngram-mod` / `draft-eagle3`), pass `--baseline <scorecard.json>` and `--max-regression-pct <n>` (default `0`) to enforce non-regression on `% Resolved`:
+
+```bash
+# 1. Capture baseline scorecard on the current production deployment
+bun run bench \
+  --suite local-polyglot \
+  --harness agent-loop \
+  --model qwen-coder \
+  --out-dir .data/bench/baseline
+
+# 2. Evaluate candidate deployment (e.g. imatrix Q4_K_M + ngram-mod speculative decoding)
+#    Exits non-zero (1) if % Resolved drops below baseline - max-regression-pct
+bun run bench \
+  --suite local-polyglot \
+  --harness agent-loop \
+  --model qwen-coder-candidate \
+  --baseline .data/bench/baseline/scorecard.json \
+  --max-regression-pct 0 \
+  --out-dir .data/bench/candidate
+```
+
+You can also compare two existing `scorecard.json` artifacts offline without running a new rollout:
+
+```bash
+bun run bench \
+  --baseline .data/bench/baseline/scorecard.json \
+  --candidate .data/bench/candidate/scorecard.json \
+  --max-regression-pct 0 \
+  --out-dir .data/bench/gate-report
+```
+
+When `--baseline` is provided, `@neargpu/bench` writes `comparison.json` and `comparison.md` containing:
+- `passed` (`candidatePassRatePct >= baselinePassRatePct - maxRegressionPct`)
+- `passRateDeltaPct`, `newlyResolved`, and `regressedInstances`
+- `ttftDeltaMs`, `coldStartDeltaMs`, `promptTokensDelta`, `completionTokensDelta`, and `totalTokensDelta`
+
+---
+
+## 5. CLI Options Reference
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
@@ -95,4 +135,7 @@ Each run writes three files into `--out-dir` (default `.data/bench/run-<timestam
 | `--repo-cache-dir` | — | Optional directory of pre-cloned git repositories (`<org>__<repo>`) for offline SWE-bench checkouts |
 | `--timeout-sec` | `180` | Per-task harness execution timeout in seconds |
 | `--max-turns` | `8` | Max tool-calling turns for `--harness agent-loop` |
-| `--out-dir` | `.data/bench/run-<ts>` | Output directory for `predictions.jsonl`, `scorecard.json`, and `scorecard.md` |
+| `--baseline` | — | Baseline `scorecard.json` path for accuracy regression gating |
+| `--candidate` | — | Existing candidate `scorecard.json` path for offline gate evaluation |
+| `--max-regression-pct` | `0` | Maximum allowed `% Resolved` drop relative to `--baseline` |
+| `--out-dir` | `.data/bench/run-<ts>` | Output directory for `predictions.jsonl`, `scorecard.json`, `scorecard.md`, and optional `comparison.*` |

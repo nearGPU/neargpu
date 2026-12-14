@@ -1,4 +1,9 @@
 import { parseArgs } from "node:util";
+import {
+  compareScorecards,
+  loadScorecardFile,
+  writeComparisonArtifacts,
+} from "./compare.ts";
 import { runBenchmark } from "./runner.ts";
 import type { HarnessKind, SuiteKind } from "./types.ts";
 
@@ -25,12 +30,15 @@ Options:
   --api-key-id <uuid>                 Optional API key UUID for usage filtering
   --timeout-sec <sec>                 Per-task timeout in seconds (default: 180)
   --max-turns <N>                     Max tool turns for agent-loop (default: 8)
+  --baseline <scorecard.json>         Compare against a baseline scorecard and enforce promotion gate
+  --candidate <scorecard.json>        Compare an existing candidate scorecard without running a new rollout
+  --max-regression-pct <n>            Max allowed drop in % Resolved vs --baseline (default: 0)
   --help                              Show this help message
 `.trim();
 
-async function main() {
+export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<number> {
   const { values } = parseArgs({
-    args: Bun.argv.slice(2),
+    args: argv,
     options: {
       suite: { type: "string", default: "local-polyglot" },
       harness: { type: "string", default: "agent-loop" },
@@ -47,6 +55,9 @@ async function main() {
       "api-key-id": { type: "string" },
       "timeout-sec": { type: "string", default: "180" },
       "max-turns": { type: "string", default: "8" },
+      baseline: { type: "string" },
+      candidate: { type: "string" },
+      "max-regression-pct": { type: "string", default: "0" },
       help: { type: "boolean", default: false },
     },
     strict: true,
@@ -54,7 +65,28 @@ async function main() {
 
   if (values.help) {
     console.log(HELP_TEXT);
-    return;
+    return 0;
+  }
+
+  const maxRegressionPct = Number(values["max-regression-pct"]);
+  if (!Number.isFinite(maxRegressionPct) || maxRegressionPct < 0) {
+    throw new Error("--max-regression-pct must be a non-negative number");
+  }
+
+  if (values.candidate) {
+    if (!values.baseline) {
+      throw new Error("--candidate requires --baseline <scorecard.json>");
+    }
+    const baselineSc = await loadScorecardFile(values.baseline);
+    const candidateSc = await loadScorecardFile(values.candidate);
+    const comp = compareScorecards(baselineSc, candidateSc, { maxRegressionPct });
+    if (values["out-dir"]) {
+      await writeComparisonArtifacts(values["out-dir"], comp);
+    }
+    console.log(
+      `[bench] Gate ${comp.passed ? "PASSED" : "FAILED"}: baseline=${comp.baselinePassRatePct.toFixed(2)}% -> candidate=${comp.candidatePassRatePct.toFixed(2)}% (delta=${comp.passRateDeltaPct >= 0 ? "+" : ""}${comp.passRateDeltaPct.toFixed(2)}%, ttftDelta=${comp.ttftDeltaMs}ms, regressed=${comp.regressedInstances.join(",") || "none"})`,
+    );
+    return comp.passed ? 0 : 1;
   }
 
   const suite = values.suite as SuiteKind;
@@ -116,8 +148,24 @@ async function main() {
   );
   console.log(`  predictions: ${output.predictionsPath}`);
   console.log(`  scorecard:   ${output.scorecardMdPath}`);
+
+  if (values.baseline) {
+    const baselineSc = await loadScorecardFile(values.baseline);
+    const comp = compareScorecards(baselineSc, sc, { maxRegressionPct });
+    const compFiles = await writeComparisonArtifacts(outDir, comp);
+    console.log(
+      `[bench] Gate ${comp.passed ? "PASSED" : "FAILED"}: baseline=${comp.baselinePassRatePct.toFixed(2)}% -> candidate=${comp.candidatePassRatePct.toFixed(2)}% (delta=${comp.passRateDeltaPct >= 0 ? "+" : ""}${comp.passRateDeltaPct.toFixed(2)}%, ttftDelta=${comp.ttftDeltaMs}ms, regressed=${comp.regressedInstances.join(",") || "none"})`,
+    );
+    console.log(`  comparison:  ${compFiles.comparisonMdPath}`);
+    return comp.passed ? 0 : 1;
+  }
+
+  return 0;
 }
 
 if (import.meta.main) {
-  await main();
+  const code = await runBenchCli();
+  if (code !== 0) {
+    process.exit(code);
+  }
 }
