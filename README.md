@@ -14,6 +14,7 @@
 
 | Guide | What It Covers |
 | :--- | :--- |
+| [**Progressive Developer Guide**](./docs/developer-guide.md) | Step-by-step adoption path across four expertise tiers: harness users, local single-Mac developers, multi-Mac/cloud fleet operators, and ML systems engineers. |
 | [**Local Development & Offline Emulation**](./docs/local-development.md) | Prerequisites, starting `aws/aws-emulator`, seeding `.gguf` models, `bun run ngpu` CLI, multi-Mac standby pooling, and troubleshooting. |
 | [**Cloud Deployment Guide**](./docs/cloud-deployment.md) | Deploying Control Plane (Vercel Fluid Compute, Cloudflare Workers, AWS), Gateway (Cloudflare Containers Durable Object, `cloudflared`, or AWS), R2 zero-egress storage, and local-first → cloud-burst topologies. |
 | [**Coding Harness Integration**](./docs/harnesses.md) | Step-by-step setup for **OpenCode**, **Pi**, **`fx`**, and `/v1/messages` clients, plus `idleTimeoutSec` and KV cache tuning. |
