@@ -18,7 +18,7 @@
 
 ## 5. Offline End-to-End Speculative Decoding & Adaptation Gate Verification
 
-- [ ] 5.1 Extend `scripts/e2e-offline.ts` to verify live `--spec-type ngram-mod` streaming inference on Metal, an offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) job uploading sharded weights to `aws/aws-emulator` S3, and `ngpu adapt gate` scorecard non-regression promotion, verifying `bun test`, `cargo test --workspace --offline`, and `bun run e2e:offline` pass
+- [x] 5.1 Extend `scripts/e2e-offline.ts` to verify live `--spec-type ngram-mod` streaming inference on Metal, an offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) job uploading sharded weights to `aws/aws-emulator` S3, and `ngpu adapt gate` scorecard non-regression promotion, verifying `bun test`, `cargo test --workspace --offline`, and `bun run e2e:offline` pass
 
 ## Workflow follow-up
 

@@ -40,7 +40,7 @@ AWS_ENDPOINT_URL=https://127.0.0.1:9297 ./target/debug/neargpu-node-agent seed-s
   .data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
   s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
 
-# 4. Run the automated 8-stage offline scale-to-zero E2E suite (or follow docs/local-development.md for 3-terminal mode)
+# 4. Run the automated 12-stage offline scale-to-zero E2E suite (or follow docs/local-development.md for 3-terminal mode)
 bun run e2e:offline
 
 # 5. Point OpenCode, Pi, or fx at http://127.0.0.1:8080/v1 (preconfigured in opencode.json & configs/)

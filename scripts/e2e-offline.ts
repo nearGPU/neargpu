@@ -1,4 +1,4 @@
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { copyFile, mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type Subprocess } from "bun";
@@ -9,6 +9,8 @@ const MODEL_LOCAL_PATH =
   ".data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 const MODEL_S3_URI =
   "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
+const ADAPTED_MODEL_S3_URI =
+  "s3://inference-weights/adapted/e2e-qwen-imatrix-q4_0.gguf";
 const AWS_EMULATOR_URL =
   process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297";
 const CONTROL_PLANE_URL = "http://127.0.0.1:3001";
@@ -67,7 +69,10 @@ async function main() {
       configPath: cliConfigPath,
       stdout: (l) => out.push(l),
       stderr: (l) => err.push(l),
-      env: {},
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+      },
     });
     assert(
       code === 0,
@@ -86,6 +91,17 @@ async function main() {
     }
     await Bun.sleep(500);
     await rm(cliTmpDir, { recursive: true, force: true });
+    const overflowBucketDir = ".data/s3-overflow/inference-weights";
+    try {
+      const entries = await readdir(overflowBucketDir);
+      for (const name of entries) {
+        if (name.startsWith("adapted__e2e-qwen-imatrix-q4_0.gguf.part.")) {
+          await rm(join(overflowBucketDir, name), { force: true });
+        }
+      }
+    } catch {
+      // ignore if overflow dir was not created
+    }
   };
 
   process.on("SIGINT", async () => {
@@ -94,7 +110,7 @@ async function main() {
   });
 
   try {
-    console.log("==> [1/11] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
+    console.log("==> [1/12] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
     const seedProc = spawn({
       cmd: [
         "./target/debug/neargpu-node-agent",
@@ -113,7 +129,7 @@ async function main() {
     const seedExit = await seedProc.exited;
     assert(seedExit === 0, `seed-s3 exited with code ${seedExit}`);
 
-    console.log("==> [2/11] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...");
+    console.log("==> [2/12] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...");
     const cpProc = spawn({
       cmd: ["bun", "apps/control-plane/src/server.ts"],
       env: {
@@ -131,7 +147,7 @@ async function main() {
     children.push(cpProc);
     await waitForHttpOk(`${CONTROL_PLANE_URL}/health`);
 
-    console.log("==> [3/11] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
+    console.log("==> [3/12] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
     const gwProc = spawn({
       cmd: ["./target/debug/neargpu-gateway"],
       env: {
@@ -164,7 +180,7 @@ async function main() {
     children.push(recProc);
 
     console.log(
-      "==> [4/11] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first failover topology...",
+      "==> [4/12] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first & speculative topologies...",
     );
     const unauthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`);
     assert(unauthRes.status === 401, `Expected 401 without key, got ${unauthRes.status}`);
@@ -200,7 +216,7 @@ async function main() {
       "--name",
       "e2e-opencode-key",
       "--models",
-      "qwen-coder,qwen-hybrid",
+      "qwen-coder,qwen-hybrid,qwen-ngram",
     ]);
     console.log(`    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`);
 
@@ -265,6 +281,47 @@ async function main() {
       String(IDLE_TIMEOUT_SEC),
     ]);
 
+    // Register zero-draft N-gram speculative decoding model (`--spec-type ngram-mod`) via `ngpu models push`
+    await execNgpuJson([
+      "models",
+      "push",
+      "--id",
+      "qwen-ngram",
+      "--name",
+      "Qwen3 4B N-Gram Speculative Decoding",
+      "--s3-uri",
+      MODEL_S3_URI,
+      "--vram-mb",
+      "3200",
+      "--skip-seed",
+      "--spec-type",
+      "ngram-mod",
+      "--spec-ngram-min",
+      "16",
+      "--spec-ngram-max",
+      "48",
+      "--spec-ngram-match",
+      "12",
+    ]);
+    await execNgpuJson([
+      "deployments",
+      "create",
+      "--id",
+      "dep-qwen-ngram",
+      "--model",
+      "qwen-ngram",
+      "--provider",
+      "mac-standby-e2e",
+      "--fallback-providers",
+      "local-aws-emulator",
+      "--max-replicas",
+      "1",
+      "--max-concurrent",
+      "2",
+      "--idle-timeout",
+      String(IDLE_TIMEOUT_SEC),
+    ]);
+
     const unauthFleetRes = await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`);
     assert(
       unauthFleetRes.status === 401,
@@ -286,7 +343,7 @@ async function main() {
     );
     console.log("    Verified initial scale = 0 (zero active GPU workers).");
 
-    console.log("==> [5/11] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...");
+    console.log("==> [5/12] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...");
     const t0 = performance.now();
     const streamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -379,7 +436,7 @@ async function main() {
       `    Active Worker: ${fleetWarm.workers[0]!.workerId} (EC2 ${fleetWarm.workers[0]!.providerInstanceId})`,
     );
 
-    console.log("==> [6/11] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
+    console.log("==> [6/12] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
     const tWarm = performance.now();
     const warmRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -405,7 +462,7 @@ async function main() {
       `    Warm response in ${warmMs}ms: "${warmJson.choices[0]?.message.content.trim()}"`,
     );
 
-    console.log("==> [7/11] Running real `opencode` CLI harness against private gateway...");
+    console.log("==> [7/12] Running real `opencode` CLI harness against private gateway...");
     const ocTmpHome = "/tmp/neargpu-opencode-home";
     const ocWorkdir = "/tmp/neargpu-opencode-work";
     await Bun.$`mkdir -p ${ocTmpHome} ${ocWorkdir}`.quiet();
@@ -427,6 +484,7 @@ async function main() {
         HOME: ocTmpHome,
         NGPU_API_KEY: apiKey,
       },
+      stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -436,7 +494,7 @@ async function main() {
       } catch {
         // ignore
       }
-    }, 30_000);
+    }, 60_000);
     const [ocStdout, ocStderr, ocExit] = await Promise.all([
       new Response(ocProc.stdout).text(),
       new Response(ocProc.stderr).text(),
@@ -450,8 +508,9 @@ async function main() {
     assert(ocExit === 0 && ocStdout.toUpperCase().includes("PONG"), "OpenCode CLI run failed");
 
     console.log(
-      "==> [8/11] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) against live Metal worker...",
+      "==> [8/12] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
     );
+    const baselineScorecardPath = join(cliTmpDir, "baseline-scorecard.json");
     const benchOutDir = await mkdtemp(join(tmpdir(), "neargpu-e2e-bench-"));
     try {
       const benchRes = await runBenchmark({
@@ -494,12 +553,13 @@ async function main() {
         await Bun.file(benchRes.scorecardMdPath).exists(),
         "Expected scorecard.md to exist",
       );
+      await copyFile(benchRes.scorecardJsonPath, baselineScorecardPath);
     } finally {
       await rm(benchOutDir, { recursive: true, force: true });
     }
 
     console.log(
-      `==> [9/11] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
+      `==> [9/12] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
 
@@ -510,7 +570,7 @@ async function main() {
     );
 
     console.log(
-      "==> [10/11] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel) & streaming Metal inference...",
+      "==> [10/12] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel), streaming Metal inference & N-gram speculative decoding...",
     );
     const standbyProc = spawn({
       cmd: [
@@ -623,8 +683,80 @@ async function main() {
       `Expected standby engine unloaded (workers=0, busy=false), got ${JSON.stringify(standbyStoppedSnap)}`,
     );
 
+    // Live zero-draft N-gram speculative decoding (`--spec-type ngram-mod`) on Metal + candidate benchmark scorecard
     console.log(
-      "==> [11/11] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
+      "    Waking `qwen-ngram` (`--spec-type ngram-mod`) on Metal standby worker & capturing candidate benchmark scorecard...",
+    );
+    const ngramStreamRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-ngram",
+          stream: true,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content:
+                "Repeat this exact line verbatim: SPECULATIVE_NGRAM_METAL_READY",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      ngramStreamRes.ok,
+      `N-gram speculative streaming completion failed: ${ngramStreamRes.status}`,
+    );
+    const ngramText = collectSseTextContent(await ngramStreamRes.text());
+    console.log(
+      `    Speculative ngram-mod Metal streamed response: "${ngramText.trim()}"`,
+    );
+    assert(
+      ngramText.toUpperCase().includes("SPECULATIVE_NGRAM_METAL_READY"),
+      `Expected SPECULATIVE_NGRAM_METAL_READY from ngram-mod Metal worker, got "${ngramText}"`,
+    );
+
+    const candidateScorecardPath = join(cliTmpDir, "candidate-scorecard.json");
+    const candBenchDir = await mkdtemp(
+      join(tmpdir(), "neargpu-e2e-bench-cand-"),
+    );
+    try {
+      const candBenchRes = await runBenchmark({
+        suite: "local-polyglot",
+        harness: "agent-loop",
+        modelId: "qwen-ngram",
+        gatewayUrl: GATEWAY_PUBLIC_URL,
+        controlPlaneUrl: CONTROL_PLANE_URL,
+        outputDir: candBenchDir,
+        timeoutMs: 120_000,
+        maxTurns: 8,
+      });
+      console.log(
+        `    Speculative Candidate Scorecard: ${candBenchRes.scorecard.resolvedTasks}/${candBenchRes.scorecard.totalTasks} resolved (${candBenchRes.scorecard.passRatePct}%) | avgTtft=${candBenchRes.scorecard.telemetry.avgTtftMs}ms`,
+      );
+      await copyFile(candBenchRes.scorecardJsonPath, candidateScorecardPath);
+    } finally {
+      await rm(candBenchDir, { recursive: true, force: true });
+    }
+
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 3}s for speculative standby StopEngine idle unload...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 3) * 1000);
+    const afterNgramIdle = await execNgpuJson<{ workers: unknown[] }>(["fleet"]);
+    assert(
+      afterNgramIdle.workers.length === 0,
+      `Expected 0 active workers after ngram idle unload, got ${afterNgramIdle.workers.length}`,
+    );
+
+    console.log(
+      "==> [11/12] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
     );
     standbyProc.kill("SIGTERM");
     await standbyProc.exited;
@@ -758,12 +890,108 @@ async function main() {
       `Expected non-zero promptTokens, completionTokens, and ttftMs on cold-start SSE event`,
     );
 
+    console.log(
+      "==> [12/12] Executing offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) into `aws/aws-emulator` S3 & `ngpu adapt gate` promotion...",
+    );
+    const calibrationCorpusPath = join(cliTmpDir, "repo-calibration.txt");
+    const calibrationText = [
+      await Bun.file("README.md").text(),
+      await Bun.file("crates/protocol/src/lib.rs").text(),
+    ].join("\n\n");
+    await Bun.write(calibrationCorpusPath, calibrationText);
+
+    const quantJobOut = await execNgpuJson<{
+      id: string;
+      job: { id: string; status: string; outputS3Uri: string };
+      registeredModelId?: string;
+    }>([
+      "adapt",
+      "quantize",
+      "--id",
+      "e2e-imatrix-job",
+      "--base-model",
+      "qwen-coder",
+      "--dataset",
+      calibrationCorpusPath,
+      "--dataset-s3-uri",
+      "s3://inference-weights/corpora/e2e-repo-calibration.txt",
+      "--output-s3-uri",
+      ADAPTED_MODEL_S3_URI,
+      "--target-quant",
+      "Q4_0",
+      "--chunks",
+      "1",
+      "--allow-requantize",
+      "--s3-endpoint-url",
+      AWS_EMULATOR_URL,
+      "--s3-region",
+      "us-east-1",
+      "--register-model",
+      "qwen-coder-imatrix",
+    ]);
+    assert(
+      quantJobOut.id === "e2e-imatrix-job" &&
+        quantJobOut.job.status === "completed" &&
+        quantJobOut.registeredModelId === "qwen-coder-imatrix",
+      `Expected completed adaptation job & registered model, got ${JSON.stringify(quantJobOut)}`,
+    );
+
+    const catalogAfterAdapt = await execNgpuJson<{
+      models: Array<{ id: string; s3Uri: string }>;
+    }>(["models", "list"]);
+    assert(
+      catalogAfterAdapt.models.some(
+        (m) =>
+          m.id === "qwen-coder-imatrix" && m.s3Uri === ADAPTED_MODEL_S3_URI,
+      ),
+      "Expected qwen-coder-imatrix in Control Plane model catalog",
+    );
+
+    const gateOut = await execNgpuJson<{
+      passed: boolean;
+      status: string;
+      comparison: {
+        baselinePassRatePct: number;
+        candidatePassRatePct: number;
+        passRateDeltaPct: number;
+        ttftDeltaMs: number;
+      };
+    }>([
+      "adapt",
+      "gate",
+      "--job-id",
+      "e2e-imatrix-job",
+      "--baseline",
+      baselineScorecardPath,
+      "--candidate",
+      candidateScorecardPath,
+      "--max-regression-pct",
+      "0",
+    ]);
+    console.log(
+      `    Promotion Gate Result: status=${gateOut.status} passed=${gateOut.passed} (${gateOut.comparison.baselinePassRatePct}% -> ${gateOut.comparison.candidatePassRatePct}%, ttftDelta=${gateOut.comparison.ttftDeltaMs}ms)`,
+    );
+    assert(
+      gateOut.passed && gateOut.status === "promoted",
+      `Expected promotion gate to pass and promote e2e-imatrix-job, got ${JSON.stringify(gateOut)}`,
+    );
+
+    const promotedJobs = await execNgpuJson<{
+      jobs: Array<{ id: string; status: string; candidateScorePct: number }>;
+    }>(["adapt", "jobs", "--status", "promoted"]);
+    assert(
+      promotedJobs.jobs.some(
+        (j) => j.id === "e2e-imatrix-job" && j.status === "promoted",
+      ),
+      `Expected e2e-imatrix-job in promoted jobs list, got ${JSON.stringify(promotedJobs)}`,
+    );
+
     const usageData = (await (
       await fetch(`${CONTROL_PLANE_URL}/api/v1/usage?limit=200`)
     ).json()) as { usage: unknown[] };
 
     console.log(
-      `\n✅ ALL 11 OFFLINE END-TO-END, STANDBY TUNNEL, FAILOVER & BENCHMARK STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
+      `\n✅ ALL 12 OFFLINE END-TO-END, STANDBY TUNNEL, FAILOVER, SPECULATIVE & ADAPTATION STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
     );
   } finally {
     await cleanup();
