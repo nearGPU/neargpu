@@ -226,8 +226,10 @@ mod tests {
                     context_length: 32768,
                     tool_call_grammar: true,
                     cache_reuse_tokens: 256,
+                    speculative_decoding: None,
                     extra_args: vec![],
                 },
+                lora_adapters: vec![],
                 gateway_control_url: "https://gw.example.com".to_string(),
                 join_token: join_token.clone(),
                 cluster_token: Some("cluster-secret-token-42".to_string()),
@@ -729,6 +731,7 @@ mod tests {
                                     context_length: 8192,
                                     tool_call_grammar: true,
                                     cache_reuse_tokens: 256,
+                                    speculative_decoding: None,
                                     extra_args: vec![],
                                 },
                             },
@@ -774,6 +777,7 @@ mod tests {
                                     ),
                                 },
                             ],
+                            lora_adapters: vec![],
                         })
                     }),
                 )
@@ -1118,11 +1122,13 @@ mod tests {
                                         context_length: 8192,
                                         tool_call_grammar: true,
                                         cache_reuse_tokens: 256,
+                                        speculative_decoding: None,
                                         extra_args: vec![],
                                     },
                                 },
                                 provider: p,
                                 fallback_providers: vec![],
+                                lora_adapters: vec![],
                             })
                         }
                     }),

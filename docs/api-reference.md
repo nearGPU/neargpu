@@ -415,8 +415,16 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
    ```bash
    neargpu-node-agent seed-s3 <local_model_file> s3://<bucket>/<key>
    ```
-2. **Worker daemon mode (invoked automatically inside GPU instances/containers):**
-   Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded weights into `WORKER_CACHE_DIR`, starts `llama-server` or `mistralrs` on an ephemeral localhost port, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
+2. **One-shot adaptation job executor (`imatrix-quantize` or `finetune`):**
+   ```bash
+   neargpu-node-agent run-job [--file] <job_json_or_path>
+   ```
+3. **Standby reverse-WebSocket GPU worker mode:**
+   ```bash
+   neargpu-node-agent standby --gateway-url <url> --cluster-token <token> --node-id <id> --vram-mb <mb>
+   ```
+4. **Worker daemon mode (invoked automatically inside GPU instances/containers):**
+   Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded base, speculative draft, and LoRA `.gguf` weights into `WORKER_CACHE_DIR`, starts `llama-server` or `mistralrs` on an ephemeral localhost port, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
 
 ---
 
@@ -465,5 +473,8 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 | `WORKER_BOOTSTRAP_JSON` | *(required in daemon mode)* | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`. |
 | `WORKER_CACHE_DIR` | `.data/worker-cache` | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`. |
 | `LLAMA_SERVER_BIN` | `/opt/homebrew/bin/llama-server` or `llama-server` | Path to the `llama.cpp` server binary. |
+| `LLAMA_IMATRIX_BIN` | `/opt/homebrew/bin/llama-imatrix` or `/app/llama-imatrix` | Path to `llama-imatrix` used by `neargpu-node-agent run-job` (`imatrix-quantize`). |
+| `LLAMA_QUANTIZE_BIN` | `/opt/homebrew/bin/llama-quantize` or `/app/llama-quantize` | Path to `llama-quantize` used by `neargpu-node-agent run-job` (`imatrix-quantize`). |
+| `LLAMA_FINETUNE_BIN` | `/opt/homebrew/bin/llama-finetune` or `/app/llama-finetune` | Path to `llama-finetune` used by `neargpu-node-agent run-job` (`finetune`). |
 | `MISTRALRS_BIN` | `mistralrs` | Path to the `mistral.rs` binary when `engine = "mistral-rs"`. |
 | `NODE_AGENT_BIN` | `./target/debug/neargpu-node-agent` | Binary spawned by `neargpu-local-reconciler` for emulated EC2 instances. |

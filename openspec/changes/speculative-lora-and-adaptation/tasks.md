@@ -6,7 +6,7 @@
 
 ## 2. Worker Runtime Speculative Decoding, LoRA Mounting & `run-job` Executor
 
-- [ ] 2.1 Add `SpeculativeDecodingConfig`, `ResolvedLoraAdapter`, and `AdaptationJobSpec` in `crates/protocol` and forward `lora_adapters` in `crates/gateway`, implement `llama-server` speculative flag translation (`--spec-type`, `--spec-ngram-mod-*`, `--spec-draft-*`), S3 draft/LoRA sync (`--lora-scaled`), and `neargpu-node-agent run-job` (`imatrix-quantize` and `finetune`) in `crates/node-agent`, and bundle `llama-imatrix` / `llama-quantize` / `llama-finetune` in `infra/containers/worker-cuda.Dockerfile`, verifying Rust unit tests pass via `cargo test --workspace --offline`
+- [x] 2.1 Add `SpeculativeDecodingConfig`, `ResolvedLoraAdapter`, and `AdaptationJobSpec` in `crates/protocol` and forward `lora_adapters` in `crates/gateway`, implement `llama-server` speculative flag translation (`--spec-type`, `--spec-ngram-mod-*`, `--spec-draft-*`), S3 draft/LoRA sync (`--lora-scaled`), and `neargpu-node-agent run-job` (`imatrix-quantize` and `finetune`) in `crates/node-agent`, and bundle `llama-imatrix` / `llama-quantize` / `llama-finetune` in `infra/containers/worker-cuda.Dockerfile`, verifying Rust unit tests pass via `cargo test --workspace --offline`
 
 ## 3. Benchmark Scorecard Regression Comparison & Promotion Gate
 

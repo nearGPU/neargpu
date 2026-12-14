@@ -1,14 +1,20 @@
 mod engine;
+pub mod jobs;
 mod s3_sync;
 pub mod tunnel;
 
 use anyhow::{Context, Result, anyhow};
 use engine::build_engine_backend;
+use jobs::{AdaptationRuntimeOptions, execute_adaptation_job, load_job_spec_from_arg};
 use neargpu_protocol::{
     NodeHeartbeatRequest, NodeRegistrationRequest, ProviderRuntimeCredentials,
     WorkerBootstrapPayload,
 };
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tracing::{info, warn};
 use tunnel::{
     RealS3EngineSpawner, SpawnedLocalEngine, StandbyTunnelConfig, run_ephemeral_worker_tunnel,
@@ -29,6 +35,66 @@ pub fn build_s3_credentials_override(
         }),
         _ => None,
     }
+}
+
+pub async fn sync_and_start_engine(
+    bootstrap: &WorkerBootstrapPayload,
+    cache_dir: &Path,
+) -> Result<engine::RunningEngine> {
+    let runtime_s3_creds = build_s3_credentials_override(bootstrap);
+    let weights_path = s3_sync::ensure_weights_from_s3(
+        &bootstrap.s3_uri,
+        bootstrap.s3_endpoint_url.clone(),
+        bootstrap.s3_region.clone(),
+        runtime_s3_creds.as_ref(),
+        cache_dir,
+    )
+    .await?;
+
+    let draft_weights_path = match bootstrap
+        .engine_config
+        .speculative_decoding
+        .as_ref()
+        .and_then(|spec| spec.draft_model_s3_uri.as_deref())
+    {
+        Some(draft_uri) => Some(
+            s3_sync::ensure_weights_from_s3(
+                draft_uri,
+                bootstrap.s3_endpoint_url.clone(),
+                bootstrap.s3_region.clone(),
+                runtime_s3_creds.as_ref(),
+                cache_dir,
+            )
+            .await
+            .context("failed syncing speculative draft model weights from S3")?,
+        ),
+        None => None,
+    };
+
+    let mut lora_mounts = Vec::with_capacity(bootstrap.lora_adapters.len());
+    for adapter in &bootstrap.lora_adapters {
+        let local_lora = s3_sync::ensure_weights_from_s3(
+            &adapter.s3_uri,
+            bootstrap.s3_endpoint_url.clone(),
+            bootstrap.s3_region.clone(),
+            runtime_s3_creds.as_ref(),
+            cache_dir,
+        )
+        .await
+        .with_context(|| format!("failed syncing LoRA adapter '{}'", adapter.id))?;
+        lora_mounts.push((local_lora, adapter.scale));
+    }
+
+    let backend = build_engine_backend(&bootstrap.engine);
+    backend
+        .start(
+            &bootstrap.model_id,
+            &weights_path,
+            &bootstrap.engine_config,
+            draft_weights_path.as_deref(),
+            &lora_mounts,
+        )
+        .await
 }
 
 #[tokio::main]
@@ -52,6 +118,23 @@ async fn main() -> Result<()> {
         let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
         return s3_sync::seed_file_to_s3(&PathBuf::from(local_path), s3_uri, endpoint, region)
             .await;
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("run-job") {
+        let spec_arg = match args.get(2).map(|s| s.as_str()) {
+            Some("--file") => args.get(3).ok_or_else(|| {
+                anyhow!("usage: neargpu-node-agent run-job [--file] <job_json_or_path>")
+            })?,
+            Some(v) => v,
+            None => {
+                return Err(anyhow!(
+                    "usage: neargpu-node-agent run-job [--file] <job_json_or_path>"
+                ));
+            }
+        };
+        let spec = load_job_spec_from_arg(spec_arg).await?;
+        let opts = AdaptationRuntimeOptions::from_env();
+        return execute_adaptation_job(&spec, &opts).await;
     }
 
     if args.get(1).map(|s| s.as_str()) == Some("standby") {
@@ -124,22 +207,8 @@ async fn main() -> Result<()> {
         std::env::var("WORKER_CACHE_DIR").unwrap_or_else(|_| ".data/worker-cache".to_string()),
     );
 
-    // 1. Pull weights from S3 (`aws/aws-emulator` offline, Cloudflare R2, or AWS S3)
-    let runtime_s3_creds = build_s3_credentials_override(&bootstrap);
-    let weights_path = s3_sync::ensure_weights_from_s3(
-        &bootstrap.s3_uri,
-        bootstrap.s3_endpoint_url.clone(),
-        bootstrap.s3_region.clone(),
-        runtime_s3_creds.as_ref(),
-        &cache_dir,
-    )
-    .await?;
-
-    // 2. Boot local inference engine (`llama-server` or `mistral.rs`)
-    let backend = build_engine_backend(&bootstrap.engine);
-    let mut running = backend
-        .start(&bootstrap.model_id, &weights_path, &bootstrap.engine_config)
-        .await?;
+    // 1. Pull base/draft/LoRA weights from S3 and boot local inference engine (`llama-server` or `mistral.rs`)
+    let mut running = sync_and_start_engine(&bootstrap, &cache_dir).await?;
 
     // Optional zero-inbound-port reverse WebSocket tunnel mode (`WORKER_USE_TUNNEL=1`)
     if std::env::var("WORKER_USE_TUNNEL").as_deref() == Ok("1") {
@@ -250,8 +319,10 @@ mod tests {
                 context_length: 32768,
                 tool_call_grammar: true,
                 cache_reuse_tokens: 256,
+                speculative_decoding: None,
                 extra_args: vec![],
             },
+            lora_adapters: vec![],
             gateway_control_url: "https://gw.example.com".to_string(),
             join_token: "tok-1".to_string(),
             cluster_token: Some("cluster-1".to_string()),

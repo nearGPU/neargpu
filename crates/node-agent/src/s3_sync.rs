@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use neargpu_protocol::ProviderRuntimeCredentials;
 use neargpu_provisioner::aws_client::{
-    AwsEndpointOptions, build_s3_client, build_s3_client_with_credentials,
+    AwsEndpointOptions, build_s3_client_with_credentials,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -60,6 +60,16 @@ pub async fn seed_file_to_s3(
     endpoint_url: Option<String>,
     region: String,
 ) -> Result<()> {
+    seed_file_to_s3_with_credentials(local_path, s3_uri, endpoint_url, region, None).await
+}
+
+pub async fn seed_file_to_s3_with_credentials(
+    local_path: &Path,
+    s3_uri: &str,
+    endpoint_url: Option<String>,
+    region: String,
+    runtime_s3_creds: Option<&ProviderRuntimeCredentials>,
+) -> Result<()> {
     let (bucket, key) = parse_s3_uri(s3_uri)?;
     let aws_opts = AwsEndpointOptions {
         endpoint_url,
@@ -67,7 +77,7 @@ pub async fn seed_file_to_s3(
         ca_bundle_path: None,
     };
     let is_local_emu = aws_opts.is_local_emulator();
-    let client = build_s3_client(&aws_opts).await?;
+    let client = build_s3_client_with_credentials(&aws_opts, runtime_s3_creds).await?;
 
     let _ = client.create_bucket().bucket(&bucket).send().await;
 
@@ -311,6 +321,55 @@ pub async fn ensure_weights_from_s3(
         bytes = manifest.total_bytes,
         "finished concurrent S3 weight stream"
     );
+    Ok(local_file)
+}
+
+/// Resolves an S3 URI that may either be a sharded weight artifact (with `<key>.manifest.json`)
+/// or a single unsharded S3 object (such as a `.txt` calibration or fine-tuning corpus).
+pub async fn ensure_artifact_from_s3(
+    s3_uri: &str,
+    endpoint_url: Option<String>,
+    region: String,
+    runtime_s3_creds: Option<&ProviderRuntimeCredentials>,
+    cache_dir: &Path,
+) -> Result<PathBuf> {
+    if let Ok(sharded) = ensure_weights_from_s3(
+        s3_uri,
+        endpoint_url.clone(),
+        region.clone(),
+        runtime_s3_creds,
+        cache_dir,
+    )
+    .await
+    {
+        return Ok(sharded);
+    }
+
+    let (bucket, key) = parse_s3_uri(s3_uri)?;
+    let client = build_s3_client_with_credentials(
+        &AwsEndpointOptions {
+            endpoint_url,
+            region,
+            ca_bundle_path: None,
+        },
+        runtime_s3_creds,
+    )
+    .await?;
+
+    let obj = client
+        .get_object()
+        .bucket(&bucket)
+        .key(&key)
+        .send()
+        .await
+        .map_err(|e| anyhow!("S3 GetObject failed for {s3_uri}: {e:?}"))?;
+    let bytes = obj.body.collect().await?.into_bytes();
+
+    let safe_key = key.replace('/', "__");
+    let target_dir = cache_dir.join(&bucket);
+    tokio::fs::create_dir_all(&target_dir).await?;
+    let local_file = target_dir.join(&safe_key);
+    tokio::fs::write(&local_file, &bytes).await?;
     Ok(local_file)
 }
 

@@ -1,4 +1,4 @@
-use crate::{build_s3_credentials_override, engine::build_engine_backend, s3_sync};
+use crate::sync_and_start_engine;
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -55,20 +55,7 @@ pub struct RealS3EngineSpawner {
 #[async_trait]
 impl LocalEngineSpawner for RealS3EngineSpawner {
     async fn spawn_engine(&self, bootstrap: &WorkerBootstrapPayload) -> Result<SpawnedLocalEngine> {
-        let runtime_s3_creds = build_s3_credentials_override(bootstrap);
-        let weights_path = s3_sync::ensure_weights_from_s3(
-            &bootstrap.s3_uri,
-            bootstrap.s3_endpoint_url.clone(),
-            bootstrap.s3_region.clone(),
-            runtime_s3_creds.as_ref(),
-            &self.cache_dir,
-        )
-        .await?;
-
-        let backend = build_engine_backend(&bootstrap.engine);
-        let running = backend
-            .start(&bootstrap.model_id, &weights_path, &bootstrap.engine_config)
-            .await?;
+        let running = sync_and_start_engine(bootstrap, &self.cache_dir).await?;
 
         Ok(SpawnedLocalEngine {
             base_url: running.base_url,

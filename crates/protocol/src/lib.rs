@@ -23,13 +23,91 @@ pub enum EngineKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeculativeDecodingMode {
+    NgramMod,
+    NgramSimple,
+    NgramCache,
+    DraftSimple,
+    #[serde(rename = "draft-eagle3")]
+    DraftEagle3,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeculativeDecodingConfig {
+    pub mode: SpeculativeDecodingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n_match: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model_s3_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelEngineConfig {
     pub context_length: u32,
     pub tool_call_grammar: bool,
     pub cache_reuse_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_decoding: Option<SpeculativeDecodingConfig>,
     #[serde(default)]
     pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedLoraAdapter {
+    pub id: String,
+    pub s3_uri: String,
+    pub scale: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum AdaptationJobKind {
+    ImatrixQuantize,
+    Finetune,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaptationJobParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epochs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub learning_rate: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_requantize: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdaptationJobSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub kind: AdaptationJobKind,
+    pub base_s3_uri: String,
+    pub dataset_s3_uri: String,
+    pub output_s3_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_quant: Option<String>,
+    #[serde(default)]
+    pub params: AdaptationJobParams,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_access_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_secret_access_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,7 +133,7 @@ pub struct ProviderRuntimeCredentials {
 
 /// Payload encoded into EC2 `cloud-init` `UserData` (or container env `WORKER_BOOTSTRAP_JSON`)
 /// when a `ComputeProvider` boots an ephemeral GPU worker node.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerBootstrapPayload {
     pub deployment_id: String,
@@ -69,6 +147,8 @@ pub struct WorkerBootstrapPayload {
     pub s3_secret_access_key: Option<String>,
     pub engine: EngineKind,
     pub engine_config: ModelEngineConfig,
+    #[serde(default)]
+    pub lora_adapters: Vec<ResolvedLoraAdapter>,
     pub gateway_control_url: String,
     pub join_token: String,
     #[serde(default)]
@@ -111,6 +191,8 @@ pub struct ResolvedDeploymentTopology {
     pub provider: ProviderRecord,
     #[serde(default)]
     pub fallback_providers: Vec<ProviderRecord>,
+    #[serde(default)]
+    pub lora_adapters: Vec<ResolvedLoraAdapter>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,4 +325,46 @@ pub enum GatewayToNodeFrame {
         headers: Vec<(String, String)>,
         body_b64: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_control_plane_speculative_lora_and_adaptation_job_json() {
+        let cfg_json = r#"{
+            "contextLength": 32768,
+            "toolCallGrammar": true,
+            "cacheReuseTokens": 256,
+            "speculativeDecoding": {
+                "mode": "draft-eagle3",
+                "nMax": 16,
+                "draftModelS3Uri": "s3://inference-weights/draft.gguf"
+            }
+        }"#;
+        let cfg: ModelEngineConfig = serde_json::from_str(cfg_json).unwrap();
+        let spec = cfg.speculative_decoding.as_ref().unwrap();
+        assert_eq!(spec.mode, SpeculativeDecodingMode::DraftEagle3);
+        assert_eq!(spec.n_max, Some(16));
+        assert_eq!(
+            spec.draft_model_s3_uri.as_deref(),
+            Some("s3://inference-weights/draft.gguf")
+        );
+
+        let job_json = r#"{
+            "id": "job-1",
+            "kind": "imatrix-quantize",
+            "baseS3Uri": "s3://inference-weights/base.gguf",
+            "datasetS3Uri": "s3://inference-weights/calib.txt",
+            "outputS3Uri": "s3://inference-weights/out.gguf",
+            "targetQuant": "Q4_K_M",
+            "params": { "chunks": 8, "allowRequantize": true }
+        }"#;
+        let job: AdaptationJobSpec = serde_json::from_str(job_json).unwrap();
+        assert_eq!(job.kind, AdaptationJobKind::ImatrixQuantize);
+        assert_eq!(job.target_quant.as_deref(), Some("Q4_K_M"));
+        assert_eq!(job.params.chunks, Some(8));
+        assert_eq!(job.params.allow_requantize, Some(true));
+    }
 }
