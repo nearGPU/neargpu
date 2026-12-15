@@ -1,4 +1,5 @@
 schema: spec-driven
+skillsScope: project
 
 context: |
   Stack comprises a Bun/TypeScript control plane, Rust orchestration and gateway, and compiled GPU inference workers (C++/Rust).
