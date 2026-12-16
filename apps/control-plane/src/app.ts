@@ -33,6 +33,17 @@ export interface ControlPlaneDeps {
   credentialsEncryptionSecret?: string;
 }
 
+// Length caps for the request arrays. zod rejects an array over its cap with a
+// single issue before it parses any element. Each cap leaves wide headroom:
+// - allowedModels lists catalog model ids, and ["*"] already allows them all;
+// - llama-server lists 256 options, so 512 args hold every option with a value;
+// - the gateway walks fallback providers in order within one 180 s cold start;
+// - every LoRA adapter is synced and mounted together on a single engine.
+const MAX_KEY_ALLOWED_MODELS = 256;
+const MAX_MODEL_EXTRA_ARGS = 512;
+const MAX_DEPLOYMENT_FALLBACK_PROVIDERS = 32;
+const MAX_DEPLOYMENT_LORA_ADAPTERS = 32;
+
 const providerCredentialsSchema = z.object({
   apiKey: z.string().min(1).optional(),
   awsAccessKeyId: z.string().min(1).optional(),
@@ -75,7 +86,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
 
     const bodySchema = z.object({
       name: z.string().min(1).default("harness-key"),
-      allowedModels: z.array(z.string()).optional(),
+      allowedModels: z.array(z.string()).max(MAX_KEY_ALLOWED_MODELS).optional(),
       organizationId: z.string().optional(),
     });
     const parsed = bodySchema.safeParse(await c.req.json().catch(() => ({})));
@@ -231,7 +242,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
           toolCallGrammar: z.boolean().default(true),
           cacheReuseTokens: z.number().int().nonnegative().default(256),
           speculativeDecoding: speculativeDecodingSchema.optional(),
-          extraArgs: z.array(z.string()).optional(),
+          extraArgs: z.array(z.string()).max(MAX_MODEL_EXTRA_ARGS).optional(),
         })
         .optional(),
     });
@@ -325,7 +336,10 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       id: z.string().min(1),
       modelId: z.string().min(1),
       providerId: z.string().min(1),
-      fallbackProviderIds: z.array(z.string().min(1)).default([]),
+      fallbackProviderIds: z
+        .array(z.string().min(1))
+        .max(MAX_DEPLOYMENT_FALLBACK_PROVIDERS)
+        .default([]),
       loraAdapters: z
         .array(
           z.object({
@@ -333,6 +347,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
             scale: z.number().positive().max(4).optional(),
           }),
         )
+        .max(MAX_DEPLOYMENT_LORA_ADAPTERS)
         .default([]),
       instanceType: z.string().min(1).default("g6e.xlarge"),
       minReplicas: z.number().int().nonnegative().default(0),
