@@ -12,6 +12,7 @@ import {
   workerLeases,
 } from "@neargpu/db";
 import { Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { ControlPlaneAuth } from "./auth.ts";
 import {
@@ -32,6 +33,10 @@ export interface ControlPlaneDeps {
   internalSharedSecret?: string;
   credentialsEncryptionSecret?: string;
 }
+
+// Largest accepted request body. Legitimate bodies stay within a few dozen KB
+// (a model with an inline chat template, a key listing hundreds of model ids).
+const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 
 // Length caps for the request arrays. zod rejects an array over its cap with a
 // single issue before it parses any element. Each cap leaves wide headroom:
@@ -69,6 +74,16 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     "dev-only-neargpu-control-secret-min-32-chars!!";
 
   const app = new Hono();
+
+  // Answers 413 to an oversized body before any route reads it, Better Auth's
+  // handler included. A body without Content-Length is counted while streamed.
+  app.use(
+    "*",
+    bodyLimit({
+      maxSize: MAX_REQUEST_BODY_BYTES,
+      onError: (c) => c.json({ error: "Payload Too Large" }, 413),
+    }),
+  );
 
   app.get("/health", (c) =>
     c.json({ status: "ok", service: "neargpu-control-plane" }),
