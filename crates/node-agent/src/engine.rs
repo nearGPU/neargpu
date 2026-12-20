@@ -155,10 +155,10 @@ async fn wait_for_http_ready(url: &str, child: &mut Child, timeout: Duration) ->
         if let Some(exit) = child.try_wait()? {
             return Err(anyhow!("inference engine exited prematurely with {exit}"));
         }
-        if let Ok(resp) = client.get(url).send().await {
-            if resp.status().is_success() {
-                return Ok(());
-            }
+        if let Ok(resp) = client.get(url).send().await
+            && resp.status().is_success()
+        {
+            return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(anyhow!("timed out waiting for engine readiness at {url}"));

@@ -19,10 +19,10 @@ pub struct AdaptationRuntimeOptions {
 }
 
 fn default_llama_tool_bin(env_key: &str, name: &str) -> PathBuf {
-    if let Ok(val) = std::env::var(env_key) {
-        if !val.trim().is_empty() {
-            return PathBuf::from(val);
-        }
+    if let Ok(val) = std::env::var(env_key)
+        && !val.trim().is_empty()
+    {
+        return PathBuf::from(val);
     }
     let brew = format!("/opt/homebrew/bin/{name}");
     if Path::new(&brew).exists() {

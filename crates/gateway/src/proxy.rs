@@ -71,15 +71,15 @@ pub async fn handle_list_models(
     let mut data = Vec::new();
     if let Some(arr) = body.get("models").and_then(|m| m.as_array()) {
         for m in arr {
-            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                if caller.can_access_model(id) {
-                    data.push(json!({
-                        "id": id,
-                        "object": "model",
-                        "created": 1764547200,
-                        "owned_by": "neargpu",
-                    }));
-                }
+            if let Some(id) = m.get("id").and_then(|v| v.as_str())
+                && caller.can_access_model(id)
+            {
+                data.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "created": 1764547200,
+                    "owned_by": "neargpu",
+                }));
             }
         }
     }
@@ -556,19 +556,17 @@ impl SseUsageObserver {
             .pointer("/message/usage/input_tokens")
             .or_else(|| v.pointer("/usage/input_tokens"))
             .and_then(Value::as_u64)
+            && (it > 0 || self.prompt_tokens == 0)
         {
-            if it > 0 || self.prompt_tokens == 0 {
-                self.prompt_tokens = it as u32;
-            }
+            self.prompt_tokens = it as u32;
         }
         if let Some(ot) = v
             .pointer("/usage/output_tokens")
             .or_else(|| v.pointer("/message/usage/output_tokens"))
             .and_then(Value::as_u64)
+            && (ot > 0 || self.completion_tokens == 0)
         {
-            if ot > 0 || self.completion_tokens == 0 {
-                self.completion_tokens = ot as u32;
-            }
+            self.completion_tokens = ot as u32;
         }
     }
 
@@ -606,16 +604,15 @@ impl SseUsageObserver {
         // Anthropic `/v1/messages` events
         match v.get("type").and_then(Value::as_str) {
             Some("content_block_delta") => {
-                if let Some(delta) = v.get("delta") {
-                    if delta
+                if let Some(delta) = v.get("delta")
+                    && delta
                         .get("text")
                         .or_else(|| delta.get("thinking"))
                         .or_else(|| delta.get("partial_json"))
                         .and_then(Value::as_str)
                         .is_some_and(|s| !s.is_empty())
-                    {
-                        return true;
-                    }
+                {
+                    return true;
                 }
             }
             Some("content_block_start") => {

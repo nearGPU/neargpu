@@ -101,11 +101,10 @@ async fn open_transport_stream(ws_url: &str) -> Result<BoxedStream> {
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         if let Ok(ca_path) =
             std::env::var("TUNNEL_CA_BUNDLE").or_else(|_| std::env::var("AWS_CA_BUNDLE"))
+            && let Ok(pem_bytes) = std::fs::read(&ca_path)
         {
-            if let Ok(pem_bytes) = std::fs::read(&ca_path) {
-                for cert in CertificateDer::pem_slice_iter(&pem_bytes).flatten() {
-                    let _ = roots.add(cert);
-                }
+            for cert in CertificateDer::pem_slice_iter(&pem_bytes).flatten() {
+                let _ = roots.add(cert);
             }
         }
 
@@ -300,11 +299,11 @@ async fn run_single_standby_session(
     let mut req = ws_url
         .into_client_request()
         .context("failed building WebSocket upgrade request")?;
-    if let Some(ref tok) = cfg.cluster_token {
-        if !tok.trim().is_empty() {
-            req.headers_mut()
-                .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
-        }
+    if let Some(ref tok) = cfg.cluster_token
+        && !tok.trim().is_empty()
+    {
+        req.headers_mut()
+            .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
     }
 
     let io_stream = open_transport_stream(ws_url).await?;
@@ -437,11 +436,11 @@ pub async fn run_ephemeral_worker_tunnel(
 ) -> Result<()> {
     let ws_url = normalize_tunnel_ws_url(gateway_url);
     let mut req = ws_url.as_str().into_client_request()?;
-    if let Some(tok) = cluster_token {
-        if !tok.trim().is_empty() {
-            req.headers_mut()
-                .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
-        }
+    if let Some(tok) = cluster_token
+        && !tok.trim().is_empty()
+    {
+        req.headers_mut()
+            .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
     }
 
     let io_stream = open_transport_stream(&ws_url).await?;
@@ -470,11 +469,10 @@ pub async fn run_ephemeral_worker_tunnel(
                 }
             }
             Some(frame) = out_rx.recv() => {
-                if let Ok(txt) = serde_json::to_string(&frame) {
-                    if sink.send(Message::Text(txt.into())).await.is_err() {
+                if let Ok(txt) = serde_json::to_string(&frame)
+                    && sink.send(Message::Text(txt.into())).await.is_err() {
                         break;
                     }
-                }
             }
             msg = stream.next() => {
                 match msg {

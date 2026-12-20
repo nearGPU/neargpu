@@ -51,21 +51,21 @@ pub async fn build_aws_sdk_config_with_credentials(
         loader = loader.endpoint_url(endpoint.clone());
     }
 
-    if let Some(ref pem_file) = ca_path {
-        if Path::new(pem_file).exists() {
-            let pem_bytes = std::fs::read(pem_file)
-                .with_context(|| format!("failed reading AWS CA bundle at {pem_file}"))?;
-            let trust_store = tls::TrustStore::default().with_pem_certificate(pem_bytes.as_slice());
-            let tls_ctx = tls::TlsContext::builder()
-                .with_trust_store(trust_store)
-                .build()
-                .context("failed building custom rustls TlsContext")?;
-            let http_client = HttpClientBuilder::new()
-                .tls_provider(tls::Provider::Rustls(CryptoMode::Ring))
-                .tls_context(tls_ctx)
-                .build_https();
-            loader = loader.http_client(http_client);
-        }
+    if let Some(ref pem_file) = ca_path
+        && Path::new(pem_file).exists()
+    {
+        let pem_bytes = std::fs::read(pem_file)
+            .with_context(|| format!("failed reading AWS CA bundle at {pem_file}"))?;
+        let trust_store = tls::TrustStore::default().with_pem_certificate(pem_bytes.as_slice());
+        let tls_ctx = tls::TlsContext::builder()
+            .with_trust_store(trust_store)
+            .build()
+            .context("failed building custom rustls TlsContext")?;
+        let http_client = HttpClientBuilder::new()
+            .tls_provider(tls::Provider::Rustls(CryptoMode::Ring))
+            .tls_context(tls_ctx)
+            .build_https();
+        loader = loader.http_client(http_client);
     }
 
     // 1. Prefer explicit decrypted per-provider AWS/S3 credentials if supplied

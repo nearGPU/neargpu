@@ -69,10 +69,10 @@ impl TunnelSession {
                 status,
                 content_type,
             } => {
-                if let Some(mut entry) = self.pending_streams.get_mut(&stream_id) {
-                    if let Some(head_tx) = entry.head_tx.take() {
-                        let _ = head_tx.send((status, content_type));
-                    }
+                if let Some(mut entry) = self.pending_streams.get_mut(&stream_id)
+                    && let Some(head_tx) = entry.head_tx.take()
+                {
+                    let _ = head_tx.send((status, content_type));
                 }
             }
             NodeToGatewayFrame::HttpResponseChunk {
@@ -97,13 +97,13 @@ impl TunnelSession {
                 }
             }
             NodeToGatewayFrame::HttpResponseEnd { stream_id, error } => {
-                if let Some((_, stream)) = self.pending_streams.remove(&stream_id) {
-                    if let Some(err_msg) = error {
-                        if let Some(head_tx) = stream.head_tx {
-                            let _ = head_tx.send((502, "application/json".to_string()));
-                        }
-                        let _ = stream.body_tx.send(Err(io::Error::other(err_msg))).await;
+                if let Some((_, stream)) = self.pending_streams.remove(&stream_id)
+                    && let Some(err_msg) = error
+                {
+                    if let Some(head_tx) = stream.head_tx {
+                        let _ = head_tx.send((502, "application/json".to_string()));
                     }
+                    let _ = stream.body_tx.send(Err(io::Error::other(err_msg))).await;
                 }
             }
             NodeToGatewayFrame::StandbyHello { .. } | NodeToGatewayFrame::EphemeralHello { .. } => {
@@ -448,11 +448,10 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
                 }
             }
             Some(frame) = out_rx.recv() => {
-                if let Ok(json_text) = serde_json::to_string(&frame) {
-                    if ws_sink.send(Message::Text(json_text.into())).await.is_err() {
+                if let Ok(json_text) = serde_json::to_string(&frame)
+                    && ws_sink.send(Message::Text(json_text.into())).await.is_err() {
                         break;
                     }
-                }
             }
             msg_opt = ws_stream.next() => {
                 match msg_opt {
@@ -479,12 +478,12 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
     session.disconnect_all().await;
 
     if let Some(node_id) = registered_standby_node_id {
-        if let Some((_, rec)) = coord.tunnels.standby_nodes.remove(&node_id) {
-            if let Some(active_wrk) = rec.active_worker_id.lock().await.take() {
-                coord.tunnels.worker_sessions.remove(&active_wrk);
-                coord.tunnels.standby_by_worker.remove(&active_wrk);
-                coord.evict_worker_by_id(&active_wrk).await;
-            }
+        if let Some((_, rec)) = coord.tunnels.standby_nodes.remove(&node_id)
+            && let Some(active_wrk) = rec.active_worker_id.lock().await.take()
+        {
+            coord.tunnels.worker_sessions.remove(&active_wrk);
+            coord.tunnels.standby_by_worker.remove(&active_wrk);
+            coord.evict_worker_by_id(&active_wrk).await;
         }
         info!(node_id = %node_id, "standby GPU node WebSocket tunnel disconnected");
     }

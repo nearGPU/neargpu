@@ -326,50 +326,48 @@ impl ScaleToZeroCoordinator {
                 false
             };
 
-            if is_healthy {
-                if let Some(provider_record) = lease.provider.clone() {
-                    let (max_replicas, max_concurrent) =
-                        match self.fetch_deployment_topology(&lease.model_id).await {
-                            Ok(topo) => (
-                                topo.deployment.max_replicas.max(1) as usize,
-                                topo.deployment.max_concurrent_per_worker.max(1) as usize,
-                            ),
-                            Err(_) => (1, 4),
-                        };
+            if is_healthy && let Some(provider_record) = lease.provider.clone() {
+                let (max_replicas, max_concurrent) =
+                    match self.fetch_deployment_topology(&lease.model_id).await {
+                        Ok(topo) => (
+                            topo.deployment.max_replicas.max(1) as usize,
+                            topo.deployment.max_concurrent_per_worker.max(1) as usize,
+                        ),
+                        Err(_) => (1, 4),
+                    };
 
-                    let idle_override = std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(lease.idle_timeout_sec);
+                let idle_override = std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(lease.idle_timeout_sec);
 
-                    let slot = self.slot_for(&lease.model_id);
-                    let mut guard = slot.lock().await;
-                    guard.max_replicas = guard.max_replicas.max(max_replicas);
-                    guard.max_concurrent = max_concurrent;
+                let slot = self.slot_for(&lease.model_id);
+                let mut guard = slot.lock().await;
+                guard.max_replicas = guard.max_replicas.max(max_replicas);
+                guard.max_concurrent = max_concurrent;
 
-                    if !guard.workers.iter().any(|w| w.worker_id == lease.worker_id) {
-                        info!(
-                            worker_id = %lease.worker_id,
-                            instance_id = %lease.provider_instance_id,
-                            model_id = %lease.model_id,
-                            "re-adopted reachable warm worker from persisted lease"
-                        );
-                        guard.workers.push(Arc::new(WarmWorker {
-                            worker_id: lease.worker_id,
-                            provider_instance_id: lease.provider_instance_id,
-                            deployment_id: lease.deployment_id.unwrap_or_default(),
-                            model_id: lease.model_id,
-                            inference_base_url: lease.inference_base_url,
-                            provider_record,
-                            max_concurrent,
-                            idle_timeout_sec: idle_override,
-                            in_flight: AtomicUsize::new(0),
-                            last_active_ms: AtomicU64::new(now_epoch_ms()),
-                        }));
-                        summary.readopted += 1;
-                    }
-                    continue;
+                if !guard.workers.iter().any(|w| w.worker_id == lease.worker_id) {
+                    info!(
+                        worker_id = %lease.worker_id,
+                        instance_id = %lease.provider_instance_id,
+                        model_id = %lease.model_id,
+                        "re-adopted reachable warm worker from persisted lease"
+                    );
+                    guard.workers.push(Arc::new(WarmWorker {
+                        worker_id: lease.worker_id,
+                        provider_instance_id: lease.provider_instance_id,
+                        deployment_id: lease.deployment_id.unwrap_or_default(),
+                        model_id: lease.model_id,
+                        inference_base_url: lease.inference_base_url,
+                        provider_record,
+                        max_concurrent,
+                        idle_timeout_sec: idle_override,
+                        in_flight: AtomicUsize::new(0),
+                        last_active_ms: AtomicU64::new(now_epoch_ms()),
+                    }));
+                    summary.readopted += 1;
                 }
+                continue;
             }
 
             // Unreachable endpoint, disconnected tunnel lease from prior Gateway process, or missing provider record:
@@ -382,32 +380,32 @@ impl ScaleToZeroCoordinator {
             );
 
             let mut can_delete_lease = true;
-            if let Some(provider_rec) = lease.provider {
-                if provider_rec.kind != ProviderKind::RemoteNode {
-                    match build_provider_from_record(&provider_rec).await {
-                        Ok(provider) => {
-                            let handle = InstanceHandle {
-                                provider_kind: provider_rec.kind,
-                                instance_id: lease.provider_instance_id.clone(),
-                            };
-                            if let Err(err) = provider.terminate(&handle).await {
-                                warn!(
-                                    worker_id = %lease.worker_id,
-                                    instance_id = %lease.provider_instance_id,
-                                    error = %err,
-                                    "failed terminating orphaned cloud worker during startup reconciliation"
-                                );
-                                can_delete_lease = false;
-                            }
-                        }
-                        Err(err) => {
+            if let Some(provider_rec) = lease.provider
+                && provider_rec.kind != ProviderKind::RemoteNode
+            {
+                match build_provider_from_record(&provider_rec).await {
+                    Ok(provider) => {
+                        let handle = InstanceHandle {
+                            provider_kind: provider_rec.kind,
+                            instance_id: lease.provider_instance_id.clone(),
+                        };
+                        if let Err(err) = provider.terminate(&handle).await {
                             warn!(
                                 worker_id = %lease.worker_id,
+                                instance_id = %lease.provider_instance_id,
                                 error = %err,
-                                "failed building provider driver during startup reconciliation"
+                                "failed terminating orphaned cloud worker during startup reconciliation"
                             );
                             can_delete_lease = false;
                         }
+                    }
+                    Err(err) => {
+                        warn!(
+                            worker_id = %lease.worker_id,
+                            error = %err,
+                            "failed building provider driver during startup reconciliation"
+                        );
+                        can_delete_lease = false;
                     }
                 }
             }
@@ -677,7 +675,7 @@ impl ScaleToZeroCoordinator {
         // standby pool first before failing over across cloud providers in exact configured order.
         let mut all_providers = Vec::with_capacity(1 + topo.fallback_providers.len());
         let mut seen_ids = HashSet::new();
-        for p in std::iter::once(topo.provider).chain(topo.fallback_providers.into_iter()) {
+        for p in std::iter::once(topo.provider).chain(topo.fallback_providers) {
             if seen_ids.insert(p.id.clone()) {
                 all_providers.push(p);
             }
@@ -1007,15 +1005,15 @@ impl ScaleToZeroCoordinator {
 /// so multi-turn coding harnesses stick to the replica holding their warm KV cache.
 pub fn compute_prefix_hash(payload: &serde_json::Value) -> u64 {
     let mut hasher = Sha256::new();
-    if let Some(tools) = payload.get("tools") {
-        if let Ok(bytes) = serde_json::to_vec(tools) {
-            hasher.update(&bytes);
-        }
+    if let Some(tools) = payload.get("tools")
+        && let Ok(bytes) = serde_json::to_vec(tools)
+    {
+        hasher.update(&bytes);
     }
-    if let Some(system) = payload.get("system") {
-        if let Ok(bytes) = serde_json::to_vec(system) {
-            hasher.update(&bytes);
-        }
+    if let Some(system) = payload.get("system")
+        && let Ok(bytes) = serde_json::to_vec(system)
+    {
+        hasher.update(&bytes);
     }
     if let Some(msgs) = payload.get("messages").and_then(|m| m.as_array()) {
         for msg in msgs.iter().take(2) {

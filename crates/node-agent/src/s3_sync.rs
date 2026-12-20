@@ -91,21 +91,18 @@ pub async fn seed_file_to_s3_with_credentials(
         .key(&manifest_key)
         .send()
         .await
+        && let Ok(raw) = existing_obj.body.collect().await
+        && let Ok(m) = serde_json::from_slice::<ShardedWeightManifest>(&raw.into_bytes())
+        && m.total_bytes == total_bytes
     {
-        if let Ok(raw) = existing_obj.body.collect().await {
-            if let Ok(m) = serde_json::from_slice::<ShardedWeightManifest>(&raw.into_bytes()) {
-                if m.total_bytes == total_bytes {
-                    info!(
-                        s3_uri = %s3_uri,
-                        total_bytes = total_bytes,
-                        s3_shards = m.s3_shard_count,
-                        total_shards = m.shard_count,
-                        "sharded model weights already present in S3"
-                    );
-                    return Ok(());
-                }
-            }
-        }
+        info!(
+            s3_uri = %s3_uri,
+            total_bytes = total_bytes,
+            s3_shards = m.s3_shard_count,
+            total_shards = m.shard_count,
+            "sharded model weights already present in S3"
+        );
+        return Ok(());
     }
 
     let shard_count = total_bytes.div_ceil(SHARD_SIZE_BYTES);
@@ -242,16 +239,16 @@ pub async fn ensure_weights_from_s3(
     let manifest_raw = manifest_obj.body.collect().await?.into_bytes();
     let manifest: ShardedWeightManifest = serde_json::from_slice(&manifest_raw)?;
 
-    if let Ok(meta) = tokio::fs::metadata(&local_file).await {
-        if meta.len() == manifest.total_bytes {
-            info!(
-                s3_uri = %s3_uri,
-                local = %local_file.display(),
-                bytes = manifest.total_bytes,
-                "verified sharded manifest hit in worker weight cache"
-            );
-            return Ok(local_file);
-        }
+    if let Ok(meta) = tokio::fs::metadata(&local_file).await
+        && meta.len() == manifest.total_bytes
+    {
+        info!(
+            s3_uri = %s3_uri,
+            local = %local_file.display(),
+            bytes = manifest.total_bytes,
+            "verified sharded manifest hit in worker weight cache"
+        );
+        return Ok(local_file);
     }
 
     info!(

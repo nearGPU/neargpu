@@ -870,66 +870,64 @@ mod tests {
 
         let node_task = tokio::spawn(async move {
             while let Some(Ok(msg)) = ws_rx.next().await {
-                if let Message::Text(txt) = msg {
-                    if let Ok(frame) = serde_json::from_str::<GatewayToNodeFrame>(&txt) {
-                        match frame {
-                            GatewayToNodeFrame::SpawnEngine {
+                if let Message::Text(txt) = msg
+                    && let Ok(frame) = serde_json::from_str::<GatewayToNodeFrame>(&txt)
+                {
+                    match frame {
+                        GatewayToNodeFrame::SpawnEngine {
+                            request_id,
+                            worker_id,
+                            bootstrap,
+                        } => {
+                            // Verify S3 fallback metadata propagated from topology to credential-free remote-node!
+                            assert_eq!(
+                                bootstrap.s3_endpoint_url.as_deref(),
+                                Some("https://acct.r2.cloudflarestorage.com")
+                            );
+                            assert_eq!(bootstrap.s3_access_key_id.as_deref(), Some("r2-key"));
+                            let ready = serde_json::to_string(&NodeToGatewayFrame::EngineReady {
                                 request_id,
                                 worker_id,
-                                bootstrap,
-                            } => {
-                                // Verify S3 fallback metadata propagated from topology to credential-free remote-node!
-                                assert_eq!(
-                                    bootstrap.s3_endpoint_url.as_deref(),
-                                    Some("https://acct.r2.cloudflarestorage.com")
-                                );
-                                assert_eq!(bootstrap.s3_access_key_id.as_deref(), Some("r2-key"));
-                                let ready =
-                                    serde_json::to_string(&NodeToGatewayFrame::EngineReady {
-                                        request_id,
-                                        worker_id,
-                                        model_id: bootstrap.model_id,
-                                    })
-                                    .unwrap();
-                                let _ = ws_sink.send(Message::Text(ready.into())).await;
-                            }
-                            GatewayToNodeFrame::StopEngine {
-                                request_id,
-                                worker_id,
-                            } => {
-                                let stopped =
-                                    serde_json::to_string(&NodeToGatewayFrame::EngineStopped {
-                                        request_id,
-                                        worker_id,
-                                    })
-                                    .unwrap();
-                                let _ = ws_sink.send(Message::Text(stopped.into())).await;
-                            }
-                            GatewayToNodeFrame::HttpRequest { stream_id, .. } => {
-                                let head =
-                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseHead {
-                                        stream_id: stream_id.clone(),
-                                        status: 200,
-                                        content_type: "application/json".to_string(),
-                                    })
-                                    .unwrap();
-                                let chunk =
-                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseChunk {
-                                        stream_id: stream_id.clone(),
-                                        chunk_b64: base64::engine::general_purpose::STANDARD
-                                            .encode(b"{}"),
-                                    })
-                                    .unwrap();
-                                let end =
-                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseEnd {
-                                        stream_id,
-                                        error: None,
-                                    })
-                                    .unwrap();
-                                let _ = ws_sink.send(Message::Text(head.into())).await;
-                                let _ = ws_sink.send(Message::Text(chunk.into())).await;
-                                let _ = ws_sink.send(Message::Text(end.into())).await;
-                            }
+                                model_id: bootstrap.model_id,
+                            })
+                            .unwrap();
+                            let _ = ws_sink.send(Message::Text(ready.into())).await;
+                        }
+                        GatewayToNodeFrame::StopEngine {
+                            request_id,
+                            worker_id,
+                        } => {
+                            let stopped =
+                                serde_json::to_string(&NodeToGatewayFrame::EngineStopped {
+                                    request_id,
+                                    worker_id,
+                                })
+                                .unwrap();
+                            let _ = ws_sink.send(Message::Text(stopped.into())).await;
+                        }
+                        GatewayToNodeFrame::HttpRequest { stream_id, .. } => {
+                            let head =
+                                serde_json::to_string(&NodeToGatewayFrame::HttpResponseHead {
+                                    stream_id: stream_id.clone(),
+                                    status: 200,
+                                    content_type: "application/json".to_string(),
+                                })
+                                .unwrap();
+                            let chunk =
+                                serde_json::to_string(&NodeToGatewayFrame::HttpResponseChunk {
+                                    stream_id: stream_id.clone(),
+                                    chunk_b64: base64::engine::general_purpose::STANDARD
+                                        .encode(b"{}"),
+                                })
+                                .unwrap();
+                            let end = serde_json::to_string(&NodeToGatewayFrame::HttpResponseEnd {
+                                stream_id,
+                                error: None,
+                            })
+                            .unwrap();
+                            let _ = ws_sink.send(Message::Text(head.into())).await;
+                            let _ = ws_sink.send(Message::Text(chunk.into())).await;
+                            let _ = ws_sink.send(Message::Text(end.into())).await;
                         }
                     }
                 }

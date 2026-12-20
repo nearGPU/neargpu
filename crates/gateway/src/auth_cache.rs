@@ -56,15 +56,14 @@ impl AuthVerifier {
     }
 
     pub fn extract_token(headers: &HeaderMap) -> Option<String> {
-        if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-            if let Some(tok) = auth
+        if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok())
+            && let Some(tok) = auth
                 .strip_prefix("Bearer ")
                 .or_else(|| auth.strip_prefix("bearer "))
-            {
-                let trimmed = tok.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
+        {
+            let trimmed = tok.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
         if let Some(api_key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
@@ -81,10 +80,10 @@ impl AuthVerifier {
             return Ok(None);
         };
 
-        if let Some(entry) = self.cache.get(&token) {
-            if entry.expires_at > Instant::now() {
-                return Ok(Some(entry.caller.clone()));
-            }
+        if let Some(entry) = self.cache.get(&token)
+            && entry.expires_at > Instant::now()
+        {
+            return Ok(Some(entry.caller.clone()));
         }
 
         let resp: VerifyKeyResp = self

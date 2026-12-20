@@ -159,20 +159,20 @@ async fn main() -> Result<()> {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                 }
-            } else if let Some(child) = active_processes.get_mut(&inst_id) {
-                if let Ok(Some(exit)) = child.try_wait() {
-                    warn!(
-                        instance_id = %inst_id,
-                        ?exit,
-                        "local node-agent exited; terminating emulated EC2 instance"
-                    );
-                    active_processes.remove(&inst_id);
-                    let _ = ec2
-                        .terminate_instances()
-                        .instance_ids(&inst_id)
-                        .send()
-                        .await;
-                }
+            } else if let Some(child) = active_processes.get_mut(&inst_id)
+                && let Ok(Some(exit)) = child.try_wait()
+            {
+                warn!(
+                    instance_id = %inst_id,
+                    ?exit,
+                    "local node-agent exited; terminating emulated EC2 instance"
+                );
+                active_processes.remove(&inst_id);
+                let _ = ec2
+                    .terminate_instances()
+                    .instance_ids(&inst_id)
+                    .send()
+                    .await;
             }
         }
     }
@@ -192,14 +192,11 @@ async fn resolve_bootstrap(
         .attribute(InstanceAttributeName::UserData)
         .send()
         .await
+        && let Some(b64) = attr.user_data().and_then(|u| u.value())
+        && let Ok(bytes) = BASE64.decode(b64)
+        && let Ok(payload) = decode_bootstrap_from_user_data_bytes(&bytes)
     {
-        if let Some(b64) = attr.user_data().and_then(|u| u.value()) {
-            if let Ok(bytes) = BASE64.decode(b64) {
-                if let Ok(payload) = decode_bootstrap_from_user_data_bytes(&bytes) {
-                    return Ok(payload);
-                }
-            }
-        }
+        return Ok(payload);
     }
 
     // 2. Fallback if `DescribeInstanceAttribute` returns 501 Not Implemented in `aws-emulator`:
@@ -207,10 +204,10 @@ async fn resolve_bootstrap(
     if let (Some(tok), Some(gw)) = (join_token, gw_control_url) {
         let url = format!("{}/internal/bootstrap/{}", gw.trim_end_matches('/'), tok);
         let mut req = http.get(&url);
-        if let Ok(cluster_tok) = std::env::var("GATEWAY_CLUSTER_TOKEN") {
-            if !cluster_tok.trim().is_empty() {
-                req = req.header("x-cluster-token", cluster_tok);
-            }
+        if let Ok(cluster_tok) = std::env::var("GATEWAY_CLUSTER_TOKEN")
+            && !cluster_tok.trim().is_empty()
+        {
+            req = req.header("x-cluster-token", cluster_tok);
         }
         let payload = req
             .send()
