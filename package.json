@@ -24,7 +24,7 @@
     "format": "bun fmt",
     "format:check": "bun fmt --check",
     "check": "bun run typecheck && bun run format:check && bun run lint && bun run test && bun run check:rust",
-    "check:rust": "cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked"
+    "check:rust": "cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked && cargo deny check"
   },
   "devDependencies": {
     "@socketsecurity/bun-security-scanner": "^1.0.0",

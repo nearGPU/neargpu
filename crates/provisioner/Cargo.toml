@@ -2,6 +2,7 @@
 name = "neargpu-provisioner"
 version.workspace = true
 edition.workspace = true
+publish = false
 
 [dependencies]
 anyhow.workspace = true

@@ -1,0 +1,56 @@
+# cargo-deny's checks of the dependency graph: `bun run check:rust` runs
+# `cargo deny check` with this file.
+
+[graph]
+# The platforms the crates build for: macOS on Apple silicon, where the local
+# reconciler, node agents and gateway run against the AWS emulator, and the
+# linux/amd64 images infra/containers builds for the gateway and the CUDA
+# worker (rust:1-bookworm, glibc).
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+
+[advisories]
+# A RustSec advisory, a vulnerability, an unmaintained crate or unsound code,
+# fails the check, as does a yanked version; an exception goes into `ignore`
+# with its reason.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Each license some dependency needs, allowed on purpose. Most crates are
+# MIT OR Apache-2.0, and a license that only an alternative names (BSL-1.0,
+# CC0-1.0, MIT-0, Unlicense, BSD-2-Clause) is not needed, so not allowed.
+allow = [
+  # the AWS SDK and smithy crates, sync_wrapper, ring and aws-lc
+  "Apache-2.0",
+  # subtle, matchit and aws-lc-sys
+  "BSD-3-Clause",
+  # webpki-roots' certificate data, for the node agent's TLS
+  "CDLA-Permissive-2.0",
+  # ring, rustls-webpki, untrusted and aws-lc
+  "ISC",
+  "MIT",
+  # unicode-ident's tables and the icu crates under url's idna
+  "Unicode-3.0",
+  # foldhash, through hashbrown
+  "Zlib",
+]
+confidence-threshold = 0.8
+
+# The workspace's crates are not published, so their own licenses are not
+# checked.
+[licenses.private]
+ignore = true
+
+[bans]
+# Two versions of a crate that come through the dependencies' own
+# requirements (`cargo tree -d` lists them) are not refused.
+multiple-versions = "allow"
+# A dependency without a version is refused, the workspace's path
+# dependencies aside.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# crates.io alone.
+unknown-registry = "deny"
+unknown-git = "deny"
