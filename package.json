@@ -19,8 +19,11 @@
     "bench": "bun run packages/bench/src/cli.ts",
     "ngpu": "bun run packages/cli/src/cli.ts",
     "test": "bun test",
-    "typecheck": "tsc --noEmit",
-    "lint": "oxlint --deny-warnings"
+    "typecheck": "bun check --no-script",
+    "lint": "oxlint --deny-warnings",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
+    "check": "bun run typecheck && bun run format:check && bun run lint && bun run test"
   },
   "devDependencies": {
     "@socketsecurity/bun-security-scanner": "^1.0.0",
