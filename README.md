@@ -12,14 +12,14 @@
 
 ## Documentation
 
-| Guide | What It Covers |
-| :--- | :--- |
-| [**Progressive Developer Guide**](./docs/developer-guide.md) | Step-by-step adoption path across four expertise tiers: harness users, local single-Mac developers, multi-Mac/cloud fleet operators, and ML systems engineers. |
-| [**Local Development & Offline Emulation**](./docs/local-development.md) | Prerequisites, starting `aws/aws-emulator`, seeding `.gguf` models, `bun run ngpu` CLI, multi-Mac standby pooling, and troubleshooting. |
-| [**Cloud Deployment Guide**](./docs/cloud-deployment.md) | Deploying Control Plane (Vercel Fluid Compute, Cloudflare Workers, AWS), Gateway (Cloudflare Containers Durable Object, `cloudflared`, or AWS), R2 zero-egress storage, and local-first → cloud-burst topologies. |
-| [**Coding Harness Integration**](./docs/harnesses.md) | Step-by-step setup for **OpenCode**, **Pi**, **`fx`**, and `/v1/messages` clients, plus `idleTimeoutSec` and KV cache tuning. |
-| [**Agentic & SWE-bench Evaluation**](./docs/benchmarks.md) | Evaluating models, quantizations, and harnesses offline (`local-polyglot`) or on **SWE-bench** (`predictions.jsonl`, `--docker-eval`, token/TTFT scorecards, and `--baseline` regression gates). |
-| [**API & Environment Reference**](./docs/api-reference.md) | Full HTTP reference for Control Plane (`/api/v1/*`, `/internal/*`) and Rust Gateway (`/v1/*`, `/internal/*`) plus all environment variables. |
+| Guide                                                                    | What It Covers                                                                                                                                                                                                    |
+| :----------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [**Progressive Developer Guide**](./docs/developer-guide.md)             | Step-by-step adoption path across four expertise tiers: harness users, local single-Mac developers, multi-Mac/cloud fleet operators, and ML systems engineers.                                                    |
+| [**Local Development & Offline Emulation**](./docs/local-development.md) | Prerequisites, starting `aws/aws-emulator`, seeding `.gguf` models, `bun run ngpu` CLI, multi-Mac standby pooling, and troubleshooting.                                                                           |
+| [**Cloud Deployment Guide**](./docs/cloud-deployment.md)                 | Deploying Control Plane (Vercel Fluid Compute, Cloudflare Workers, AWS), Gateway (Cloudflare Containers Durable Object, `cloudflared`, or AWS), R2 zero-egress storage, and local-first → cloud-burst topologies. |
+| [**Coding Harness Integration**](./docs/harnesses.md)                    | Step-by-step setup for **OpenCode**, **Pi**, **`fx`**, and `/v1/messages` clients, plus `idleTimeoutSec` and KV cache tuning.                                                                                     |
+| [**Agentic & SWE-bench Evaluation**](./docs/benchmarks.md)               | Evaluating models, quantizations, and harnesses offline (`local-polyglot`) or on **SWE-bench** (`predictions.jsonl`, `--docker-eval`, token/TTFT scorecards, and `--baseline` regression gates).                  |
+| [**API & Environment Reference**](./docs/api-reference.md)               | Full HTTP reference for Control Plane (`/api/v1/*`, `/internal/*`) and Rust Gateway (`/v1/*`, `/internal/*`) plus all environment variables.                                                                      |
 
 ---
 
@@ -67,17 +67,17 @@ NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode
 
 ## Common Scripts (`package.json`)
 
-| Command | Description |
-| :--- | :--- |
-| `bun run ngpu` | Run the operator CLI (`login`, `providers`, `models`, `adapters`, `deployments`, `adapt`, `keys`, `node join`, `fleet`, `usage`) |
-| `bun run emulator:up` | Build and start `aws/aws-emulator` on `https://127.0.0.1:9297` |
-| `bun run emulator:down` | Stop the `aws/aws-emulator` Docker Compose stack |
-| `bun run control-plane:start` | Start the standalone Bun Control Plane on `:3001` (seeds local dev catalog & key) |
-| `bun run control-plane:dev` | Start the Control Plane in watch mode |
-| `bun run gateway:start` | Run the Rust scale-to-zero Gateway (`crates/gateway`) |
-| `bun run reconciler:start` | Run the local EC2 → Metal reconciler (`crates/local-reconciler`) |
-| `bun run e2e:offline` | Execute the automated offline scale-to-zero & standby-tunnel failover E2E suite (`scripts/e2e-offline.ts`) |
-| `bun run bench` | Run `@neargpu/bench` (`--suite local-polyglot` or `--suite swebench`) |
-| `bun test` | Run TypeScript unit, CLI, and hosting-adapter tests |
-| `bun run typecheck` | Type-check all TypeScript workspaces (`tsc --noEmit`) |
-| `cargo test --workspace --offline` | Run all Rust workspace unit & integration tests offline |
+| Command                            | Description                                                                                                                      |
+| :--------------------------------- | :------------------------------------------------------------------------------------------------------------------------------- |
+| `bun run ngpu`                     | Run the operator CLI (`login`, `providers`, `models`, `adapters`, `deployments`, `adapt`, `keys`, `node join`, `fleet`, `usage`) |
+| `bun run emulator:up`              | Build and start `aws/aws-emulator` on `https://127.0.0.1:9297`                                                                   |
+| `bun run emulator:down`            | Stop the `aws/aws-emulator` Docker Compose stack                                                                                 |
+| `bun run control-plane:start`      | Start the standalone Bun Control Plane on `:3001` (seeds local dev catalog & key)                                                |
+| `bun run control-plane:dev`        | Start the Control Plane in watch mode                                                                                            |
+| `bun run gateway:start`            | Run the Rust scale-to-zero Gateway (`crates/gateway`)                                                                            |
+| `bun run reconciler:start`         | Run the local EC2 → Metal reconciler (`crates/local-reconciler`)                                                                 |
+| `bun run e2e:offline`              | Execute the automated offline scale-to-zero & standby-tunnel failover E2E suite (`scripts/e2e-offline.ts`)                       |
+| `bun run bench`                    | Run `@neargpu/bench` (`--suite local-polyglot` or `--suite swebench`)                                                            |
+| `bun test`                         | Run TypeScript unit, CLI, and hosting-adapter tests                                                                              |
+| `bun run typecheck`                | Type-check all TypeScript workspaces (`tsc --noEmit`)                                                                            |
+| `cargo test --workspace --offline` | Run all Rust workspace unit & integration tests offline                                                                          |

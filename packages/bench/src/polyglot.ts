@@ -120,8 +120,8 @@ export const LOCAL_POLYGLOT_TASKS: BenchTask[] = [
     problemStatement: [
       "Fix `compare_versions` in `src/lib.rs`:",
       "1. Strip an optional single leading `'v'` or `'V'` prefix (e.g., `\"v1.2.0\"`).",
-      "2. Parse dot-separated numeric `u64` segments (`\"1.10.0\"` must compare `Greater` than `\"1.2.0\"`). Return `None` if the string (after optional v/V prefix) is empty or any segment is empty or non-numeric (such as `\"1..0\"` or `\"1.a\"`).",
-      "3. Treat missing trailing segments as `0` so `\"1.2\"` and `\"1.2.0\"` compare `Equal`.",
+      '2. Parse dot-separated numeric `u64` segments (`"1.10.0"` must compare `Greater` than `"1.2.0"`). Return `None` if the string (after optional v/V prefix) is empty or any segment is empty or non-numeric (such as `"1..0"` or `"1.a"`).',
+      '3. Treat missing trailing segments as `0` so `"1.2"` and `"1.2.0"` compare `Equal`.',
     ].join("\n"),
     workspaceFiles: {
       "src/lib.rs": [
@@ -140,7 +140,7 @@ export const LOCAL_POLYGLOT_TASKS: BenchTask[] = [
     },
     verificationFiles: {
       "tests_holdout.rs": [
-        "#[path = \"src/lib.rs\"]",
+        '#[path = "src/lib.rs"]',
         "mod solution;",
         "",
         "use std::cmp::Ordering;",
@@ -148,18 +148,18 @@ export const LOCAL_POLYGLOT_TASKS: BenchTask[] = [
         "",
         "#[test]",
         "fn compares_numeric_segments_and_prefixes() {",
-        "    assert_eq!(compare_versions(\"1.10.0\", \"1.2.0\"), Some(Ordering::Greater));",
-        "    assert_eq!(compare_versions(\"v1.2\", \"1.2.0\"), Some(Ordering::Equal));",
-        "    assert_eq!(compare_versions(\"V2.0.1\", \"v2.1.0\"), Some(Ordering::Less));",
-        "    assert_eq!(compare_versions(\"0.0.0\", \"0\"), Some(Ordering::Equal));",
+        '    assert_eq!(compare_versions("1.10.0", "1.2.0"), Some(Ordering::Greater));',
+        '    assert_eq!(compare_versions("v1.2", "1.2.0"), Some(Ordering::Equal));',
+        '    assert_eq!(compare_versions("V2.0.1", "v2.1.0"), Some(Ordering::Less));',
+        '    assert_eq!(compare_versions("0.0.0", "0"), Some(Ordering::Equal));',
         "}",
         "",
         "#[test]",
         "fn rejects_invalid_inputs() {",
-        "    assert_eq!(compare_versions(\"\", \"1.0\"), None);",
-        "    assert_eq!(compare_versions(\"v\", \"1.0\"), None);",
-        "    assert_eq!(compare_versions(\"1..2\", \"1.2\"), None);",
-        "    assert_eq!(compare_versions(\"1.2-alpha\", \"1.2\"), None);",
+        '    assert_eq!(compare_versions("", "1.0"), None);',
+        '    assert_eq!(compare_versions("v", "1.0"), None);',
+        '    assert_eq!(compare_versions("1..2", "1.2"), None);',
+        '    assert_eq!(compare_versions("1.2-alpha", "1.2"), None);',
         "}",
         "",
       ].join("\n"),
@@ -293,7 +293,8 @@ export async function evaluatePolyglotTask(
         modelPatch: "",
         durationMs,
         turns: runRes.turns,
-        graderOutput: `${runRes.error ?? "Harness failed"}\n${runRes.logs}`.trim(),
+        graderOutput:
+          `${runRes.error ?? "Harness failed"}\n${runRes.logs}`.trim(),
       };
     }
 

@@ -84,7 +84,9 @@ describe("@neargpu/bench scorecard comparison & promotion gate", () => {
       completionTokens: 420,
     });
 
-    const comp = compareScorecards(baseline, candidate, { maxRegressionPct: 0 });
+    const comp = compareScorecards(baseline, candidate, {
+      maxRegressionPct: 0,
+    });
     expect(comp.passed).toBe(true);
     expect(comp.passRateDeltaPct).toBe(50);
     expect(comp.newlyResolved).toEqual(["rust-task-2"]);

@@ -38,7 +38,9 @@ describe("AES-256-GCM Provider Credential Cipher", () => {
     ).rejects.toThrow();
 
     const tampered = `${ct1.slice(0, -4)}AAAA`;
-    await expect(decryptProviderCredentials(tampered, secret)).rejects.toThrow();
+    await expect(
+      decryptProviderCredentials(tampered, secret),
+    ).rejects.toThrow();
   });
 });
 
@@ -466,7 +468,10 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         leases: Array<{
           workerId: string;
           providerInstanceId: string;
-          provider: { id: string; credentials: { apiKey?: string } | null } | null;
+          provider: {
+            id: string;
+            credentials: { apiKey?: string } | null;
+          } | null;
         }>;
       };
       expect(getLeasesJson.leases.length).toBe(1);
@@ -674,12 +679,12 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         };
         loraAdapters: Array<{ id: string; s3Uri: string; scale: number }>;
       };
-      expect(resolvedLoraTopo.model.engineConfig.speculativeDecoding?.mode).toBe(
-        "ngram-mod",
-      );
-      expect(resolvedLoraTopo.model.engineConfig.speculativeDecoding?.nMax).toBe(
-        48,
-      );
+      expect(
+        resolvedLoraTopo.model.engineConfig.speculativeDecoding?.mode,
+      ).toBe("ngram-mod");
+      expect(
+        resolvedLoraTopo.model.engineConfig.speculativeDecoding?.nMax,
+      ).toBe(48);
       expect(resolvedLoraTopo.loraAdapters).toEqual([
         {
           id: "lora-repo-style",
@@ -801,10 +806,15 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         );
       `);
       await bootstrapSchema(db, pglite);
-      const cols = await pglite!.query<{ table_name: string; column_name: string }>(
+      const cols = await pglite!.query<{
+        table_name: string;
+        column_name: string;
+      }>(
         `SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('usage_events', 'deployments', 'worker_leases', 'lora_adapters', 'adaptation_jobs')`,
       );
-      const pairs = new Set(cols.rows.map((r) => `${r.table_name}.${r.column_name}`));
+      const pairs = new Set(
+        cols.rows.map((r) => `${r.table_name}.${r.column_name}`),
+      );
       expect(pairs.has("usage_events.ttft_ms")).toBe(true);
       expect(pairs.has("deployments.fallback_provider_ids")).toBe(true);
       expect(pairs.has("deployments.max_concurrent_per_worker")).toBe(true);

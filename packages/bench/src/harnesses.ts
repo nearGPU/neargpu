@@ -1,4 +1,11 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import type {
@@ -50,7 +57,8 @@ const AGENT_LOOP_TOOLS = [
     type: "function",
     function: {
       name: "write_file",
-      description: "Create or overwrite a file in the workspace with complete contents.",
+      description:
+        "Create or overwrite a file in the workspace with complete contents.",
       parameters: {
         type: "object",
         properties: {
@@ -65,12 +73,16 @@ const AGENT_LOOP_TOOLS = [
     type: "function",
     function: {
       name: "edit_file",
-      description: "Replace an exact target string in an existing workspace file.",
+      description:
+        "Replace an exact target string in an existing workspace file.",
       parameters: {
         type: "object",
         properties: {
           path: { type: "string", description: "Relative file path" },
-          target: { type: "string", description: "Exact existing text to replace" },
+          target: {
+            type: "string",
+            description: "Exact existing text to replace",
+          },
           replacement: { type: "string", description: "Replacement text" },
         },
         required: ["path", "target", "replacement"],
@@ -86,7 +98,11 @@ async function listWorkspaceFilesRecursive(
   const entries = await readdir(currentDir, { withFileTypes: true });
   const results: string[] = [];
   for (const entry of entries) {
-    if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "target") {
+    if (
+      entry.name === ".git" ||
+      entry.name === "node_modules" ||
+      entry.name === "target"
+    ) {
       continue;
     }
     const full = join(currentDir, entry.name);
@@ -105,7 +121,10 @@ async function executeWorkspaceTool(
   name: string,
   rawArgs: string,
 ): Promise<string> {
-  const args = (rawArgs.trim() ? JSON.parse(rawArgs) : {}) as Record<string, unknown>;
+  const args = (rawArgs.trim() ? JSON.parse(rawArgs) : {}) as Record<
+    string,
+    unknown
+  >;
   switch (name) {
     case "list_files": {
       const files = await listWorkspaceFilesRecursive(workdir);
@@ -186,7 +205,10 @@ async function streamChatTurn(
   const decoder = new TextDecoder();
   let lineBuffer = "";
   let content = "";
-  const toolMap = new Map<number, { id: string; name: string; arguments: string }>();
+  const toolMap = new Map<
+    number,
+    { id: string; name: string; arguments: string }
+  >();
 
   const processLine = (rawLine: string) => {
     const trimmed = rawLine.trim();
@@ -224,7 +246,11 @@ async function streamChatTurn(
         const tc = delta.tool_calls[i];
         if (!tc) continue;
         const idx = tc.index ?? i;
-        const existing = toolMap.get(idx) ?? { id: "", name: "", arguments: "" };
+        const existing = toolMap.get(idx) ?? {
+          id: "",
+          name: "",
+          arguments: "",
+        };
         if (tc.id) existing.id = tc.id;
         if (tc.function?.name) existing.name += tc.function.name;
         if (tc.function?.arguments) existing.arguments += tc.function.arguments;
@@ -343,7 +369,9 @@ export class AgentLoopHarness implements HarnessAdapter {
           } catch (err) {
             toolResult = `Tool error: ${err instanceof Error ? err.message : String(err)}`;
           }
-          logs.push(`[tool ${tc.function.name}] -> ${toolResult.slice(0, 160)}`);
+          logs.push(
+            `[tool ${tc.function.name}] -> ${toolResult.slice(0, 160)}`,
+          );
           messages.push({
             role: "tool",
             tool_call_id: tc.id,
@@ -361,7 +389,9 @@ export class AgentLoopHarness implements HarnessAdapter {
     } catch (err) {
       const isTimeout =
         err instanceof Error &&
-        (err.name === "TimeoutError" || err.name === "AbortError" || Date.now() >= deadline);
+        (err.name === "TimeoutError" ||
+          err.name === "AbortError" ||
+          Date.now() >= deadline);
       return {
         ok: false,
         timedOut: isTimeout,
@@ -382,14 +412,18 @@ abstract class SubprocessCliHarness implements HarnessAdapter {
   ): Promise<string[]>;
 
   async run(opts: HarnessRunOptions): Promise<HarnessRunResult> {
-    const isolatedHome = await mkdtemp(join(tmpdir(), `neargpu-${this.kind}-home-`));
+    const isolatedHome = await mkdtemp(
+      join(tmpdir(), `neargpu-${this.kind}-home-`),
+    );
     try {
       const cmd = await this.prepareHomeAndCommand(isolatedHome, opts);
       const res = await execCommand(cmd, {
         cwd: opts.workdir,
         timeoutMs: opts.timeoutMs,
         env: {
-          PATH: process.env.PATH ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+          PATH:
+            process.env.PATH ??
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
           HOME: isolatedHome,
           XDG_CONFIG_HOME: join(isolatedHome, ".config"),
           NGPU_API_KEY: opts.apiKey,
@@ -451,7 +485,7 @@ export class OpenCodeHarness extends SubprocessCliHarness {
           $schema: "https://opencode.ai/config.json",
           model: `neargpu/${opts.modelId}`,
           provider: {
-            "neargpu": {
+            neargpu: {
               npm: "@ai-sdk/openai-compatible",
               name: "nearGPU",
               options: {
@@ -493,7 +527,7 @@ export class PiHarness extends SubprocessCliHarness {
       JSON.stringify(
         {
           providers: {
-            "neargpu": {
+            neargpu: {
               name: "nearGPU",
               baseUrl: `${opts.gatewayUrl.replace(/\/+$/, "")}/v1`,
               api: "openai-completions",
@@ -544,7 +578,7 @@ export class FxHarness extends SubprocessCliHarness {
         {
           provider: "neargpu",
           providers: {
-            "neargpu": {
+            neargpu: {
               protocol: "openai-chat-completions",
               base_url: `${opts.gatewayUrl.replace(/\/+$/, "")}/v1`,
               auth: { type: "bearer", env: "NGPU_API_KEY" },
@@ -557,7 +591,7 @@ export class FxHarness extends SubprocessCliHarness {
               },
             },
           },
-          models: { "neargpu": opts.modelId },
+          models: { neargpu: opts.modelId },
         },
         null,
         2,

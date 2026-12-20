@@ -64,12 +64,14 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   const { db, auth } = deps;
   const internalSecret =
     deps.internalSharedSecret ??
-    (typeof process !== "undefined" ? process.env.INTERNAL_CONTROL_SECRET : undefined) ??
+    (typeof process !== "undefined"
+      ? process.env.INTERNAL_CONTROL_SECRET
+      : undefined) ??
     "dev-internal-gateway-secret";
   const credentialsSecret =
     deps.credentialsEncryptionSecret ??
     (typeof process !== "undefined"
-      ? process.env.PROVIDER_CREDENTIALS_KEY ?? process.env.BETTER_AUTH_SECRET
+      ? (process.env.PROVIDER_CREDENTIALS_KEY ?? process.env.BETTER_AUTH_SECRET)
       : undefined) ??
     "dev-only-neargpu-control-secret-min-32-chars!!";
 
@@ -381,10 +383,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       for (const binding of parsed.data.loraAdapters) {
         const found = adapterMap.get(binding.id);
         if (!found) {
-          return c.json(
-            { error: `Unknown LoRA adapter '${binding.id}'` },
-            400,
-          );
+          return c.json({ error: `Unknown LoRA adapter '${binding.id}'` }, 400);
         }
         if (found.baseModelId && found.baseModelId !== parsed.data.modelId) {
           return c.json(
@@ -695,7 +694,10 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       .limit(1);
     const dep = depRows[0];
     if (!dep) {
-      return c.json({ error: `No deployment configured for model ${modelId}` }, 404);
+      return c.json(
+        { error: `No deployment configured for model ${modelId}` },
+        404,
+      );
     }
 
     const [model] = await db

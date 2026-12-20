@@ -73,7 +73,7 @@ Issues a scoped `ngpu_sk_...` API key for coding harnesses and inference clients
 }
 ```
 
-*(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models.)*
+_(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models.)_
 
 **Response (`201 Created`):**
 
@@ -241,9 +241,7 @@ Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
   "modelId": "qwen-coder",
   "providerId": "mac-studio-standby",
   "fallbackProviderIds": ["runpod-prod"],
-  "loraAdapters": [
-    { "id": "repo-style-lora", "scale": 0.8 }
-  ],
+  "loraAdapters": [{ "id": "repo-style-lora", "scale": 0.8 }],
   "instanceType": "NVIDIA RTX A6000",
   "minReplicas": 0,
   "maxReplicas": 2,
@@ -289,6 +287,7 @@ Tracks ephemeral `imatrix-quantize` (`llama-imatrix` + `llama-quantize`) and `fi
 Returns inference telemetry events ordered newest-first (`promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, `totalLatencyMs`, `apiKeyId`, `workerId`, `deploymentId`, `modelId`).
 
 **Optional Query Parameters:**
+
 - `apiKeyId`: Filter events attributed to a specific `ngpu_sk_` key UUID (used by `@neargpu/bench` for per-run scorecard attribution).
 - `modelId`: Filter events targeting a specific model ID.
 - `limit`: Integer between `1` and `1000` (default `50`).
@@ -303,14 +302,14 @@ curl "http://127.0.0.1:3001/api/v1/usage?apiKeyId=b15d907a-1a42-4c0c-9a91-82b5a2
 
 Used exclusively by the Rust Gateway:
 
-| Method & Path | Description |
-| :--- | :--- |
-| `POST /internal/verify-key` | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels }`. Cached in the Gateway for 60 seconds. |
+| Method & Path                        | Description                                                                                                                                                                                                                             |
+| :----------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /internal/verify-key`          | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels }`. Cached in the Gateway for 60 seconds.                                                              |
 | `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider, fallbackProviders, loraAdapters }` for `:modelId`, decrypting AES-256-GCM credentials on primary and ordered fallback providers and resolving attached LoRA adapter S3 URIs and scale factors. |
-| `GET /internal/leases` | Lists persisted active `worker_leases` rows enriched with decrypted `provider` records so a restarting Gateway can re-adopt or terminate orphaned cloud workers. |
-| `POST /internal/leases` | Upserts an active worker lease (`workerId`, `deploymentId`, `modelId`, `providerId`, `providerInstanceId`, `inferenceBaseUrl`, `idleTimeoutSec`). |
-| `DELETE /internal/leases/:workerId` | Deletes a persisted worker lease once terminated. |
-| `POST /internal/usage` | Records per-request `promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, and `totalLatencyMs`. |
+| `GET /internal/leases`               | Lists persisted active `worker_leases` rows enriched with decrypted `provider` records so a restarting Gateway can re-adopt or terminate orphaned cloud workers.                                                                        |
+| `POST /internal/leases`              | Upserts an active worker lease (`workerId`, `deploymentId`, `modelId`, `providerId`, `providerInstanceId`, `inferenceBaseUrl`, `idleTimeoutSec`).                                                                                       |
+| `DELETE /internal/leases/:workerId`  | Deletes a persisted worker lease once terminated.                                                                                                                                                                                       |
+| `POST /internal/usage`               | Records per-request `promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, and `totalLatencyMs`.                                                                                                                                  |
 
 ---
 
@@ -356,6 +355,7 @@ curl http://127.0.0.1:8080/v1/models \
 OpenAI Chat Completions endpoint supporting both JSON (`"stream": false`) and Server-Sent Events (`"stream": true`), structured tool definitions (`tools`), and sticky prefix-hash KV cache routing.
 
 **Cold-Start Behavior:**
+
 - **Streaming (`"stream": true`) while scaled to zero:** Immediately responds `200 OK` with `Content-Type: text/event-stream`, sends `: keepalive waking private gpu worker\n\n` followed by `: keepalive loading model weights\n\n` every `1.5s` while single-flight provisioning completes, then seamlessly pipes `data: {...}` token deltas from the worker.
 - **Non-streaming (`"stream": false`) while scaled to zero:** Holds the HTTP connection until the worker registers, executes the completion, records exact `prompt_tokens` and `completion_tokens`, and returns the JSON response.
 - **Concurrent requests during cold start:** Coalesced onto a single `Notify` wake barrier so only one GPU instance is spawned per cold burst.
@@ -400,12 +400,12 @@ Mounted on both the internal listener (`GATEWAY_INTERNAL_ADDR`) and public ingre
 
 When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-cluster-token: <GATEWAY_CLUSTER_TOKEN>` (`401 Unauthorized` if missing or invalid, without consuming pending join tokens).
 
-| Method & Path | Purpose |
-| :--- | :--- |
-| `GET /internal/bootstrap/{join_token}` | Looks up the `WorkerBootstrapPayload` for a pending instance (used by `local-reconciler` when emulated EC2 `DescribeInstanceAttribute` is unavailable). |
-| `POST /internal/nodes/register` | Consumes the one-time `join_token` and marks the GPU worker `READY` in the warm routing pool. Replaying a consumed `join_token` returns `401 Unauthorized`. |
-| `POST /internal/nodes/heartbeat` | Updates worker liveness (`every 5s` from `neargpu-node-agent`). |
-| `GET /internal/fleet` | Returns live warm workers (`workerId`, `providerInstanceId`, `modelId`, `inferenceBaseUrl`, `inFlight`, `idleMs`, `idleTimeoutSec`). |
+| Method & Path                          | Purpose                                                                                                                                                     |
+| :------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /internal/bootstrap/{join_token}` | Looks up the `WorkerBootstrapPayload` for a pending instance (used by `local-reconciler` when emulated EC2 `DescribeInstanceAttribute` is unavailable).     |
+| `POST /internal/nodes/register`        | Consumes the one-time `join_token` and marks the GPU worker `READY` in the warm routing pool. Replaying a consumed `join_token` returns `401 Unauthorized`. |
+| `POST /internal/nodes/heartbeat`       | Updates worker liveness (`every 5s` from `neargpu-node-agent`).                                                                                             |
+| `GET /internal/fleet`                  | Returns live warm workers (`workerId`, `providerInstanceId`, `modelId`, `inferenceBaseUrl`, `inFlight`, `idleMs`, `idleTimeoutSec`).                        |
 
 ---
 
@@ -432,49 +432,49 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 
 ### Control Plane (`apps/control-plane`)
 
-| Variable | Default (Dev) | Description |
-| :--- | :--- | :--- |
-| `DATABASE_URL` | `../../.data/pglite` (`memory://` on Fluid Compute) | `postgresql://...` (Neon Serverless) or filesystem path / `memory://` (PGlite). |
-| `CONTROL_PLANE_HOST` | `127.0.0.1` (`0.0.0.0` in container) | Bind address for standalone Bun server (`src/server.ts`). |
-| `CONTROL_PLANE_PORT` | `3001` | Listen port for standalone Bun server (`src/server.ts`). |
-| `BETTER_AUTH_SECRET` | Dev fallback | Secret used by Better Auth to sign sessions and tokens (`32+` chars in prod). |
-| `BETTER_AUTH_URL` | `http://127.0.0.1:3001` (or request origin) | Canonical public URL of the Control Plane. |
-| `PROVIDER_CREDENTIALS_KEY` | Falls back to `BETTER_AUTH_SECRET` | Secret used to derive the WebCrypto AES-256-GCM key encrypting provider/S3 credentials. |
-| `INTERNAL_CONTROL_SECRET` | `dev-internal-gateway-secret` | Shared secret verifying Gateway → Control Plane `/internal/*` requests. |
-| `AUTO_BOOTSTRAP_SCHEMA` | unset | Set to `"1"` on Vercel Fluid Compute or Cloudflare Workers to run idempotent DDL migrations on startup. |
-| `SEED_LOCAL_DEFAULTS` | enabled (`"0"` in container) | Set to `"0"` to skip seeding local `aws-emulator` catalog entries and dev API key. |
-| `BOOTSTRAP_DEV_API_KEY` | `ngpu_sk_local_dev_harness_key_0001` | Deterministic local harness key seeded when `SEED_LOCAL_DEFAULTS != "0"`. |
-| `DEFAULT_MODEL_S3_URI` | `s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | Default `s3Uri` seeded for `qwen-coder` in local mode. |
-| `DEFAULT_IDLE_TIMEOUT_SEC` | `600` | Default `idleTimeoutSec` seeded for `dep-qwen-coder-local`. |
+| Variable                   | Default (Dev)                                               | Description                                                                                             |
+| :------------------------- | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
+| `DATABASE_URL`             | `../../.data/pglite` (`memory://` on Fluid Compute)         | `postgresql://...` (Neon Serverless) or filesystem path / `memory://` (PGlite).                         |
+| `CONTROL_PLANE_HOST`       | `127.0.0.1` (`0.0.0.0` in container)                        | Bind address for standalone Bun server (`src/server.ts`).                                               |
+| `CONTROL_PLANE_PORT`       | `3001`                                                      | Listen port for standalone Bun server (`src/server.ts`).                                                |
+| `BETTER_AUTH_SECRET`       | Dev fallback                                                | Secret used by Better Auth to sign sessions and tokens (`32+` chars in prod).                           |
+| `BETTER_AUTH_URL`          | `http://127.0.0.1:3001` (or request origin)                 | Canonical public URL of the Control Plane.                                                              |
+| `PROVIDER_CREDENTIALS_KEY` | Falls back to `BETTER_AUTH_SECRET`                          | Secret used to derive the WebCrypto AES-256-GCM key encrypting provider/S3 credentials.                 |
+| `INTERNAL_CONTROL_SECRET`  | `dev-internal-gateway-secret`                               | Shared secret verifying Gateway → Control Plane `/internal/*` requests.                                 |
+| `AUTO_BOOTSTRAP_SCHEMA`    | unset                                                       | Set to `"1"` on Vercel Fluid Compute or Cloudflare Workers to run idempotent DDL migrations on startup. |
+| `SEED_LOCAL_DEFAULTS`      | enabled (`"0"` in container)                                | Set to `"0"` to skip seeding local `aws-emulator` catalog entries and dev API key.                      |
+| `BOOTSTRAP_DEV_API_KEY`    | `ngpu_sk_local_dev_harness_key_0001`                        | Deterministic local harness key seeded when `SEED_LOCAL_DEFAULTS != "0"`.                               |
+| `DEFAULT_MODEL_S3_URI`     | `s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | Default `s3Uri` seeded for `qwen-coder` in local mode.                                                  |
+| `DEFAULT_IDLE_TIMEOUT_SEC` | `600`                                                       | Default `idleTimeoutSec` seeded for `dep-qwen-coder-local`.                                             |
 
 ### Gateway & Provisioner (`crates/gateway`, `crates/provisioner`)
 
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `GATEWAY_PUBLIC_ADDR` | `127.0.0.1:8080` | Bind address for public `/v1/*` and `/internal/*` ingress. |
-| `GATEWAY_INTERNAL_ADDR` | `127.0.0.1:8081` | Bind address for dedicated internal worker control listener. |
-| `CONTROL_PLANE_URL` | `http://127.0.0.1:3001` | Base URL of the Control Plane. |
-| `INTERNAL_CONTROL_SECRET` | `dev-internal-gateway-secret` | Shared secret sent in `x-internal-secret` to the Control Plane. |
-| `GATEWAY_PUBLIC_CONTROL_URL` | `http://<GATEWAY_INTERNAL_ADDR>` | Public/VPC URL injected into `WorkerBootstrapPayload` so remote GPU workers reach the Gateway. |
-| `GATEWAY_CLUSTER_TOKEN` | unset | Shared cluster secret enforced via `x-cluster-token` on `/internal/*` worker routes. |
-| `WORKER_CONTAINER_IMAGE` | `ghcr.io/neargpu/node-agent:latest` | Container image launched on cloud GPU providers. |
-| `S3_ENDPOINT_URL` | Provider's `s3EndpointUrl` / `AWS_ENDPOINT_URL` | Global fallback S3/R2 endpoint URL if not set on the provider's credentials. |
-| `IDLE_TIMEOUT_OVERRIDE_SEC` | unset | Overrides per-deployment `idleTimeoutSec` (used in fast scale-to-zero E2E tests). |
-| `AWS_ENDPOINT_URL` | unset | Custom AWS EC2/S3 endpoint (e.g., `https://127.0.0.1:9297` for `aws/aws-emulator`). |
-| `AWS_CA_BUNDLE` | Auto-detects `.data/aws-emulator/9297/ca.pem` | Custom PEM CA bundle path for self-signed S3/EC2 endpoints. |
-| `AWS_GPU_WORKER_AMI` | `ami-0deadbeef00000001` | AMI ID launched by `AwsEc2Provider` on real AWS EC2 GPU instances. |
-| `OS_GPU_IMAGE_ID` | `ubuntu-24.04-nvidia-cuda-node-agent` | Glance image ID/name booted by `OpenStackProvider`. |
-| `RUNPOD_API_KEY` / `AKASH_CONSOLE_API_KEY` / `OS_AUTH_TOKEN` / `PRIME_INTELLECT_API_KEY` | Provider DB record | Optional env fallbacks when encrypted credentials are omitted from the provider DB row. |
+| Variable                                                                                 | Default                                         | Description                                                                                    |
+| :--------------------------------------------------------------------------------------- | :---------------------------------------------- | :--------------------------------------------------------------------------------------------- |
+| `GATEWAY_PUBLIC_ADDR`                                                                    | `127.0.0.1:8080`                                | Bind address for public `/v1/*` and `/internal/*` ingress.                                     |
+| `GATEWAY_INTERNAL_ADDR`                                                                  | `127.0.0.1:8081`                                | Bind address for dedicated internal worker control listener.                                   |
+| `CONTROL_PLANE_URL`                                                                      | `http://127.0.0.1:3001`                         | Base URL of the Control Plane.                                                                 |
+| `INTERNAL_CONTROL_SECRET`                                                                | `dev-internal-gateway-secret`                   | Shared secret sent in `x-internal-secret` to the Control Plane.                                |
+| `GATEWAY_PUBLIC_CONTROL_URL`                                                             | `http://<GATEWAY_INTERNAL_ADDR>`                | Public/VPC URL injected into `WorkerBootstrapPayload` so remote GPU workers reach the Gateway. |
+| `GATEWAY_CLUSTER_TOKEN`                                                                  | unset                                           | Shared cluster secret enforced via `x-cluster-token` on `/internal/*` worker routes.           |
+| `WORKER_CONTAINER_IMAGE`                                                                 | `ghcr.io/neargpu/node-agent:latest`             | Container image launched on cloud GPU providers.                                               |
+| `S3_ENDPOINT_URL`                                                                        | Provider's `s3EndpointUrl` / `AWS_ENDPOINT_URL` | Global fallback S3/R2 endpoint URL if not set on the provider's credentials.                   |
+| `IDLE_TIMEOUT_OVERRIDE_SEC`                                                              | unset                                           | Overrides per-deployment `idleTimeoutSec` (used in fast scale-to-zero E2E tests).              |
+| `AWS_ENDPOINT_URL`                                                                       | unset                                           | Custom AWS EC2/S3 endpoint (e.g., `https://127.0.0.1:9297` for `aws/aws-emulator`).            |
+| `AWS_CA_BUNDLE`                                                                          | Auto-detects `.data/aws-emulator/9297/ca.pem`   | Custom PEM CA bundle path for self-signed S3/EC2 endpoints.                                    |
+| `AWS_GPU_WORKER_AMI`                                                                     | `ami-0deadbeef00000001`                         | AMI ID launched by `AwsEc2Provider` on real AWS EC2 GPU instances.                             |
+| `OS_GPU_IMAGE_ID`                                                                        | `ubuntu-24.04-nvidia-cuda-node-agent`           | Glance image ID/name booted by `OpenStackProvider`.                                            |
+| `RUNPOD_API_KEY` / `AKASH_CONSOLE_API_KEY` / `OS_AUTH_TOKEN` / `PRIME_INTELLECT_API_KEY` | Provider DB record                              | Optional env fallbacks when encrypted credentials are omitted from the provider DB row.        |
 
 ### Worker Sidecar & Local Reconciler (`crates/node-agent`, `crates/local-reconciler`)
 
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `WORKER_BOOTSTRAP_JSON` | *(required in daemon mode)* | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`. |
-| `WORKER_CACHE_DIR` | `.data/worker-cache` | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`. |
-| `LLAMA_SERVER_BIN` | `/opt/homebrew/bin/llama-server` or `llama-server` | Path to the `llama.cpp` server binary. |
-| `LLAMA_IMATRIX_BIN` | `/opt/homebrew/bin/llama-imatrix` or `/app/llama-imatrix` | Path to `llama-imatrix` used by `neargpu-node-agent run-job` (`imatrix-quantize`). |
-| `LLAMA_QUANTIZE_BIN` | `/opt/homebrew/bin/llama-quantize` or `/app/llama-quantize` | Path to `llama-quantize` used by `neargpu-node-agent run-job` (`imatrix-quantize`). |
-| `LLAMA_FINETUNE_BIN` | `/opt/homebrew/bin/llama-finetune` or `/app/llama-finetune` | Path to `llama-finetune` used by `neargpu-node-agent run-job` (`finetune`). |
-| `MISTRALRS_BIN` | `mistralrs` | Path to the `mistral.rs` binary when `engine = "mistral-rs"`. |
-| `NODE_AGENT_BIN` | `./target/debug/neargpu-node-agent` | Binary spawned by `neargpu-local-reconciler` for emulated EC2 instances. |
+| Variable                | Default                                                     | Description                                                                         |
+| :---------------------- | :---------------------------------------------------------- | :---------------------------------------------------------------------------------- |
+| `WORKER_BOOTSTRAP_JSON` | _(required in daemon mode)_                                 | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`.   |
+| `WORKER_CACHE_DIR`      | `.data/worker-cache`                                        | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`.     |
+| `LLAMA_SERVER_BIN`      | `/opt/homebrew/bin/llama-server` or `llama-server`          | Path to the `llama.cpp` server binary.                                              |
+| `LLAMA_IMATRIX_BIN`     | `/opt/homebrew/bin/llama-imatrix` or `/app/llama-imatrix`   | Path to `llama-imatrix` used by `neargpu-node-agent run-job` (`imatrix-quantize`).  |
+| `LLAMA_QUANTIZE_BIN`    | `/opt/homebrew/bin/llama-quantize` or `/app/llama-quantize` | Path to `llama-quantize` used by `neargpu-node-agent run-job` (`imatrix-quantize`). |
+| `LLAMA_FINETUNE_BIN`    | `/opt/homebrew/bin/llama-finetune` or `/app/llama-finetune` | Path to `llama-finetune` used by `neargpu-node-agent run-job` (`finetune`).         |
+| `MISTRALRS_BIN`         | `mistralrs`                                                 | Path to the `mistral.rs` binary when `engine = "mistral-rs"`.                       |
+| `NODE_AGENT_BIN`        | `./target/debug/neargpu-node-agent`                         | Binary spawned by `neargpu-local-reconciler` for emulated EC2 instances.            |

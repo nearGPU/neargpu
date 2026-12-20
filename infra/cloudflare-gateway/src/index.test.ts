@@ -44,7 +44,7 @@ describe("Cloudflare Containers Durable-Object Gateway Wrapper", () => {
               });
             }
             return new Response(
-              "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n",
+              'data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n',
               {
                 status: 200,
                 headers: { "content-type": "text/event-stream" },
@@ -92,21 +92,18 @@ describe("Cloudflare Containers Durable-Object Gateway Wrapper", () => {
     expect(wsRes.headers.get("x-forwarded-upgrade")).toBe("websocket");
 
     // 2. Coding harness sends streaming `/v1/chat/completions` to the exact same singleton container
-    const chatReq = new Request(
-      "https://gw.example.com/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: "Bearer ngpu_sk_live_test_999",
-        },
-        body: JSON.stringify({
-          model: "qwen-coder",
-          stream: true,
-          messages: [{ role: "user", content: "Hello!" }],
-        }),
+    const chatReq = new Request("https://gw.example.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer ngpu_sk_live_test_999",
       },
-    );
+      body: JSON.stringify({
+        model: "qwen-coder",
+        stream: true,
+        messages: [{ role: "user", content: "Hello!" }],
+      }),
+    });
     const chatRes = await gatewayWorker.fetch(chatReq, env);
     expect(chatRes.status).toBe(200);
     expect(await chatRes.text()).toContain("data: [DONE]");

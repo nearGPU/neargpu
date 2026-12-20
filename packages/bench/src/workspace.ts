@@ -17,7 +17,12 @@ export async function execCommand(
     stdinText?: string;
     timeoutMs?: number;
   },
-): Promise<{ exitCode: number; stdout: string; stderr: string; timedOut: boolean }> {
+): Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}> {
   const proc = Bun.spawn({
     cmd,
     cwd: opts.cwd,
@@ -58,12 +63,19 @@ export async function execCommand(
   return { exitCode, stdout, stderr, timedOut };
 }
 
-export function resolveSafeWorkspacePath(workdir: string, relPath: string): string {
+export function resolveSafeWorkspacePath(
+  workdir: string,
+  relPath: string,
+): string {
   const root = resolve(workdir);
   const cleaned = normalize(relPath).replace(/^[/\\]+/, "");
   const full = resolve(root, cleaned);
   const rel = relative(root, full);
-  if (rel.startsWith("..") || rel.includes(`..${"/"}`) || rel.includes(`..${"\\"}`)) {
+  if (
+    rel.startsWith("..") ||
+    rel.includes(`..${"/"}`) ||
+    rel.includes(`..${"\\"}`)
+  ) {
     throw new Error(`Path escapes workspace root: ${relPath}`);
   }
   return full;
@@ -84,7 +96,9 @@ export async function materializeGitWorkspace(
   task: BenchTask,
   parentTmpDir = tmpdir(),
 ): Promise<MaterializedWorkspace> {
-  const workdir = await mkdtemp(join(parentTmpDir, `neargpu-bench-${task.instanceId}-`));
+  const workdir = await mkdtemp(
+    join(parentTmpDir, `neargpu-bench-${task.instanceId}-`),
+  );
   const cleanup = async () => {
     await rm(workdir, { recursive: true, force: true });
   };
@@ -104,7 +118,9 @@ export async function materializeGitWorkspace(
           { cwd: workdir, timeoutMs: 30_000 },
         );
         if (coRes.exitCode !== 0) {
-          throw new Error(`git checkout ${task.baseCommit} failed: ${coRes.stderr}`);
+          throw new Error(
+            `git checkout ${task.baseCommit} failed: ${coRes.stderr}`,
+          );
         }
       }
     } else if (task.workspaceFiles) {
@@ -141,7 +157,9 @@ export async function materializeGitWorkspace(
       );
     }
 
-    const revRes = await execCommand(["git", "rev-parse", "HEAD"], { cwd: workdir });
+    const revRes = await execCommand(["git", "rev-parse", "HEAD"], {
+      cwd: workdir,
+    });
     if (revRes.exitCode !== 0) {
       throw new Error(`git rev-parse HEAD failed: ${revRes.stderr}`);
     }

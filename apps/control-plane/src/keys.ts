@@ -122,7 +122,10 @@ export async function listInferenceApiKeys(db: AppDatabase, userId: string) {
     .orderBy(desc(apikey.createdAt));
 
   return rows.map((row) => {
-    let parsedMeta: { organizationId?: string | null; allowedModels?: string[] } = {};
+    let parsedMeta: {
+      organizationId?: string | null;
+      allowedModels?: string[];
+    } = {};
     if (row.metadata) {
       try {
         parsedMeta = JSON.parse(row.metadata);

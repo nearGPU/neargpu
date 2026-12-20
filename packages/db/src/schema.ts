@@ -183,12 +183,7 @@ export interface DeploymentLoraBinding {
 export type AdaptationJobKind = "imatrix-quantize" | "finetune";
 
 export type AdaptationJobStatus =
-  | "pending"
-  | "running"
-  | "completed"
-  | "failed"
-  | "promoted"
-  | "rejected";
+  "pending" | "running" | "completed" | "failed" | "promoted" | "rejected";
 
 export interface AdaptationJobParams {
   chunks?: number;

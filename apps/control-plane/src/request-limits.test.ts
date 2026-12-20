@@ -96,7 +96,10 @@ async function expectSingleSizeIssue(
 // that the route schemas strip.
 function paddedJson(bytes: number, extra: Record<string, unknown>): string {
   const empty = JSON.stringify({ ...extra, padding: "" });
-  return JSON.stringify({ ...extra, padding: "a".repeat(bytes - empty.length) });
+  return JSON.stringify({
+    ...extra,
+    padding: "a".repeat(bytes - empty.length),
+  });
 }
 
 function chunkedStream(text: string, chunkBytes = 64 * 1024) {
@@ -141,7 +144,10 @@ describe("Control Plane request limits", () => {
       );
 
       await expectSingleSizeIssue(
-        await postJson("/api/v1/models", modelBody("oversized-model", oversized)),
+        await postJson(
+          "/api/v1/models",
+          modelBody("oversized-model", oversized),
+        ),
         "engineConfig",
         ARRAY_CAPS.extraArgs,
       );
@@ -197,7 +203,10 @@ describe("Control Plane request limits", () => {
       await expectSingleSizeIssue(
         await postJson(
           "/api/v1/models",
-          modelBody("model-args-over-cap", ids("--arg", ARRAY_CAPS.extraArgs + 1)),
+          modelBody(
+            "model-args-over-cap",
+            ids("--arg", ARRAY_CAPS.extraArgs + 1),
+          ),
         ),
         "engineConfig",
         ARRAY_CAPS.extraArgs,
@@ -259,7 +268,9 @@ describe("Control Plane request limits", () => {
     await withSignedInApp(async ({ app, bearerToken }) => {
       const overLimit = paddedJson(BODY_LIMIT_BYTES + 1, { name: "big-key" });
       const atLimit = paddedJson(BODY_LIMIT_BYTES, { name: "limit-key" });
-      expect(new TextEncoder().encode(overLimit).length).toBe(BODY_LIMIT_BYTES + 1);
+      expect(new TextEncoder().encode(overLimit).length).toBe(
+        BODY_LIMIT_BYTES + 1,
+      );
       expect(new TextEncoder().encode(atLimit).length).toBe(BODY_LIMIT_BYTES);
 
       // Without a session the route would answer 401, so a 413 shows the limit runs first.
@@ -269,7 +280,9 @@ describe("Control Plane request limits", () => {
         body: overLimit,
       });
       expect(unauthenticated.status).toBe(413);
-      expect(await unauthenticated.json()).toEqual({ error: "Payload Too Large" });
+      expect(await unauthenticated.json()).toEqual({
+        error: "Payload Too Large",
+      });
 
       // Declared Content-Length over the limit
       const declared = await app.request(`${BASE_URL}/api/v1/keys`, {
@@ -311,11 +324,14 @@ describe("Control Plane request limits", () => {
       expect(oversizedSignUp.status).toBe(413);
 
       // A body of exactly the limit reaches the route
-      const atLimitUnauthenticated = await app.request(`${BASE_URL}/api/v1/keys`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: atLimit,
-      });
+      const atLimitUnauthenticated = await app.request(
+        `${BASE_URL}/api/v1/keys`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: atLimit,
+        },
+      );
       expect(atLimitUnauthenticated.status).toBe(401);
       const atLimitStreamed = await app.request(`${BASE_URL}/api/v1/keys`, {
         method: "POST",

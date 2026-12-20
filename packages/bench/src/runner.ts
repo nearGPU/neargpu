@@ -74,12 +74,16 @@ export async function runBenchmark(
   } else if (opts.suite === "local-polyglot") {
     const filtered =
       opts.instanceIds && opts.instanceIds.length > 0
-        ? LOCAL_POLYGLOT_TASKS.filter((t) => opts.instanceIds!.includes(t.instanceId))
+        ? LOCAL_POLYGLOT_TASKS.filter((t) =>
+            opts.instanceIds!.includes(t.instanceId),
+          )
         : LOCAL_POLYGLOT_TASKS;
     tasks = opts.limit !== undefined ? filtered.slice(0, opts.limit) : filtered;
   } else {
     if (!opts.datasetPath) {
-      throw new Error("--dataset <path.jsonl> is required when --suite swebench is selected");
+      throw new Error(
+        "--dataset <path.jsonl> is required when --suite swebench is selected",
+      );
     }
     tasks = await loadSweBenchDatasetFromFile(opts.datasetPath, {
       limit: opts.limit,
@@ -150,7 +154,11 @@ export async function runBenchmark(
     telemetry,
   });
 
-  const paths = await writeBenchmarkArtifacts(opts.outputDir, scorecard, predictions);
+  const paths = await writeBenchmarkArtifacts(
+    opts.outputDir,
+    scorecard,
+    predictions,
+  );
   return {
     scorecard,
     predictions,

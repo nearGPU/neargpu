@@ -5,8 +5,7 @@ import { spawn, type Subprocess } from "bun";
 import { runBenchmark } from "../packages/bench/src/index.ts";
 import { runNgpuCli } from "../packages/cli/src/index.ts";
 
-const MODEL_LOCAL_PATH =
-  ".data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
+const MODEL_LOCAL_PATH = ".data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 const MODEL_S3_URI =
   "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 const ADAPTED_MODEL_S3_URI =
@@ -129,7 +128,9 @@ async function main() {
     const seedExit = await seedProc.exited;
     assert(seedExit === 0, `seed-s3 exited with code ${seedExit}`);
 
-    console.log("==> [2/12] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...");
+    console.log(
+      "==> [2/12] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...",
+    );
     const cpProc = spawn({
       cmd: ["bun", "apps/control-plane/src/server.ts"],
       env: {
@@ -147,7 +148,9 @@ async function main() {
     children.push(cpProc);
     await waitForHttpOk(`${CONTROL_PLANE_URL}/health`);
 
-    console.log("==> [3/12] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
+    console.log(
+      "==> [3/12] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...",
+    );
     const gwProc = spawn({
       cmd: ["./target/debug/neargpu-gateway"],
       env: {
@@ -183,7 +186,10 @@ async function main() {
       "==> [4/12] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first & speculative topologies...",
     );
     const unauthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`);
-    assert(unauthRes.status === 401, `Expected 401 without key, got ${unauthRes.status}`);
+    assert(
+      unauthRes.status === 401,
+      `Expected 401 without key, got ${unauthRes.status}`,
+    );
 
     await execNgpuJson([
       "login",
@@ -218,7 +224,9 @@ async function main() {
       "--models",
       "qwen-coder,qwen-hybrid,qwen-ngram",
     ]);
-    console.log(`    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`);
+    console.log(
+      `    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`,
+    );
 
     // Verify `ngpu keys create -> revoke` immediately blocks gateway authentication
     const tempKey = await execNgpuJson<{ id: string; rawKey: string }>([
@@ -327,7 +335,9 @@ async function main() {
       unauthFleetRes.status === 401,
       `Expected 401 on /internal/fleet without x-cluster-token, got ${unauthFleetRes.status}`,
     );
-    const unauthTunnelRes = await fetch(`${GATEWAY_PUBLIC_URL}/internal/tunnel`);
+    const unauthTunnelRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/internal/tunnel`,
+    );
     assert(
       unauthTunnelRes.status === 401,
       `Expected 401 on /internal/tunnel without x-cluster-token, got ${unauthTunnelRes.status}`,
@@ -343,7 +353,9 @@ async function main() {
     );
     console.log("    Verified initial scale = 0 (zero active GPU workers).");
 
-    console.log("==> [5/12] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...");
+    console.log(
+      "==> [5/12] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...",
+    );
     const t0 = performance.now();
     const streamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -358,7 +370,8 @@ async function main() {
         messages: [
           {
             role: "system",
-            content: "You are a coding assistant. Always call tools when asked to inspect files.",
+            content:
+              "You are a coding assistant. Always call tools when asked to inspect files.",
           },
           {
             role: "user",
@@ -384,7 +397,10 @@ async function main() {
         tool_choice: "auto",
       }),
     });
-    assert(streamRes.ok, `Cold-start chat completion failed: ${streamRes.status}`);
+    assert(
+      streamRes.ok,
+      `Cold-start chat completion failed: ${streamRes.status}`,
+    );
     const rawSse = await streamRes.text();
     const coldTotalMs = Math.round(performance.now() - t0);
 
@@ -422,7 +438,10 @@ async function main() {
     console.log(
       `    Cold-start stream completed in ${coldTotalMs}ms (keepalive=${sawKeepalive}, tool=${assembledToolName}(${assembledToolArgs}))`,
     );
-    assert(sawKeepalive, "Expected SSE `: keepalive` comment during cold start");
+    assert(
+      sawKeepalive,
+      "Expected SSE `: keepalive` comment during cold start",
+    );
     assert(
       sawToolCall,
       `Expected structured tool call read_file(Cargo.toml), got tool=${assembledToolName} args=${assembledToolArgs} content=${assembledContent}`,
@@ -431,12 +450,17 @@ async function main() {
     const fleetWarm = await execNgpuJson<{
       workers: Array<{ workerId: string; providerInstanceId: string }>;
     }>(["fleet"]);
-    assert(fleetWarm.workers.length === 1, "Expected 1 warm worker after cold start");
+    assert(
+      fleetWarm.workers.length === 1,
+      "Expected 1 warm worker after cold start",
+    );
     console.log(
       `    Active Worker: ${fleetWarm.workers[0]!.workerId} (EC2 ${fleetWarm.workers[0]!.providerInstanceId})`,
     );
 
-    console.log("==> [6/12] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
+    console.log(
+      "==> [6/12] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...",
+    );
     const tWarm = performance.now();
     const warmRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -449,7 +473,10 @@ async function main() {
         stream: false,
         temperature: 0,
         messages: [
-          { role: "user", content: "Reply with the exact word READY and nothing else." },
+          {
+            role: "user",
+            content: "Reply with the exact word READY and nothing else.",
+          },
         ],
       }),
     });
@@ -462,7 +489,9 @@ async function main() {
       `    Warm response in ${warmMs}ms: "${warmJson.choices[0]?.message.content.trim()}"`,
     );
 
-    console.log("==> [7/12] Running real `opencode` CLI harness against private gateway...");
+    console.log(
+      "==> [7/12] Running real `opencode` CLI harness against private gateway...",
+    );
     const ocTmpHome = "/tmp/neargpu-opencode-home";
     const ocWorkdir = "/tmp/neargpu-opencode-work";
     await Bun.$`mkdir -p ${ocTmpHome} ${ocWorkdir}`.quiet();
@@ -505,7 +534,10 @@ async function main() {
     if (ocExit !== 0) {
       console.warn(`    OpenCode stderr: ${ocStderr}`);
     }
-    assert(ocExit === 0 && ocStdout.toUpperCase().includes("PONG"), "OpenCode CLI run failed");
+    assert(
+      ocExit === 0 && ocStdout.toUpperCase().includes("PONG"),
+      "OpenCode CLI run failed",
+    );
 
     console.log(
       "==> [8/12] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
@@ -630,7 +662,8 @@ async function main() {
           messages: [
             {
               role: "user",
-              content: "Reply with the exact word TUNNEL_READY and nothing else.",
+              content:
+                "Reply with the exact word TUNNEL_READY and nothing else.",
             },
           ],
         }),
@@ -642,7 +675,9 @@ async function main() {
     );
     const tunnelRawSse = await tunnelStreamRes.text();
     const tunnelText = collectSseTextContent(tunnelRawSse);
-    console.log(`    Standby WebSocket tunnel streamed response: "${tunnelText.trim()}"`);
+    console.log(
+      `    Standby WebSocket tunnel streamed response: "${tunnelText.trim()}"`,
+    );
     assert(
       tunnelText.toUpperCase().includes("TUNNEL_READY"),
       `Expected TUNNEL_READY over WebSocket tunnel, got "${tunnelText}"`,
@@ -749,7 +784,9 @@ async function main() {
       `    Waiting ${IDLE_TIMEOUT_SEC + 3}s for speculative standby StopEngine idle unload...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 3) * 1000);
-    const afterNgramIdle = await execNgpuJson<{ workers: unknown[] }>(["fleet"]);
+    const afterNgramIdle = await execNgpuJson<{ workers: unknown[] }>([
+      "fleet",
+    ]);
     assert(
       afterNgramIdle.workers.length === 0,
       `Expected 0 active workers after ngram idle unload, got ${afterNgramIdle.workers.length}`,
@@ -788,7 +825,8 @@ async function main() {
           messages: [
             {
               role: "user",
-              content: "Reply with the exact word FAILOVER_READY and nothing else.",
+              content:
+                "Reply with the exact word FAILOVER_READY and nothing else.",
             },
           ],
         }),

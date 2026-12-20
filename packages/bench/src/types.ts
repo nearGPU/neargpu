@@ -3,11 +3,7 @@ export type HarnessKind = "agent-loop" | "opencode" | "pi" | "fx";
 export type SuiteKind = "local-polyglot" | "swebench";
 
 export type FailureCategory =
-  | "empty_patch"
-  | "apply_failed"
-  | "test_failed"
-  | "timeout"
-  | "harness_error";
+  "empty_patch" | "apply_failed" | "test_failed" | "timeout" | "harness_error";
 
 export type TaskOutcomeStatus = "resolved" | FailureCategory;
 

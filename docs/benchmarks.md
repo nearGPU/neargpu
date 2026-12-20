@@ -113,6 +113,7 @@ bun run bench \
 ```
 
 When `--baseline` is provided, `@neargpu/bench` writes `comparison.json` and `comparison.md` containing:
+
 - `passed` (`candidatePassRatePct >= baselinePassRatePct - maxRegressionPct`)
 - `passRateDeltaPct`, `newlyResolved`, and `regressedInstances`
 - `ttftDeltaMs`, `coldStartDeltaMs`, `promptTokensDelta`, `completionTokensDelta`, and `totalTokensDelta`
@@ -121,21 +122,21 @@ When `--baseline` is provided, `@neargpu/bench` writes `comparison.json` and `co
 
 ## 5. CLI Options Reference
 
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `--suite` | `local-polyglot` | `local-polyglot` (built-in TS + Rust tasks) or `swebench` |
-| `--harness` | `agent-loop` | `agent-loop`, `opencode`, `pi`, or `fx` |
-| `--model` | `qwen-coder` | Target model ID registered on the Control Plane & Gateway |
-| `--gateway-url` | `http://127.0.0.1:8080` | Scale-to-zero Gateway base URL |
-| `--control-plane-url` | `http://127.0.0.1:3001` | Control Plane base URL (for scoped key provisioning & `/api/v1/usage`) |
-| `--dataset` | — | Path to SWE-bench `.jsonl` file (required when `--suite swebench`) |
-| `--limit` | all tasks | Maximum number of tasks to evaluate |
-| `--instance` | — | Comma-separated `instance_id` allowlist |
-| `--docker-eval` | `false` | Grade SWE-bench patches inside `docker run --rm --network none` containers |
-| `--repo-cache-dir` | — | Optional directory of pre-cloned git repositories (`<org>__<repo>`) for offline SWE-bench checkouts |
-| `--timeout-sec` | `180` | Per-task harness execution timeout in seconds |
-| `--max-turns` | `8` | Max tool-calling turns for `--harness agent-loop` |
-| `--baseline` | — | Baseline `scorecard.json` path for accuracy regression gating |
-| `--candidate` | — | Existing candidate `scorecard.json` path for offline gate evaluation |
-| `--max-regression-pct` | `0` | Maximum allowed `% Resolved` drop relative to `--baseline` |
-| `--out-dir` | `.data/bench/run-<ts>` | Output directory for `predictions.jsonl`, `scorecard.json`, `scorecard.md`, and optional `comparison.*` |
+| Flag                   | Default                 | Description                                                                                             |
+| :--------------------- | :---------------------- | :------------------------------------------------------------------------------------------------------ |
+| `--suite`              | `local-polyglot`        | `local-polyglot` (built-in TS + Rust tasks) or `swebench`                                               |
+| `--harness`            | `agent-loop`            | `agent-loop`, `opencode`, `pi`, or `fx`                                                                 |
+| `--model`              | `qwen-coder`            | Target model ID registered on the Control Plane & Gateway                                               |
+| `--gateway-url`        | `http://127.0.0.1:8080` | Scale-to-zero Gateway base URL                                                                          |
+| `--control-plane-url`  | `http://127.0.0.1:3001` | Control Plane base URL (for scoped key provisioning & `/api/v1/usage`)                                  |
+| `--dataset`            | —                       | Path to SWE-bench `.jsonl` file (required when `--suite swebench`)                                      |
+| `--limit`              | all tasks               | Maximum number of tasks to evaluate                                                                     |
+| `--instance`           | —                       | Comma-separated `instance_id` allowlist                                                                 |
+| `--docker-eval`        | `false`                 | Grade SWE-bench patches inside `docker run --rm --network none` containers                              |
+| `--repo-cache-dir`     | —                       | Optional directory of pre-cloned git repositories (`<org>__<repo>`) for offline SWE-bench checkouts     |
+| `--timeout-sec`        | `180`                   | Per-task harness execution timeout in seconds                                                           |
+| `--max-turns`          | `8`                     | Max tool-calling turns for `--harness agent-loop`                                                       |
+| `--baseline`           | —                       | Baseline `scorecard.json` path for accuracy regression gating                                           |
+| `--candidate`          | —                       | Existing candidate `scorecard.json` path for offline gate evaluation                                    |
+| `--max-regression-pct` | `0`                     | Maximum allowed `% Resolved` drop relative to `--baseline`                                              |
+| `--out-dir`            | `.data/bench/run-<ts>`  | Output directory for `predictions.jsonl`, `scorecard.json`, `scorecard.md`, and optional `comparison.*` |

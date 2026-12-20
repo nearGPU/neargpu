@@ -27,7 +27,9 @@ export interface ScorecardComparison {
   totalTokensDelta: number;
 }
 
-export async function loadScorecardFile(path: string): Promise<BenchmarkScorecard> {
+export async function loadScorecardFile(
+  path: string,
+): Promise<BenchmarkScorecard> {
   const raw = await readFile(path, "utf8");
   const parsed = JSON.parse(raw) as Partial<BenchmarkScorecard>;
   if (
@@ -63,7 +65,9 @@ export function compareScorecards(
   for (const baseRes of baseline.results) {
     const candRes = candidateById.get(baseRes.instanceId);
     const baseOk = baseRes.resolved || baseRes.status === "resolved";
-    const candOk = Boolean(candRes && (candRes.resolved || candRes.status === "resolved"));
+    const candOk = Boolean(
+      candRes && (candRes.resolved || candRes.status === "resolved"),
+    );
 
     if (baseOk && !candOk) {
       regressedInstances.push(baseRes.instanceId);
@@ -91,7 +95,8 @@ export function compareScorecards(
     newlyResolved,
     regressedInstances,
     ttftDeltaMs:
-      (candidate.telemetry.avgTtftMs ?? 0) - (baseline.telemetry.avgTtftMs ?? 0),
+      (candidate.telemetry.avgTtftMs ?? 0) -
+      (baseline.telemetry.avgTtftMs ?? 0),
     coldStartDeltaMs:
       (candidate.telemetry.maxColdStartMs ?? 0) -
       (baseline.telemetry.maxColdStartMs ?? 0),
@@ -162,6 +167,10 @@ export async function writeComparisonArtifacts(
     `${JSON.stringify(comparison, null, 2)}\n`,
     "utf8",
   );
-  await writeFile(comparisonMdPath, renderComparisonMarkdown(comparison), "utf8");
+  await writeFile(
+    comparisonMdPath,
+    renderComparisonMarkdown(comparison),
+    "utf8",
+  );
   return { comparisonJsonPath, comparisonMdPath };
 }

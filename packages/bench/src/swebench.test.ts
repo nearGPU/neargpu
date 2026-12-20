@@ -99,7 +99,9 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       expect(okRes.resolved).toBe(true);
       const loggedArgs = await readFile(argsLog, "utf8");
       expect(loggedArgs).toContain("--network\nnone");
-      expect(loggedArgs).toContain("sweb.eval.arm64.tokio-rs__tokio-101:latest");
+      expect(loggedArgs).toContain(
+        "sweb.eval.arm64.tokio-rs__tokio-101:latest",
+      );
 
       // 2. Patch application failure (exit 42)
       process.env.MOCK_DOCKER_MODE = "apply_fail";
@@ -248,7 +250,9 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       port: 0,
       hostname: "127.0.0.1",
       async fetch(req) {
-        expect(req.headers.get("authorization")).toBe("Bearer ngpu_sk_bench_scoped_99");
+        expect(req.headers.get("authorization")).toBe(
+          "Bearer ngpu_sk_bench_scoped_99",
+        );
         gwTurn += 1;
         if (gwTurn === 1) {
           const args = JSON.stringify({
@@ -274,13 +278,17 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
             })}\n\n`,
             "data: [DONE]\n\n",
           ].join("");
-          return new Response(sse, { headers: { "Content-Type": "text/event-stream" } });
+          return new Response(sse, {
+            headers: { "Content-Type": "text/event-stream" },
+          });
         }
         const sse = [
           `data: ${JSON.stringify({ choices: [{ delta: { content: "Fixed." } }] })}\n\n`,
           "data: [DONE]\n\n",
         ].join("");
-        return new Response(sse, { headers: { "Content-Type": "text/event-stream" } });
+        return new Response(sse, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
       },
     });
 
@@ -318,7 +326,9 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       };
       expect(pred.instance_id).toBe("sample__math-001");
       expect(pred.model_name_or_path).toBe("agent-loop/qwen-coder");
-      expect(pred.model_patch).toContain("+export const add = (a: number, b: number) => a + b;");
+      expect(pred.model_patch).toContain(
+        "+export const add = (a: number, b: number) => a + b;",
+      );
 
       const md = await readFile(output.scorecardMdPath, "utf8");
       expect(md).toContain("100.00%");

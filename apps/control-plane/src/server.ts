@@ -105,7 +105,9 @@ export async function seedDefaultLocalCatalog(
       instanceType: "g6e.xlarge",
       minReplicas: 0,
       maxReplicas: 2,
-      idleTimeoutSec: opts.idleTimeoutSec ?? Number(process.env.DEFAULT_IDLE_TIMEOUT_SEC ?? 600),
+      idleTimeoutSec:
+        opts.idleTimeoutSec ??
+        Number(process.env.DEFAULT_IDLE_TIMEOUT_SEC ?? 600),
       status: "scaled_to_zero",
     });
   }
@@ -154,8 +156,7 @@ export async function seedDefaultLocalCatalog(
 if (import.meta.main) {
   const port = Number(process.env.CONTROL_PLANE_PORT ?? 3001);
   const hostname = process.env.CONTROL_PLANE_HOST ?? "127.0.0.1";
-  const databaseUrl =
-    process.env.DATABASE_URL ?? "../../.data/pglite";
+  const databaseUrl = process.env.DATABASE_URL ?? "../../.data/pglite";
 
   const { db, pglite, kind } = createDatabase({ databaseUrl });
   await bootstrapSchema(db, pglite);
@@ -171,7 +172,8 @@ if (import.meta.main) {
         process.env.DEFAULT_MODEL_S3_URI ??
         "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
       bootstrapDevApiKey:
-        process.env.BOOTSTRAP_DEV_API_KEY ?? "ngpu_sk_local_dev_harness_key_0001",
+        process.env.BOOTSTRAP_DEV_API_KEY ??
+        "ngpu_sk_local_dev_harness_key_0001",
     });
   }
 

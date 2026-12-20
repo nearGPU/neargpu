@@ -409,12 +409,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
       };
       expect(createdKey.rawKey.startsWith("ngpu_sk_")).toBe(true);
 
-      const keyRevoke = await run([
-        "keys",
-        "revoke",
-        createdKey.id,
-        "--json",
-      ]);
+      const keyRevoke = await run(["keys", "revoke", createdKey.id, "--json"]);
       expect(keyRevoke.code).toBe(0);
       expect(JSON.parse(keyRevoke.out[0]!).revoked).toBe(true);
 
@@ -484,12 +479,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
         }),
       });
 
-      const usageRes = await run([
-        "usage",
-        "--model",
-        "qwen-cli",
-        "--json",
-      ]);
+      const usageRes = await run(["usage", "--model", "qwen-cli", "--json"]);
       expect(usageRes.code).toBe(0);
       const usageJson = JSON.parse(usageRes.out[0]!) as {
         events: number;
@@ -798,7 +788,11 @@ describe("@neargpu/cli (`ngpu`)", () => {
 
       await writeFile(baseScPath, JSON.stringify(makeSc("base", true)), "utf8");
       await writeFile(passScPath, JSON.stringify(makeSc("pass", true)), "utf8");
-      await writeFile(failScPath, JSON.stringify(makeSc("fail", false)), "utf8");
+      await writeFile(
+        failScPath,
+        JSON.stringify(makeSc("fail", false)),
+        "utf8",
+      );
 
       const gatePass = await run([
         "adapt",

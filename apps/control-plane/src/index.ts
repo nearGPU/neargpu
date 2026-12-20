@@ -13,7 +13,8 @@ async function initFluidComputeApp(): Promise<Hono> {
 
   if (
     pglite !== null ||
-    (typeof process !== "undefined" && process.env.AUTO_BOOTSTRAP_SCHEMA === "1")
+    (typeof process !== "undefined" &&
+      process.env.AUTO_BOOTSTRAP_SCHEMA === "1")
   ) {
     await bootstrapSchema(db, pglite);
   }

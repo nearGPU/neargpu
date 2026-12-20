@@ -60,7 +60,8 @@ export function buildGatewayContainerEnv(
     CONTROL_PLANE_URL: env.CONTROL_PLANE_URL,
     INTERNAL_CONTROL_SECRET: env.INTERNAL_CONTROL_SECRET,
     GATEWAY_PUBLIC_CONTROL_URL:
-      env.GATEWAY_PUBLIC_CONTROL_URL && env.GATEWAY_PUBLIC_CONTROL_URL.trim().length > 0
+      env.GATEWAY_PUBLIC_CONTROL_URL &&
+      env.GATEWAY_PUBLIC_CONTROL_URL.trim().length > 0
         ? env.GATEWAY_PUBLIC_CONTROL_URL.trim()
         : requestOrigin,
   };

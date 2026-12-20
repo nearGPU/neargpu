@@ -36,7 +36,9 @@ Options:
   --help                              Show this help message
 `.trim();
 
-export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<number> {
+export async function runBenchCli(
+  argv: string[] = Bun.argv.slice(2),
+): Promise<number> {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -79,7 +81,9 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
     }
     const baselineSc = await loadScorecardFile(values.baseline);
     const candidateSc = await loadScorecardFile(values.candidate);
-    const comp = compareScorecards(baselineSc, candidateSc, { maxRegressionPct });
+    const comp = compareScorecards(baselineSc, candidateSc, {
+      maxRegressionPct,
+    });
     if (values["out-dir"]) {
       await writeComparisonArtifacts(values["out-dir"], comp);
     }

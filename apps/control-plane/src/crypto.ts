@@ -32,7 +32,13 @@ async function deriveAesGcmKey(
 ): Promise<CryptoKey> {
   const raw = new TextEncoder().encode(secret);
   const hash = await crypto.subtle.digest("SHA-256", raw);
-  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, usage);
+  return crypto.subtle.importKey(
+    "raw",
+    hash,
+    { name: "AES-GCM" },
+    false,
+    usage,
+  );
 }
 
 /**

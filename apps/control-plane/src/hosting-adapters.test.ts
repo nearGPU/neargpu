@@ -6,7 +6,8 @@ import workerHandler, { type ControlPlaneWorkerEnv } from "./worker.ts";
 describe("Cloud Hosting Entrypoints (Vercel Fluid Compute & Cloudflare Workers)", () => {
   test("selects Neon HTTP adapter for postgresql:// URLs without opening network sockets at init", () => {
     const handle = createDatabase({
-      databaseUrl: "postgresql://user:pass@ep-cool-cloud-123456.eu-central-1.aws.neon.tech/neondb?sslmode=require",
+      databaseUrl:
+        "postgresql://user:pass@ep-cool-cloud-123456.eu-central-1.aws.neon.tech/neondb?sslmode=require",
     });
     expect(handle.kind).toBe("neon");
     expect(handle.pglite).toBeNull();
@@ -85,7 +86,8 @@ describe("Cloud Hosting Entrypoints (Vercel Fluid Compute & Cloudflare Workers)"
       if (savedEnv.INTERNAL_CONTROL_SECRET !== undefined)
         process.env.INTERNAL_CONTROL_SECRET = savedEnv.INTERNAL_CONTROL_SECRET;
       if (savedEnv.PROVIDER_CREDENTIALS_KEY !== undefined)
-        process.env.PROVIDER_CREDENTIALS_KEY = savedEnv.PROVIDER_CREDENTIALS_KEY;
+        process.env.PROVIDER_CREDENTIALS_KEY =
+          savedEnv.PROVIDER_CREDENTIALS_KEY;
     }
   });
 

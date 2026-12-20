@@ -75,7 +75,10 @@ describe("@neargpu/bench offline local-polyglot & harness adapters", () => {
         ].join("\n"),
         "utf8",
       );
-      const tsPatch = await captureUnifiedGitDiff(tsWs.workdir, tsWs.baseCommit);
+      const tsPatch = await captureUnifiedGitDiff(
+        tsWs.workdir,
+        tsWs.baseCommit,
+      );
       const tsGrade = await gradePolyglotPatch(tsTask, tsPatch, 25, 2);
       expect(tsGrade.status).toBe("resolved");
       expect(tsGrade.resolved).toBe(true);
@@ -120,7 +123,10 @@ describe("@neargpu/bench offline local-polyglot & harness adapters", () => {
         ].join("\n"),
         "utf8",
       );
-      const rsPatch = await captureUnifiedGitDiff(rsWs.workdir, rsWs.baseCommit);
+      const rsPatch = await captureUnifiedGitDiff(
+        rsWs.workdir,
+        rsWs.baseCommit,
+      );
       const rsGrade = await gradePolyglotPatch(rsTask, rsPatch, 40, 2);
       expect(rsGrade.status).toBe("resolved");
       expect(rsGrade.resolved).toBe(true);
@@ -180,7 +186,10 @@ describe("@neargpu/bench offline local-polyglot & harness adapters", () => {
                       {
                         index: 0,
                         id: "call_fix_1",
-                        function: { name: "write_file", arguments: toolArgs.slice(0, half) },
+                        function: {
+                          name: "write_file",
+                          arguments: toolArgs.slice(0, half),
+                        },
                       },
                     ],
                   },

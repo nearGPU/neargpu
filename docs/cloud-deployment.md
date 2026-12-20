@@ -19,6 +19,7 @@ DATABASE_URL="postgresql://..." bunx --cwd packages/db drizzle-kit push
 ```
 
 Generate three strong secrets (32+ random bytes each):
+
 ```bash
 openssl rand -base64 32  # -> BETTER_AUTH_SECRET
 openssl rand -base64 32  # -> PROVIDER_CREDENTIALS_KEY (encrypts cloud GPU API keys at rest)
@@ -52,6 +53,7 @@ Create a **read-only** R2 token for GPU workers — you will attach those read-o
 ## 3. Deploy the Control Plane (Pick One Hosting Adapter)
 
 ### Option A — Vercel Fluid Compute (`apps/control-plane/vercel.ts`)
+
 `apps/control-plane/src/index.ts` exports a zero-config Hono app backed by Neon HTTP PostgreSQL.
 
 1. Point a Vercel project's Root Directory to `apps/control-plane`.
@@ -65,6 +67,7 @@ Create a **read-only** R2 token for GPU workers — you will attach those read-o
 3. Deploy with `vercel deploy --prod`.
 
 ### Option B — Cloudflare Workers (`apps/control-plane/wrangler.jsonc`)
+
 `apps/control-plane/src/worker.ts` isolates all secrets and Neon connections per request from Worker `env` bindings.
 
 ```bash
@@ -77,11 +80,13 @@ wrangler deploy
 ```
 
 ### Option C — AWS ECS Fargate / App Runner / Self-Hosted Container
+
 Build and push the multi-stage Bun container from the repository root:
 
 ```bash
 docker build -f infra/containers/control-plane.Dockerfile -t ghcr.io/<org>/neargpu-control-plane:latest .
 ```
+
 Run with `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `INTERNAL_CONTROL_SECRET`, and `PROVIDER_CREDENTIALS_KEY` (listens on `0.0.0.0:3001` with `SEED_LOCAL_DEFAULTS=0`).
 
 ---
@@ -140,13 +145,13 @@ docker buildx build --platform linux/amd64 \
 
 Required Gateway environment variables across all options:
 
-| Variable | Example Value | Purpose |
-| :--- | :--- | :--- |
-| `CONTROL_PLANE_URL` | `https://cp.example.com` | Base URL of your deployed Control Plane |
-| `INTERNAL_CONTROL_SECRET` | `<matching secret>` | Authenticates Gateway → Control Plane internal calls & `worker_leases` sync |
-| `GATEWAY_PUBLIC_CONTROL_URL` | `https://gw.example.com` | Public HTTPS URL advertised to remote GPU workers for outbound registration |
-| `GATEWAY_CLUSTER_TOKEN` | `<32-byte secret>` | Required in `x-cluster-token` header on `/internal/*` and `/internal/tunnel` |
-| `WORKER_CONTAINER_IMAGE` | `ghcr.io/<org>/neargpu-worker-cuda:latest` | Container image booted on cloud GPU providers |
+| Variable                     | Example Value                              | Purpose                                                                      |
+| :--------------------------- | :----------------------------------------- | :--------------------------------------------------------------------------- |
+| `CONTROL_PLANE_URL`          | `https://cp.example.com`                   | Base URL of your deployed Control Plane                                      |
+| `INTERNAL_CONTROL_SECRET`    | `<matching secret>`                        | Authenticates Gateway → Control Plane internal calls & `worker_leases` sync  |
+| `GATEWAY_PUBLIC_CONTROL_URL` | `https://gw.example.com`                   | Public HTTPS URL advertised to remote GPU workers for outbound registration  |
+| `GATEWAY_CLUSTER_TOKEN`      | `<32-byte secret>`                         | Required in `x-cluster-token` header on `/internal/*` and `/internal/tunnel` |
+| `WORKER_CONTAINER_IMAGE`     | `ghcr.io/<org>/neargpu-worker-cuda:latest` | Container image booted on cloud GPU providers                                |
 
 ---
 
@@ -241,6 +246,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 Once baseline telemetry and `@neargpu/bench` scorecards are established, accelerate generation speed and adapt models to your codebase without sacrificing accuracy:
 
 1. **Zero-Draft (`ngram-mod`) or Draft-Model (`draft-simple` / `draft-eagle3`) Speculative Decoding:**
+
    ```bash
    # Zero extra VRAM: N-gram speculative decoding works well on repetitive code edits & diffs
    bun run ngpu models push \
@@ -253,9 +259,11 @@ Once baseline telemetry and `@neargpu/bench` scorecards are established, acceler
      --spec-ngram-max 48 \
      --spec-ngram-match 12
    ```
-   *(For draft-model decoding, upload a smaller compatible draft `.gguf` and pass `--spec-type draft-simple --spec-draft-s3-uri s3://inference-weights/Qwen3-0.6B-Q8_0.gguf --spec-draft-max 16`.)*
+
+   _(For draft-model decoding, upload a smaller compatible draft `.gguf` and pass `--spec-type draft-simple --spec-draft-s3-uri s3://inference-weights/Qwen3-0.6B-Q8_0.gguf --spec-draft-max 16`.)_
 
 2. **S3/R2-Backed LoRA Adapter Mounting (`--lora-scaled`):**
+
    ```bash
    bun run ngpu adapters push \
      --id org-repo-lora \

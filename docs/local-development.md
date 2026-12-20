@@ -35,10 +35,12 @@ bun run emulator:up
 ```
 
 On first boot, `aws/aws-emulator` writes ephemeral local TLS and SigV4 credentials into `.data/aws-emulator/9297/`:
+
 - `.data/aws-emulator/9297/ca.pem` — automatically trusted by `crates/provisioner`
 - `.data/aws-emulator/9297/emulator_credentials` — automatically loaded when `AWS_ENDPOINT_URL` targets `127.0.0.1` or `localhost`
 
 Check emulator health if needed:
+
 ```bash
 curl --cacert .data/aws-emulator/9297/ca.pem https://127.0.0.1:9297/__admin/health
 ```
@@ -58,7 +60,7 @@ curl -fL -C - \
   https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
 ```
 
-*(On a 64 GB Apple Silicon Mac, `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` `Q4_K_M` (~18.5 GB MoE) is an ideal daily-driver coding model.)*
+_(On a 64 GB Apple Silicon Mac, `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` `Q4_K_M` (~18.5 GB MoE) is an ideal daily-driver coding model.)_
 
 Seed the model into `aws/aws-emulator` S3 (`s3://inference-weights/...`):
 
@@ -76,15 +78,19 @@ AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
 ## 4. Run the Interactive Stack Locally (3 Terminals)
 
 ### Terminal 1 — Control Plane (`:3001`, PGlite on disk)
+
 ```bash
 bun run control-plane:start
 ```
+
 By default in local mode (`SEED_LOCAL_DEFAULTS` enabled), the Control Plane:
+
 - Persists PostgreSQL state in `.data/pglite`
 - Registers the `local-aws-emulator` provider (`https://127.0.0.1:9297`), `qwen-coder` model, and `dep-qwen-coder-local` deployment (`minReplicas: 0`, `idleTimeoutSec: 600`)
 - Seeds a ready-to-use local development harness key: **`ngpu_sk_local_dev_harness_key_0001`** (override via `BOOTSTRAP_DEV_API_KEY`)
 
 ### Terminal 2 — Rust Scale-to-Zero Gateway (`:8080` public, `:8081` internal)
+
 ```bash
 AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
 S3_ENDPOINT_URL=https://127.0.0.1:9297 \
@@ -94,6 +100,7 @@ GATEWAY_PUBLIC_CONTROL_URL=http://127.0.0.1:8080 \
 ```
 
 ### Terminal 3 — Local EC2 Reconciler (Bridges Emulated EC2 → Local Metal GPU)
+
 ```bash
 AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
 GATEWAY_CLUSTER_TOKEN=local-dev-cluster-token \
@@ -125,6 +132,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 ```
 
 What happens automatically:
+
 1. Gateway holds your SSE stream open, emitting `: keepalive` comment frames.
 2. `AwsEc2Provider` calls `ec2:RunInstances` on `aws/aws-emulator` (`:9297`) with a `#!/usr/bin/env bash` `cloud-init` payload.
 3. `neargpu-local-reconciler` detects the new EC2 instance, decodes `UserData`, and launches `neargpu-node-agent`.

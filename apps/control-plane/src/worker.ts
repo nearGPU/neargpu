@@ -1,8 +1,4 @@
-import {
-  type AppDatabase,
-  bootstrapSchema,
-  createDatabase,
-} from "@neargpu/db";
+import { type AppDatabase, bootstrapSchema, createDatabase } from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
 
@@ -53,10 +49,7 @@ async function resolveWorkerDatabase(
  * strictly from per-request Worker `env` bindings without touching `process.env`.
  */
 export default {
-  async fetch(
-    request: Request,
-    env: ControlPlaneWorkerEnv,
-  ): Promise<Response> {
+  async fetch(request: Request, env: ControlPlaneWorkerEnv): Promise<Response> {
     const { db } = await resolveWorkerDatabase(env);
     const baseURL = env.BETTER_AUTH_URL ?? new URL(request.url).origin;
     const auth = createAuth(db, {
