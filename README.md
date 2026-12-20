@@ -78,6 +78,12 @@ NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode
 | `bun run reconciler:start`         | Run the local EC2 → Metal reconciler (`crates/local-reconciler`)                                                                 |
 | `bun run e2e:offline`              | Execute the automated offline scale-to-zero & standby-tunnel failover E2E suite (`scripts/e2e-offline.ts`)                       |
 | `bun run bench`                    | Run `@neargpu/bench` (`--suite local-polyglot` or `--suite swebench`)                                                            |
-| `bun test`                         | Run TypeScript unit, CLI, and hosting-adapter tests                                                                              |
-| `bun run typecheck`                | Type-check all TypeScript workspaces (`tsc --noEmit`)                                                                            |
+| `bun test`                         | Run TypeScript unit, CLI, and hosting-adapter tests across every workspace                                                       |
+| `bun run typecheck`                | Type-check all TypeScript workspaces, `infra/cloudflare-gateway`, and `scripts/` (`bun check --no-script`)                       |
+| `bun run lint`                     | Lint the TypeScript with oxlint, failing on warnings                                                                             |
+| `bun run format`                   | Format TypeScript, Markdown, JSON, YAML, and TOML with `bun fmt` (`format:check` only checks)                                    |
+| `bun run check:rust`               | Run `cargo fmt --check`, `cargo clippy` with warnings as errors, `cargo test`, and `cargo deny check`                            |
+| `bun run check`                    | Run every local check: type check, format check, lint, `bun test`, then `check:rust`                                             |
 | `cargo test --workspace --offline` | Run all Rust workspace unit & integration tests offline                                                                          |
+
+`mise.toml` pins Bun 1.4.5 and `rust-toolchain.toml` pins Rust 1.100.1 with clippy and rustfmt (rustup installs it on the first `cargo` command in the repository). The formatting-only commits are listed in `.git-blame-ignore-revs`; `git config blame.ignoreRevsFile .git-blame-ignore-revs` hides them from `git blame`.
