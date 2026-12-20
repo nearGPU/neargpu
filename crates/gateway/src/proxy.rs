@@ -64,7 +64,10 @@ pub async fn handle_list_models(
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     };
 
-    let body: Value = resp.json().await.unwrap_or_else(|_| json!({ "models": [] }));
+    let body: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "models": [] }));
     let mut data = Vec::new();
     if let Some(arr) = body.get("models").and_then(|m| m.as_array()) {
         for m in arr {
@@ -152,7 +155,8 @@ async fn proxy_inference_request(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let prefix_hash = compute_prefix_hash(&payload);
-    let upstream_body = prepare_upstream_body(body_bytes, &mut payload, upstream_path, is_streaming);
+    let upstream_body =
+        prepare_upstream_body(body_bytes, &mut payload, upstream_path, is_streaming);
     let is_warm = state.coordinator.has_warm_worker(&model_id).await;
 
     // Streaming requests hitting a scaled-to-zero deployment immediately open an SSE stream
@@ -264,7 +268,11 @@ async fn proxy_inference_request(
     }
 
     // Warm streaming OR non-streaming request (cold or warm): acquire lease before sending response headers
-    let lease = match state.coordinator.acquire_worker(&model_id, prefix_hash).await {
+    let lease = match state
+        .coordinator
+        .acquire_worker(&model_id, prefix_hash)
+        .await
+    {
         Ok(l) => l,
         Err(err) => return json_error(StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
     };
@@ -292,10 +300,7 @@ async fn proxy_inference_request(
             let mut sse_observer = SseUsageObserver::new();
             while let Some(chunk_res) = byte_stream.next().await {
                 if let Ok(chunk) = chunk_res {
-                    sse_observer.observe_chunk(
-                        &chunk,
-                        request_start.elapsed().as_millis() as u64,
-                    );
+                    sse_observer.observe_chunk(&chunk, request_start.elapsed().as_millis() as u64);
                     if tx.send(Ok(chunk)).await.is_err() {
                         break;
                     }
@@ -455,7 +460,10 @@ pub fn prepare_upstream_body(
     let mut mutated = false;
     match root_obj.get_mut("stream_options") {
         None | Some(Value::Null) => {
-            root_obj.insert("stream_options".to_string(), json!({ "include_usage": true }));
+            root_obj.insert(
+                "stream_options".to_string(),
+                json!({ "include_usage": true }),
+            );
             mutated = true;
         }
         Some(Value::Object(opts)) if !opts.contains_key("include_usage") => {
@@ -536,7 +544,10 @@ impl SseUsageObserver {
         if let Some(pt) = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64) {
             self.prompt_tokens = pt as u32;
         }
-        if let Some(ct) = v.pointer("/usage/completion_tokens").and_then(Value::as_u64) {
+        if let Some(ct) = v
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+        {
             self.completion_tokens = ct as u32;
         }
 
@@ -890,7 +901,10 @@ mod tests {
             recorded.get("apiKeyId").and_then(Value::as_str),
             Some("key-stream-test")
         );
-        assert_eq!(recorded.get("promptTokens").and_then(Value::as_u64), Some(77));
+        assert_eq!(
+            recorded.get("promptTokens").and_then(Value::as_u64),
+            Some(77)
+        );
         assert_eq!(
             recorded.get("completionTokens").and_then(Value::as_u64),
             Some(12)

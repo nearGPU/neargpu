@@ -275,7 +275,10 @@ pub async fn run_standby_daemon(
         if let Err(err) = res {
             warn!(error = %err, backoff_sec = backoff_sec, "standby tunnel disconnected; reconnecting");
         } else {
-            info!(backoff_sec = backoff_sec, "standby tunnel closed; reconnecting");
+            info!(
+                backoff_sec = backoff_sec,
+                "standby tunnel closed; reconnecting"
+            );
         }
 
         tokio::select! {
@@ -299,10 +302,8 @@ async fn run_single_standby_session(
         .context("failed building WebSocket upgrade request")?;
     if let Some(ref tok) = cfg.cluster_token {
         if !tok.trim().is_empty() {
-            req.headers_mut().insert(
-                "x-cluster-token",
-                http::HeaderValue::from_str(tok.trim())?,
-            );
+            req.headers_mut()
+                .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
         }
     }
 
@@ -438,10 +439,8 @@ pub async fn run_ephemeral_worker_tunnel(
     let mut req = ws_url.as_str().into_client_request()?;
     if let Some(tok) = cluster_token {
         if !tok.trim().is_empty() {
-            req.headers_mut().insert(
-                "x-cluster-token",
-                http::HeaderValue::from_str(tok.trim())?,
-            );
+            req.headers_mut()
+                .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
         }
     }
 

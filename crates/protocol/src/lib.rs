@@ -275,10 +275,7 @@ pub enum NodeToGatewayFrame {
         model_id: String,
     },
     #[serde(rename_all = "camelCase")]
-    EngineError {
-        request_id: String,
-        message: String,
-    },
+    EngineError { request_id: String, message: String },
     #[serde(rename_all = "camelCase")]
     EngineStopped {
         request_id: String,

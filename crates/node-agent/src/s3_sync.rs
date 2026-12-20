@@ -3,9 +3,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use neargpu_protocol::ProviderRuntimeCredentials;
-use neargpu_provisioner::aws_client::{
-    AwsEndpointOptions, build_s3_client_with_credentials,
-};
+use neargpu_provisioner::aws_client::{AwsEndpointOptions, build_s3_client_with_credentials};
 use serde::{Deserialize, Serialize};
 use std::{
     io::SeekFrom,
@@ -118,7 +116,9 @@ pub async fn seed_file_to_s3_with_credentials(
     };
 
     let overflow_dir = if s3_shard_count < shard_count {
-        let dir = std::env::current_dir()?.join(".data/s3-overflow").join(&bucket);
+        let dir = std::env::current_dir()?
+            .join(".data/s3-overflow")
+            .join(&bucket);
         tokio::fs::create_dir_all(&dir).await?;
         Some(dir)
     } else {
@@ -291,9 +291,8 @@ pub async fn ensure_weights_from_s3(
                     .map_err(|e| anyhow!("S3 GetObject failed for {shard_key}: {e:?}"))?;
                 obj.body.collect().await?.into_bytes()
             } else {
-                let dir = ov_ref.ok_or_else(|| {
-                    anyhow!("manifest missing overflow_dir for shard {idx}")
-                })?;
+                let dir = ov_ref
+                    .ok_or_else(|| anyhow!("manifest missing overflow_dir for shard {idx}"))?;
                 let safe_shard = shard_key.replace('/', "__");
                 Bytes::from(tokio::fs::read(dir.join(safe_shard)).await?)
             };
@@ -379,8 +378,7 @@ mod tests {
 
     #[test]
     fn parses_valid_s3_uris_and_rejects_malformed_inputs() {
-        let (b, k) =
-            parse_s3_uri("s3://r2-weights/models/Qwen3-Coder-30B-Q4_K_M.gguf").unwrap();
+        let (b, k) = parse_s3_uri("s3://r2-weights/models/Qwen3-Coder-30B-Q4_K_M.gguf").unwrap();
         assert_eq!(b, "r2-weights");
         assert_eq!(k, "models/Qwen3-Coder-30B-Q4_K_M.gguf");
 

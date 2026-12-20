@@ -101,8 +101,7 @@ pub async fn sync_and_start_engine(
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -195,8 +194,8 @@ async fn main() -> Result<()> {
         .await;
     }
 
-    let bootstrap_raw = std::env::var("WORKER_BOOTSTRAP_JSON")
-        .context("missing WORKER_BOOTSTRAP_JSON env var")?;
+    let bootstrap_raw =
+        std::env::var("WORKER_BOOTSTRAP_JSON").context("missing WORKER_BOOTSTRAP_JSON env var")?;
     let bootstrap: WorkerBootstrapPayload =
         serde_json::from_str(&bootstrap_raw).context("invalid WORKER_BOOTSTRAP_JSON")?;
     let provider_instance_id = std::env::var("PROVIDER_INSTANCE_ID")

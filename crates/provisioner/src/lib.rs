@@ -77,15 +77,13 @@ pub async fn build_provider_from_record(
                 .unwrap_or_else(|| "https://compute.openstack.internal/v2.1".to_string()),
             resolve_api_key(record, "OS_AUTH_TOKEN"),
         ))),
-        ProviderKind::PrimeIntellect => {
-            Ok(Box::new(prime_intellect::PrimeIntellectProvider::new(
-                record
-                    .endpoint_url
-                    .clone()
-                    .unwrap_or_else(|| "https://api.primeintellect.ai/api/v1".to_string()),
-                resolve_api_key(record, "PRIME_INTELLECT_API_KEY"),
-            )))
-        }
+        ProviderKind::PrimeIntellect => Ok(Box::new(prime_intellect::PrimeIntellectProvider::new(
+            record
+                .endpoint_url
+                .clone()
+                .unwrap_or_else(|| "https://api.primeintellect.ai/api/v1".to_string()),
+            resolve_api_key(record, "PRIME_INTELLECT_API_KEY"),
+        ))),
         ProviderKind::Runpod => Ok(Box::new(runpod::RunPodProvider::new(
             record
                 .endpoint_url
@@ -238,7 +236,8 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let req_str = read_http_request(&mut stream).await;
             assert!(req_str.starts_with("DELETE /pods/pod_abc123 "));
-            let http_resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let http_resp =
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             stream.write_all(http_resp.as_bytes()).await.unwrap();
         });
 

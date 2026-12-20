@@ -102,20 +102,21 @@ impl TunnelSession {
                         if let Some(head_tx) = stream.head_tx {
                             let _ = head_tx.send((502, "application/json".to_string()));
                         }
-                        let _ = stream
-                            .body_tx
-                            .send(Err(io::Error::other(err_msg)))
-                            .await;
+                        let _ = stream.body_tx.send(Err(io::Error::other(err_msg))).await;
                     }
                 }
             }
-            NodeToGatewayFrame::StandbyHello { .. }
-            | NodeToGatewayFrame::EphemeralHello { .. } => {}
+            NodeToGatewayFrame::StandbyHello { .. } | NodeToGatewayFrame::EphemeralHello { .. } => {
+            }
         }
     }
 
     async fn disconnect_all(&self) {
-        let ctrl_keys: Vec<String> = self.pending_control.iter().map(|e| e.key().clone()).collect();
+        let ctrl_keys: Vec<String> = self
+            .pending_control
+            .iter()
+            .map(|e| e.key().clone())
+            .collect();
         for k in ctrl_keys {
             if let Some((_, tx)) = self.pending_control.remove(&k) {
                 let _ = tx.send(Err("tunnel disconnected".to_string()));
@@ -172,8 +173,11 @@ impl TunnelRegistry {
     }
 
     pub async fn standby_snapshot(&self) -> Vec<StandbyNodeSnapshot> {
-        let records: Vec<Arc<StandbyNodeRecord>> =
-            self.standby_nodes.iter().map(|e| e.value().clone()).collect();
+        let records: Vec<Arc<StandbyNodeRecord>> = self
+            .standby_nodes
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
         let mut out = Vec::with_capacity(records.len());
         for rec in records {
             let active = rec.active_worker_id.lock().await.clone();
@@ -193,8 +197,11 @@ impl TunnelRegistry {
         vram_required_mb: u32,
         bootstrap: WorkerBootstrapPayload,
     ) -> Result<Option<(String, String)>> {
-        let candidates: Vec<Arc<StandbyNodeRecord>> =
-            self.standby_nodes.iter().map(|e| e.value().clone()).collect();
+        let candidates: Vec<Arc<StandbyNodeRecord>> = self
+            .standby_nodes
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
 
         let mut chosen: Option<(Arc<StandbyNodeRecord>, String)> = None;
         for node in candidates {
@@ -239,12 +246,18 @@ impl TunnelRegistry {
             }
             Ok(Ok(Err(engine_err))) => {
                 *node.active_worker_id.lock().await = None;
-                Err(anyhow!("standby node '{}' failed booting engine: {engine_err}", node.node_id))
+                Err(anyhow!(
+                    "standby node '{}' failed booting engine: {engine_err}",
+                    node.node_id
+                ))
             }
             Ok(Err(_)) | Err(_) => {
                 node.session.pending_control.remove(&request_id);
                 *node.active_worker_id.lock().await = None;
-                Err(anyhow!("timed out waiting for standby node '{}' engine readiness", node.node_id))
+                Err(anyhow!(
+                    "timed out waiting for standby node '{}' engine readiness",
+                    node.node_id
+                ))
             }
         }
     }
@@ -354,13 +367,15 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
     // Wait for initial Hello frame (`StandbyHello` or `EphemeralHello`)
     let hello_frame = loop {
         match tokio::time::timeout(Duration::from_secs(15), ws_stream.next()).await {
-            Ok(Some(Ok(Message::Text(txt)))) => match serde_json::from_str::<NodeToGatewayFrame>(&txt) {
-                Ok(frame) => break frame,
-                Err(err) => {
-                    warn!(error = %err, "invalid tunnel hello frame");
-                    return;
+            Ok(Some(Ok(Message::Text(txt)))) => {
+                match serde_json::from_str::<NodeToGatewayFrame>(&txt) {
+                    Ok(frame) => break frame,
+                    Err(err) => {
+                        warn!(error = %err, "invalid tunnel hello frame");
+                        return;
+                    }
                 }
-            },
+            }
             Ok(Some(Ok(Message::Ping(p)))) => {
                 if ws_sink.send(Message::Pong(p)).await.is_err() {
                     return;

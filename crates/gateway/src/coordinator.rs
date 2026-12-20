@@ -177,7 +177,11 @@ impl ScaleToZeroCoordinator {
     }
 
     #[cfg(test)]
-    pub fn seed_pending_join_for_test(&self, join_token: String, bootstrap: WorkerBootstrapPayload) {
+    pub fn seed_pending_join_for_test(
+        &self,
+        join_token: String,
+        bootstrap: WorkerBootstrapPayload,
+    ) {
         self.pending_joins.insert(
             join_token,
             PendingJoin {
@@ -306,7 +310,8 @@ impl ScaleToZeroCoordinator {
                 || lease.inference_base_url.starts_with("https://");
 
             let is_healthy = if is_direct_http {
-                let health_url = format!("{}/health", lease.inference_base_url.trim_end_matches('/'));
+                let health_url =
+                    format!("{}/health", lease.inference_base_url.trim_end_matches('/'));
                 match self
                     .http
                     .get(&health_url)
@@ -323,16 +328,14 @@ impl ScaleToZeroCoordinator {
 
             if is_healthy {
                 if let Some(provider_record) = lease.provider.clone() {
-                    let (max_replicas, max_concurrent) = match self
-                        .fetch_deployment_topology(&lease.model_id)
-                        .await
-                    {
-                        Ok(topo) => (
-                            topo.deployment.max_replicas.max(1) as usize,
-                            topo.deployment.max_concurrent_per_worker.max(1) as usize,
-                        ),
-                        Err(_) => (1, 4),
-                    };
+                    let (max_replicas, max_concurrent) =
+                        match self.fetch_deployment_topology(&lease.model_id).await {
+                            Ok(topo) => (
+                                topo.deployment.max_replicas.max(1) as usize,
+                                topo.deployment.max_concurrent_per_worker.max(1) as usize,
+                            ),
+                            Err(_) => (1, 4),
+                        };
 
                     let idle_override = std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")
                         .ok()
@@ -510,7 +513,9 @@ impl ScaleToZeroCoordinator {
             if !guard.workers.is_empty() {
                 // 1. Prefer sticky prefix-matched worker if it has available concurrency capacity.
                 let preferred_idx = (prefix_hash as usize) % guard.workers.len();
-                if guard.workers[preferred_idx].in_flight.load(Ordering::SeqCst)
+                if guard.workers[preferred_idx]
+                    .in_flight
+                    .load(Ordering::SeqCst)
                     < guard.workers[preferred_idx].max_concurrent
                 {
                     let chosen = Arc::clone(&guard.workers[preferred_idx]);
@@ -630,7 +635,10 @@ impl ScaleToZeroCoordinator {
         }
     }
 
-    async fn fetch_deployment_topology(&self, model_id: &str) -> Result<ResolvedDeploymentTopology> {
+    async fn fetch_deployment_topology(
+        &self,
+        model_id: &str,
+    ) -> Result<ResolvedDeploymentTopology> {
         self.http
             .get(format!(
                 "{}/internal/deployments/{}",

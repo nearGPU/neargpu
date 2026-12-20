@@ -252,7 +252,13 @@ pub async fn execute_adaptation_job(
         .as_deref()
         .unwrap_or("adapt")
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect::<String>();
     let work_dir = opts
         .cache_dir
@@ -268,7 +274,9 @@ pub async fn execute_adaptation_job(
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("imatrix-quantize job requires non-empty targetQuant"))?;
+                    .ok_or_else(|| {
+                        anyhow!("imatrix-quantize job requires non-empty targetQuant")
+                    })?;
 
                 let imatrix_path = work_dir.join("imatrix.gguf");
                 let imatrix_args = build_imatrix_args(

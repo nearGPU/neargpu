@@ -44,8 +44,8 @@ pub async fn build_aws_sdk_config_with_credentials(
             }
         });
 
-    let mut loader = aws_config::defaults(BehaviorVersion::latest())
-        .region(Region::new(opts.region.clone()));
+    let mut loader =
+        aws_config::defaults(BehaviorVersion::latest()).region(Region::new(opts.region.clone()));
 
     if let Some(ref endpoint) = opts.endpoint_url {
         loader = loader.endpoint_url(endpoint.clone());
@@ -55,8 +55,7 @@ pub async fn build_aws_sdk_config_with_credentials(
         if Path::new(pem_file).exists() {
             let pem_bytes = std::fs::read(pem_file)
                 .with_context(|| format!("failed reading AWS CA bundle at {pem_file}"))?;
-            let trust_store =
-                tls::TrustStore::default().with_pem_certificate(pem_bytes.as_slice());
+            let trust_store = tls::TrustStore::default().with_pem_certificate(pem_bytes.as_slice());
             let tls_ctx = tls::TlsContext::builder()
                 .with_trust_store(trust_store)
                 .build()
@@ -70,27 +69,28 @@ pub async fn build_aws_sdk_config_with_credentials(
     }
 
     // 1. Prefer explicit decrypted per-provider AWS/S3 credentials if supplied
-    let explicit_aws = runtime_creds.and_then(|rc| {
-        match (&rc.aws_access_key_id, &rc.aws_secret_access_key) {
-            (Some(k), Some(s)) => Some(Credentials::new(
-                k.clone(),
-                s.clone(),
-                rc.aws_session_token.clone(),
-                None,
-                "provider-runtime-aws",
-            )),
-            _ => match (&rc.s3_access_key_id, &rc.s3_secret_access_key) {
+    let explicit_aws =
+        runtime_creds.and_then(
+            |rc| match (&rc.aws_access_key_id, &rc.aws_secret_access_key) {
                 (Some(k), Some(s)) => Some(Credentials::new(
                     k.clone(),
                     s.clone(),
+                    rc.aws_session_token.clone(),
                     None,
-                    None,
-                    "provider-runtime-s3",
+                    "provider-runtime-aws",
                 )),
-                _ => None,
+                _ => match (&rc.s3_access_key_id, &rc.s3_secret_access_key) {
+                    (Some(k), Some(s)) => Some(Credentials::new(
+                        k.clone(),
+                        s.clone(),
+                        None,
+                        None,
+                        "provider-runtime-s3",
+                    )),
+                    _ => None,
+                },
             },
-        }
-    });
+        );
 
     if let Some(creds) = explicit_aws {
         loader = loader.credentials_provider(creds);

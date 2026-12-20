@@ -13,9 +13,7 @@ use axum::{
     routing::{get, post},
 };
 use coordinator::ScaleToZeroCoordinator;
-use neargpu_protocol::{
-    NodeHeartbeatRequest, NodeRegistrationRequest, NodeRegistrationResponse,
-};
+use neargpu_protocol::{NodeHeartbeatRequest, NodeRegistrationRequest, NodeRegistrationResponse};
 use proxy::{
     PublicGatewayState, handle_anthropic_count_tokens, handle_anthropic_messages,
     handle_chat_completions, handle_list_models,
@@ -116,8 +114,7 @@ pub fn build_worker_control_router(coordinator: Arc<ScaleToZeroCoordinator>) -> 
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
@@ -125,8 +122,8 @@ async fn main() -> Result<()> {
         std::env::var("GATEWAY_PUBLIC_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".to_string());
     let internal_addr =
         std::env::var("GATEWAY_INTERNAL_ADDR").unwrap_or_else(|_| "127.0.0.1:8081".to_string());
-    let control_plane_url = std::env::var("CONTROL_PLANE_URL")
-        .unwrap_or_else(|_| "http://127.0.0.1:3001".to_string());
+    let control_plane_url =
+        std::env::var("CONTROL_PLANE_URL").unwrap_or_else(|_| "http://127.0.0.1:3001".to_string());
     let internal_secret = std::env::var("INTERNAL_CONTROL_SECRET")
         .unwrap_or_else(|_| "dev-internal-gateway-secret".to_string());
     let cluster_token = std::env::var("GATEWAY_CLUSTER_TOKEN").ok();
@@ -472,12 +469,13 @@ mod tests {
                                 worker_id,
                                 bootstrap,
                             } => {
-                                let ready = serde_json::to_string(&NodeToGatewayFrame::EngineReady {
-                                    request_id,
-                                    worker_id,
-                                    model_id: bootstrap.model_id,
-                                })
-                                .unwrap();
+                                let ready =
+                                    serde_json::to_string(&NodeToGatewayFrame::EngineReady {
+                                        request_id,
+                                        worker_id,
+                                        model_id: bootstrap.model_id,
+                                    })
+                                    .unwrap();
                                 ws_sink.send(Message::Text(ready.into())).await.unwrap();
                             }
                             GatewayToNodeFrame::HttpRequest { stream_id, .. } => {
@@ -947,7 +945,10 @@ mod tests {
 
         // Request #1 wakes local standby Mac without spawning any new cloud pod!
         let lease_1 = coord.acquire_worker("qwen-scale", 100).await.unwrap();
-        assert_eq!(lease_1.worker.provider_record.kind, ProviderKind::RemoteNode);
+        assert_eq!(
+            lease_1.worker.provider_record.kind,
+            ProviderKind::RemoteNode
+        );
         assert!(lease_1.worker.inference_base_url.starts_with("tunnel://"));
         assert_eq!(spawned_pods.load(Ordering::SeqCst), 1); // unchanged from Phase A
 

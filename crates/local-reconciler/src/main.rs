@@ -21,13 +21,12 @@ use tracing::{info, warn};
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
-    let endpoint_url = std::env::var("AWS_ENDPOINT_URL")
-        .unwrap_or_else(|_| "https://127.0.0.1:9297".to_string());
+    let endpoint_url =
+        std::env::var("AWS_ENDPOINT_URL").unwrap_or_else(|_| "https://127.0.0.1:9297".to_string());
     let region = std::env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".to_string());
     let node_agent_bin = PathBuf::from(
         std::env::var("NODE_AGENT_BIN")

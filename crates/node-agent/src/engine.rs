@@ -301,9 +301,7 @@ mod tests {
     use neargpu_protocol::SpeculativeDecodingConfig;
 
     fn to_strings(args: Vec<OsString>) -> Vec<String> {
-        args.into_iter()
-            .map(|a| a.into_string().unwrap())
-            .collect()
+        args.into_iter().map(|a| a.into_string().unwrap()).collect()
     }
 
     #[test]
@@ -339,9 +337,18 @@ mod tests {
         );
 
         assert!(args.windows(2).any(|w| w == ["--spec-type", "ngram-mod"]));
-        assert!(args.windows(2).any(|w| w == ["--spec-ngram-mod-n-min", "16"]));
-        assert!(args.windows(2).any(|w| w == ["--spec-ngram-mod-n-max", "48"]));
-        assert!(args.windows(2).any(|w| w == ["--spec-ngram-mod-n-match", "12"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--spec-ngram-mod-n-min", "16"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--spec-ngram-mod-n-max", "48"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--spec-ngram-mod-n-match", "12"])
+        );
         assert!(args.windows(2).any(|w| {
             w == [
                 "--lora-scaled",
@@ -390,7 +397,10 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(args.windows(2).any(|w| w == ["--spec-type", "draft-eagle3"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--spec-type", "draft-eagle3"])
+        );
         assert!(
             args.windows(2)
                 .any(|w| w == ["--spec-draft-model", "/cache/draft.gguf"])

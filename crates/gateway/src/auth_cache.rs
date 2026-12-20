@@ -57,7 +57,9 @@ impl AuthVerifier {
 
     pub fn extract_token(headers: &HeaderMap) -> Option<String> {
         if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
-            if let Some(tok) = auth.strip_prefix("Bearer ").or_else(|| auth.strip_prefix("bearer "))
+            if let Some(tok) = auth
+                .strip_prefix("Bearer ")
+                .or_else(|| auth.strip_prefix("bearer "))
             {
                 let trimmed = tok.trim();
                 if !trimmed.is_empty() {
