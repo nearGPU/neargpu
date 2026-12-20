@@ -308,7 +308,7 @@ pub enum GatewayToNodeFrame {
     SpawnEngine {
         request_id: String,
         worker_id: String,
-        bootstrap: WorkerBootstrapPayload,
+        bootstrap: Box<WorkerBootstrapPayload>,
     },
     #[serde(rename_all = "camelCase")]
     StopEngine {

@@ -228,7 +228,7 @@ impl TunnelRegistry {
         if let Err(err) = node.session.send_frame(GatewayToNodeFrame::SpawnEngine {
             request_id: request_id.clone(),
             worker_id: worker_id.clone(),
-            bootstrap,
+            bootstrap: Box::new(bootstrap),
         }) {
             node.session.pending_control.remove(&request_id);
             *node.active_worker_id.lock().await = None;
