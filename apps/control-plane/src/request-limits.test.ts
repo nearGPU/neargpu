@@ -132,7 +132,7 @@ const deploymentBody = (id: string, extra: Record<string, unknown>) => ({
 describe("Control Plane request limits", () => {
   test("rejects an oversized array in each capped field with a single size issue", async () => {
     await withSignedInApp(async ({ postJson }) => {
-      const oversized = new Array<number>(OVERSIZED_LENGTH).fill(0);
+      const oversized = Array.from({ length: OVERSIZED_LENGTH }, () => 0);
 
       await expectSingleSizeIssue(
         await postJson("/api/v1/keys", {
