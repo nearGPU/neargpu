@@ -3,6 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "packageManager": "bun@1.4.5",
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -22,7 +23,7 @@
   },
   "devDependencies": {
     "@socketsecurity/bun-security-scanner": "^1.0.0",
-    "@types/bun": "latest",
+    "@types/bun": "1.4.5",
     "typescript": "^5.8.0"
   }
 }
