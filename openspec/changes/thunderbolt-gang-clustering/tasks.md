@@ -18,7 +18,7 @@
 
 ## 5. Offline End-to-End Two-Node Gang Pooling, Failover & Atomic Scale-to-Zero Verification
 
-- [ ] 5.1 Extend `scripts/e2e-offline.ts` to join two `32 GB` standby nodes (`64 GB` combined) advertising `--peer-addr 127.0.0.1`, wake a `48 GB`-VRAM `"mlx"` `gang://` deployment across Rank `0` and Rank `1`, stream `/v1/chat/completions` through Rank `0`, verify atomic two-rank idle unload, and verify follower disconnect fencing + automatic cloud failover to `local-aws-emulator`, verifying `bun run check` and `bun run e2e:offline` pass
+- [x] 5.1 Extend `scripts/e2e-offline.ts` to join two `32 GB` standby nodes (`64 GB` combined) advertising `--peer-addr 127.0.0.1`, wake a `48 GB`-VRAM `"mlx"` `gang://` deployment across Rank `0` and Rank `1`, stream `/v1/chat/completions` through Rank `0`, verify atomic two-rank idle unload, and verify follower disconnect fencing + automatic cloud failover to `local-aws-emulator`, verifying `bun run check` and `bun run e2e:offline` pass
 
 ## Workflow follow-up
 
