@@ -54,7 +54,7 @@ The worker loads weights only from S3-compatible storage. There is no way to poi
 
 These change what other people or other machines can reach, cost money, or are slow to undo, so confirm first unless the user already asked for exactly that:
 
-- Binding the Gateway or Control Plane to a network address.
+- Binding the Gateway or Control Plane to a network address, or turning on a sharing service such as Remote Login.
 - Registering a cloud provider or creating a deployment that can start paid GPUs.
 - Uploading weights to a real S3 or R2 bucket.
 - Revoking keys or deleting accounts, models, or anything under `.data/`.

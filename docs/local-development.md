@@ -388,6 +388,20 @@ Everything above listens on localhost. Before you bind the Gateway to the networ
 
 Clients then use `http://<this-mac>:8080/v1` with their key (see [`docs/harnesses.md`](./harnesses.md)). This is plain HTTP, so the key and prompts cross the network unencrypted: use it on a trusted network only, or put the Gateway behind TLS as in [`docs/cloud-deployment.md`](./cloud-deployment.md). This layout was verified with the seeded local catalog present on first start.
 
+### Or forward the Gateway over SSH
+
+If the client can open an SSH session to this Mac, you do not need to bind the Gateway to the network. Leave it on `127.0.0.1` (skip step 4) and run this on the client:
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 <user>@<this-mac>
+```
+
+The client then uses `http://127.0.0.1:8080/v1`, and the key and prompts travel inside the SSH session. A health check and a streamed chat request were verified through such a forward.
+
+- **Remote Login must be on** on this Mac (System Settings → General → Sharing → Remote Login). It gives every allowed user a shell here, which is far more than an API key grants, so restrict it to specific users and prefer this for your own machines.
+- **Steps 1 to 3 still apply.** Anyone who can open the forward reaches the same listener a LAN client would.
+- **The forward ends when the SSH session does.** Requests fail with connection refused until it is restarted.
+
 ---
 
 ## Troubleshooting
