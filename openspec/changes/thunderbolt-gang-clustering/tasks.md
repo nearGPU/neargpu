@@ -10,7 +10,7 @@
 
 ## 3. Worker Runtime Interconnect Flags, `MlxBackend` (`jaccl`/`ring`) & `MistralRsBackend` `RING_CONFIG`
 
-- [ ] 3.1 Add `--peer-addr` and `--rdma-device` flags to `neargpu-node-agent standby`, implement `MlxBackend` (`jaccl` RDMA device-mesh and TCP `ring` hostfile generation, `MLX_*` / `JACCL_*` env setup, Rank `0` HTTP vs follower headless collective lifecycle, and built-in native TCP ring collective worker for offline multi-rank execution) plus multi-rank `RING_CONFIG` / `MISTRALRS_NO_NCCL=1` injection on `MistralRsBackend` in `crates/node-agent` (`src/main.rs`, `src/tunnel.rs`, `src/engine.rs`), and add Rust unit and integration tests covering hostfile/`RING_CONFIG` generation and two-rank TCP ring startup/teardown, verifying `bun run check` passes
+- [x] 3.1 Add `--peer-addr` and `--rdma-device` flags to `neargpu-node-agent standby`, implement `MlxBackend` (`jaccl` RDMA device-mesh and TCP `ring` hostfile generation, `MLX_*` / `JACCL_*` env setup, Rank `0` HTTP vs follower headless collective lifecycle, and built-in native TCP ring collective worker for offline multi-rank execution) plus multi-rank `RING_CONFIG` / `MISTRALRS_NO_NCCL=1` injection on `MistralRsBackend` in `crates/node-agent` (`src/main.rs`, `src/tunnel.rs`, `src/engine.rs`), and add Rust unit and integration tests covering hostfile/`RING_CONFIG` generation and two-rank TCP ring startup/teardown, verifying `bun run check` passes
 
 ## 4. `ngpu` CLI Interconnect Flags & Multi-Mac Thunderbolt Documentation
 

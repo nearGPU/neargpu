@@ -4,7 +4,7 @@ mod s3_sync;
 pub mod tunnel;
 
 use anyhow::{Context, Result, anyhow};
-use engine::build_engine_backend;
+use engine::{GangRingWorkerSpec, build_engine_backend, run_gang_ring_worker};
 use jobs::{AdaptationRuntimeOptions, execute_adaptation_job, load_job_spec_from_arg};
 use neargpu_protocol::{
     NodeHeartbeatRequest, NodeRegistrationRequest, ProviderRuntimeCredentials,
@@ -93,8 +93,53 @@ pub async fn sync_and_start_engine(
             &bootstrap.engine_config,
             draft_weights_path.as_deref(),
             &lora_mounts,
+            bootstrap.gang.as_ref(),
+            cache_dir,
         )
         .await
+}
+
+pub fn parse_standby_cli_args(
+    args: &[String],
+    mut cfg: StandbyTunnelConfig,
+) -> Result<StandbyTunnelConfig> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--gateway-url" if i + 1 < args.len() => {
+                cfg.gateway_url = args[i + 1].clone();
+                i += 2;
+            }
+            "--cluster-token" if i + 1 < args.len() => {
+                cfg.cluster_token = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--node-id" if i + 1 < args.len() => {
+                cfg.node_id = args[i + 1].clone();
+                i += 2;
+            }
+            "--vram-mb" if i + 1 < args.len() => {
+                cfg.vram_mb = args[i + 1].parse().context("invalid --vram-mb integer")?;
+                i += 2;
+            }
+            "--peer-addr" if i + 1 < args.len() => {
+                let val = args[i + 1].trim().to_string();
+                cfg.peer_addr = if val.is_empty() { None } else { Some(val) };
+                i += 2;
+            }
+            "--rdma-device" if i + 1 < args.len() => {
+                let val = args[i + 1].trim().to_string();
+                cfg.rdma_device = if val.is_empty() { None } else { Some(val) };
+                i += 2;
+            }
+            "--once" => {
+                cfg.connect_once = true;
+                i += 1;
+            }
+            other => return Err(anyhow!("unknown standby flag '{other}'")),
+        }
+    }
+    Ok(cfg)
 }
 
 #[tokio::main]
@@ -136,62 +181,58 @@ async fn main() -> Result<()> {
         return execute_adaptation_job(&spec, &opts).await;
     }
 
+    if args.get(1).map(|s| s.as_str()) == Some("gang-ring-worker") {
+        let spec_path = args
+            .get(2)
+            .ok_or_else(|| anyhow!("usage: neargpu-node-agent gang-ring-worker <spec.json>"))?;
+        let raw = tokio::fs::read(spec_path)
+            .await
+            .with_context(|| format!("failed reading gang-ring-worker spec '{spec_path}'"))?;
+        let spec: GangRingWorkerSpec =
+            serde_json::from_slice(&raw).context("invalid gang-ring-worker spec JSON")?;
+        return run_gang_ring_worker(&spec).await;
+    }
+
     if args.get(1).map(|s| s.as_str()) == Some("standby") {
-        let mut gateway_url = std::env::var("GATEWAY_CONTROL_URL")
+        let gateway_url = std::env::var("GATEWAY_CONTROL_URL")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-        let mut cluster_token = std::env::var("GATEWAY_CLUSTER_TOKEN").ok();
-        let mut node_id = std::env::var("NODE_ID")
+        let cluster_token = std::env::var("GATEWAY_CLUSTER_TOKEN").ok();
+        let default_node_id = std::env::var("NODE_ID")
             .unwrap_or_else(|_| format!("standby-{}", &Uuid::new_v4().to_string()[..8]));
-        let mut vram_mb = std::env::var("NODE_VRAM_MB")
+        let vram_mb = std::env::var("NODE_VRAM_MB")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(32768);
-        let mut connect_once = std::env::var("STANDBY_CONNECT_ONCE").as_deref() == Ok("1");
+        let peer_addr = std::env::var("NODE_PEER_ADDR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let rdma_device = std::env::var("NODE_RDMA_DEVICE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let connect_once = std::env::var("STANDBY_CONNECT_ONCE").as_deref() == Ok("1");
 
-        let mut i = 2;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--gateway-url" if i + 1 < args.len() => {
-                    gateway_url = args[i + 1].clone();
-                    i += 2;
-                }
-                "--cluster-token" if i + 1 < args.len() => {
-                    cluster_token = Some(args[i + 1].clone());
-                    i += 2;
-                }
-                "--node-id" if i + 1 < args.len() => {
-                    node_id = args[i + 1].clone();
-                    i += 2;
-                }
-                "--vram-mb" if i + 1 < args.len() => {
-                    vram_mb = args[i + 1].parse().context("invalid --vram-mb integer")?;
-                    i += 2;
-                }
-                "--once" => {
-                    connect_once = true;
-                    i += 1;
-                }
-                other => return Err(anyhow!("unknown standby flag '{other}'")),
-            }
-        }
+        let mut cfg = parse_standby_cli_args(
+            &args[2..],
+            StandbyTunnelConfig {
+                gateway_url,
+                cluster_token,
+                node_id: default_node_id,
+                hostname: String::new(),
+                vram_mb,
+                peer_addr,
+                rdma_device,
+                connect_once,
+            },
+        )?;
+        cfg.hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| cfg.node_id.clone());
 
-        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| node_id.clone());
         let cache_dir = PathBuf::from(
             std::env::var("WORKER_CACHE_DIR").unwrap_or_else(|_| ".data/worker-cache".to_string()),
         );
         let spawner = Arc::new(RealS3EngineSpawner { cache_dir });
-        return run_standby_daemon(
-            StandbyTunnelConfig {
-                gateway_url,
-                cluster_token,
-                node_id,
-                hostname,
-                vram_mb,
-                connect_once,
-            },
-            spawner,
-        )
-        .await;
+        return run_standby_daemon(cfg, spawner).await;
     }
 
     let bootstrap_raw =
@@ -226,6 +267,7 @@ async fn main() -> Result<()> {
             SpawnedLocalEngine {
                 base_url: running.base_url,
                 child: Some(running.child),
+                companion_child: running.companion_child,
             },
         )
         .await;
@@ -275,10 +317,16 @@ async fn main() -> Result<()> {
             _ = tokio::signal::ctrl_c() => {
                 info!(worker_id = %worker_id, "received shutdown signal, stopping engine");
                 let _ = running.child.kill().await;
+                if let Some(ref mut comp) = running.companion_child {
+                    let _ = comp.kill().await;
+                }
                 break;
             }
             status = running.child.wait() => {
                 warn!(worker_id = %worker_id, ?status, "inference engine exited");
+                if let Some(ref mut comp) = running.companion_child {
+                    let _ = comp.kill().await;
+                }
                 break;
             }
             _ = interval.tick() => {
@@ -351,5 +399,106 @@ mod tests {
             normalize_tunnel_ws_url("wss://gw.example.com/internal/tunnel"),
             "wss://gw.example.com/internal/tunnel"
         );
+    }
+
+    #[tokio::test]
+    async fn parses_standby_interconnect_flags_and_advertises_peer_addr_and_rdma_device_in_hello() {
+        use crate::tunnel::LocalEngineSpawner;
+        use async_trait::async_trait;
+        use futures_util::{SinkExt, StreamExt};
+        use neargpu_protocol::NodeToGatewayFrame;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        struct NoopSpawner;
+        #[async_trait]
+        impl LocalEngineSpawner for NoopSpawner {
+            async fn spawn_engine(
+                &self,
+                _bootstrap: &WorkerBootstrapPayload,
+            ) -> Result<SpawnedLocalEngine> {
+                Ok(SpawnedLocalEngine {
+                    base_url: "gang-follower://rank-1".to_string(),
+                    child: None,
+                    companion_child: None,
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (hello_tx, hello_rx) = tokio::sync::oneshot::channel::<NodeToGatewayFrame>();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = accept_async(tcp).await.unwrap();
+            let (mut sink, mut stream) = ws.split();
+            if let Some(Ok(Message::Text(txt))) = stream.next().await {
+                let frame: NodeToGatewayFrame = serde_json::from_str(&txt).unwrap();
+                let _ = hello_tx.send(frame);
+            }
+            let _ = sink.send(Message::Close(None)).await;
+        });
+
+        let raw_args: Vec<String> = vec![
+            "--gateway-url",
+            &format!("http://{addr}"),
+            "--node-id",
+            "mac-studio-tb5",
+            "--vram-mb",
+            "131072",
+            "--peer-addr",
+            "169.254.10.1",
+            "--rdma-device",
+            "rdma_en2",
+            "--once",
+        ]
+        .into_iter()
+        .map(ToString::to_string)
+        .collect();
+
+        let mut cfg = parse_standby_cli_args(
+            &raw_args,
+            StandbyTunnelConfig {
+                gateway_url: "http://127.0.0.1:8080".to_string(),
+                cluster_token: None,
+                node_id: "default".to_string(),
+                hostname: "mac-studio-tb5.local".to_string(),
+                vram_mb: 32768,
+                peer_addr: None,
+                rdma_device: None,
+                connect_once: false,
+            },
+        )
+        .unwrap();
+        cfg.hostname = "mac-studio-tb5.local".to_string();
+
+        assert_eq!(cfg.node_id, "mac-studio-tb5");
+        assert_eq!(cfg.vram_mb, 131072);
+        assert_eq!(cfg.peer_addr.as_deref(), Some("169.254.10.1"));
+        assert_eq!(cfg.rdma_device.as_deref(), Some("rdma_en2"));
+        assert!(cfg.connect_once);
+
+        run_standby_daemon(cfg, Arc::new(NoopSpawner))
+            .await
+            .unwrap();
+        let hello = hello_rx.await.unwrap();
+        match hello {
+            NodeToGatewayFrame::StandbyHello {
+                node_id,
+                hostname,
+                vram_mb,
+                peer_addr,
+                rdma_device,
+            } => {
+                assert_eq!(node_id, "mac-studio-tb5");
+                assert_eq!(hostname, "mac-studio-tb5.local");
+                assert_eq!(vram_mb, 131072);
+                assert_eq!(peer_addr.as_deref(), Some("169.254.10.1"));
+                assert_eq!(rdma_device.as_deref(), Some("rdma_en2"));
+            }
+            other => panic!("expected StandbyHello, got {other:?}"),
+        }
+        srv.abort();
     }
 }
