@@ -2,7 +2,7 @@
 
 ## 1. Control Plane Provider-Filtered Topology & Key Pinning
 
-- [ ] 1.1 Support optional `?providerId=<id>` filtering (including multi-deployment matching, hybrid fallback promotion with merged S3 credentials, and `404` on unconfigured provider targets) on `GET /internal/deployments/:modelId` and optional validated `providerId` pinning on `POST /api/v1/keys`, `GET /api/v1/keys`, and `POST /internal/verify-key` in `apps/control-plane` (`src/keys.ts`, `src/app.ts`), add Control Plane unit tests in `apps/control-plane/src/control-plane.test.ts`, and document the updated endpoints in `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 1.1 Support optional `?providerId=<id>` filtering (including multi-deployment matching, hybrid fallback promotion with merged S3 credentials, and `404` on unconfigured provider targets) on `GET /internal/deployments/:modelId` and optional validated `providerId` pinning on `POST /api/v1/keys`, `GET /api/v1/keys`, and `POST /internal/verify-key` in `apps/control-plane` (`src/keys.ts`, `src/app.ts`), add Control Plane unit tests in `apps/control-plane/src/control-plane.test.ts`, and document the updated endpoints in `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 2. Gateway Explicit Provider Routing, Pool Isolation & Model Discovery
 

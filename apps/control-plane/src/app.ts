@@ -105,10 +105,25 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       name: z.string().min(1).default("harness-key"),
       allowedModels: z.array(z.string()).max(MAX_KEY_ALLOWED_MODELS).optional(),
       organizationId: z.string().optional(),
+      providerId: z.string().min(1).optional(),
     });
     const parsed = bodySchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    if (parsed.data.providerId) {
+      const [provRow] = await db
+        .select({ id: computeProviders.id })
+        .from(computeProviders)
+        .where(eq(computeProviders.id, parsed.data.providerId))
+        .limit(1);
+      if (!provRow) {
+        return c.json(
+          { error: `Unknown compute provider '${parsed.data.providerId}'` },
+          400,
+        );
+      }
     }
 
     const created = await issueInferenceApiKey(db, {
@@ -116,6 +131,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       name: parsed.data.name,
       allowedModels: parsed.data.allowedModels,
       organizationId: parsed.data.organizationId,
+      providerId: parsed.data.providerId,
     });
     return c.json(created, 201);
   });
@@ -657,6 +673,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         keyId: `session:${session.session.id}`,
         userId: session.user.id,
         allowedModels: ["*"],
+        providerId: null,
       });
     }
 
@@ -681,21 +698,102 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     };
   }
 
+  type DecryptedProviderRecord = Awaited<
+    ReturnType<typeof decryptProviderRecord>
+  >;
+
+  function mergeSiblingS3Credentials(
+    target: DecryptedProviderRecord,
+    siblings: DecryptedProviderRecord[],
+  ): DecryptedProviderRecord {
+    const donor = siblings.find(
+      (p) =>
+        Boolean(p.s3EndpointUrl) ||
+        Boolean(p.credentials?.s3EndpointUrl) ||
+        Boolean(p.credentials?.s3AccessKeyId) ||
+        (p.kind === "aws-ec2" && Boolean(p.endpointUrl)),
+    );
+    if (!donor) {
+      return target;
+    }
+
+    const ownEndpoint =
+      target.s3EndpointUrl ??
+      target.credentials?.s3EndpointUrl ??
+      (target.kind === "aws-ec2" ? target.endpointUrl : null);
+    const donorEndpoint =
+      donor.s3EndpointUrl ??
+      donor.credentials?.s3EndpointUrl ??
+      (donor.kind === "aws-ec2" ? donor.endpointUrl : null) ??
+      null;
+
+    const ownRegion =
+      target.credentials?.s3Region ??
+      (target.kind !== "remote-node" ? target.region : undefined);
+    const donorRegion =
+      donor.credentials?.s3Region ??
+      (donor.kind !== "remote-node" ? donor.region : undefined);
+
+    const mergedS3EndpointUrl =
+      target.s3EndpointUrl ?? (!ownEndpoint ? donorEndpoint : null);
+    const mergedCreds: ProviderRuntimeCredentials = {
+      ...target.credentials,
+      ...(!ownEndpoint && donorEndpoint
+        ? { s3EndpointUrl: donorEndpoint }
+        : {}),
+      ...(!ownRegion && donorRegion ? { s3Region: donorRegion } : {}),
+      ...(!target.credentials?.s3AccessKeyId && donor.credentials?.s3AccessKeyId
+        ? { s3AccessKeyId: donor.credentials.s3AccessKeyId }
+        : {}),
+      ...(!target.credentials?.s3SecretAccessKey &&
+      donor.credentials?.s3SecretAccessKey
+        ? { s3SecretAccessKey: donor.credentials.s3SecretAccessKey }
+        : {}),
+    };
+
+    const hasMergedCreds = Object.keys(mergedCreds).length > 0;
+    return {
+      ...target,
+      s3EndpointUrl: mergedS3EndpointUrl,
+      credentials: hasMergedCreds ? mergedCreds : null,
+    };
+  }
+
   // Resolve full deployment + model + primary & fallback providers (including decrypted runtime credentials) for the Rust Gateway
   app.get("/internal/deployments/:modelId", async (c) => {
     if (c.req.header("x-internal-secret") !== internalSecret) {
       return c.json({ error: "Forbidden" }, 403);
     }
     const modelId = c.req.param("modelId");
+    const targetProviderId = c.req.query("providerId")?.trim() || undefined;
+
     const depRows = await db
       .select()
       .from(deployments)
-      .where(eq(deployments.modelId, modelId))
-      .limit(1);
-    const dep = depRows[0];
-    if (!dep) {
+      .where(eq(deployments.modelId, modelId));
+    if (depRows.length === 0) {
       return c.json(
         { error: `No deployment configured for model ${modelId}` },
+        404,
+      );
+    }
+    depRows.sort((a, b) => {
+      const dt = a.createdAt.getTime() - b.createdAt.getTime();
+      return dt !== 0 ? dt : a.id.localeCompare(b.id);
+    });
+
+    const dep = targetProviderId
+      ? (depRows.find((d) => d.providerId === targetProviderId) ??
+        depRows.find((d) =>
+          (d.fallbackProviderIds ?? []).includes(targetProviderId),
+        ))
+      : depRows[0];
+
+    if (!dep) {
+      return c.json(
+        {
+          error: `No deployment configured for model '${modelId}' on provider '${targetProviderId}'`,
+        },
         404,
       );
     }
@@ -707,19 +805,54 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       .limit(1);
     const allProviderRows = await db.select().from(computeProviders);
     const providerMap = new Map(allProviderRows.map((p) => [p.id, p]));
-    const providerRow = providerMap.get(dep.providerId);
 
-    if (!model || !providerRow) {
+    if (!model) {
+      return c.json({ error: "Incomplete deployment topology" }, 500);
+    }
+
+    if (targetProviderId) {
+      const targetRow = providerMap.get(targetProviderId);
+      if (!targetRow || !targetRow.enabled) {
+        return c.json(
+          {
+            error: `Provider '${targetProviderId}' is not available for model '${modelId}'`,
+          },
+          404,
+        );
+      }
+    }
+
+    const providerRow = providerMap.get(targetProviderId ?? dep.providerId);
+    if (!providerRow) {
       return c.json({ error: "Incomplete deployment topology" }, 500);
     }
 
     try {
-      const primaryProvider = await decryptProviderRecord(providerRow);
-      const fallbackProviders = [];
-      for (const fbId of dep.fallbackProviderIds ?? []) {
-        const fbRow = providerMap.get(fbId);
-        if (fbRow && fbRow.enabled) {
-          fallbackProviders.push(await decryptProviderRecord(fbRow));
+      let primaryProvider = await decryptProviderRecord(providerRow);
+      const fallbackProviders: DecryptedProviderRecord[] = [];
+
+      if (targetProviderId) {
+        const siblingIds = [
+          dep.providerId,
+          ...(dep.fallbackProviderIds ?? []),
+        ].filter((id) => id !== targetProviderId);
+        const decryptedSiblings: DecryptedProviderRecord[] = [];
+        for (const sibId of siblingIds) {
+          const sibRow = providerMap.get(sibId);
+          if (sibRow && sibRow.enabled) {
+            decryptedSiblings.push(await decryptProviderRecord(sibRow));
+          }
+        }
+        primaryProvider = mergeSiblingS3Credentials(
+          primaryProvider,
+          decryptedSiblings,
+        );
+      } else {
+        for (const fbId of dep.fallbackProviderIds ?? []) {
+          const fbRow = providerMap.get(fbId);
+          if (fbRow && fbRow.enabled) {
+            fallbackProviders.push(await decryptProviderRecord(fbRow));
+          }
         }
       }
 

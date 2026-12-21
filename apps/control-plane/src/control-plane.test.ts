@@ -780,6 +780,190 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(promotedJobsRes.jobs.length).toBe(1);
       expect(promotedJobsRes.jobs[0]?.id).toBe("job-imatrix-1");
       expect(promotedJobsRes.jobs[0]?.candidateScorePct).toBe(100);
+
+      // 11. Explicit provider targeting: provider-pinned API keys & ?providerId= topology resolution
+      const unknownProvKeyRes = await app.request(
+        "http://localhost:3001/api/v1/keys",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            name: "invalid-provider-pin",
+            allowedModels: ["qwen-coder"],
+            providerId: "non-existent-provider",
+          }),
+        },
+      );
+      expect(unknownProvKeyRes.status).toBe(400);
+
+      const pinnedKeyRes = await app.request(
+        "http://localhost:3001/api/v1/keys",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            name: "pi-mac-studio",
+            allowedModels: ["qwen-coder", "qwen3-hybrid"],
+            providerId: "mac-studio-m2-ultra",
+          }),
+        },
+      );
+      expect(pinnedKeyRes.status).toBe(201);
+      const pinnedKeyBody = (await pinnedKeyRes.json()) as {
+        id: string;
+        providerId: string | null;
+        rawKey: string;
+      };
+      expect(pinnedKeyBody.providerId).toBe("mac-studio-m2-ultra");
+
+      const verifyPinnedRes = await app.request(
+        "http://localhost:3001/internal/verify-key",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-internal-secret": "test-gateway-secret",
+          },
+          body: JSON.stringify({ token: pinnedKeyBody.rawKey }),
+        },
+      );
+      expect(verifyPinnedRes.status).toBe(200);
+      const verifyPinnedJson = (await verifyPinnedRes.json()) as {
+        valid: boolean;
+        allowedModels: string[];
+        providerId: string | null;
+      };
+      expect(verifyPinnedJson.valid).toBe(true);
+      expect(verifyPinnedJson.allowedModels).toEqual([
+        "qwen-coder",
+        "qwen3-hybrid",
+      ]);
+      expect(verifyPinnedJson.providerId).toBe("mac-studio-m2-ultra");
+
+      const keysWithPins = (await (
+        await app.request("http://localhost:3001/api/v1/keys", {
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        })
+      ).json()) as {
+        keys: Array<{ id: string; providerId: string | null }>;
+      };
+      expect(
+        keysWithPins.keys.find((k) => k.id === pinnedKeyBody.id)?.providerId,
+      ).toBe("mac-studio-m2-ultra");
+      expect(
+        keysWithPins.keys.find((k) => k.id === keyDataWithId.id)?.providerId,
+      ).toBeNull();
+
+      // Hybrid deployment ?providerId= promotes fallback provider with empty fallbackProviders
+      const promotedFallbackRes = await app.request(
+        "http://localhost:3001/internal/deployments/qwen3-hybrid?providerId=runpod-eu-r2",
+        { headers: { "x-internal-secret": "test-gateway-secret" } },
+      );
+      expect(promotedFallbackRes.status).toBe(200);
+      const promotedFallback = (await promotedFallbackRes.json()) as {
+        provider: {
+          id: string;
+          kind: string;
+          credentials: { apiKey?: string; s3AccessKeyId?: string } | null;
+        };
+        fallbackProviders: unknown[];
+      };
+      expect(promotedFallback.provider.id).toBe("runpod-eu-r2");
+      expect(promotedFallback.provider.kind).toBe("runpod");
+      expect(promotedFallback.provider.credentials?.apiKey).toBe(
+        "rpa_super_secret_cloud_key",
+      );
+      expect(promotedFallback.fallbackProviders).toEqual([]);
+
+      // Hybrid deployment ?providerId= targeting remote-node inherits sibling S3/R2 credentials
+      const targetedHybridMacRes = await app.request(
+        "http://localhost:3001/internal/deployments/qwen3-hybrid?providerId=mac-studio-m2-ultra",
+        { headers: { "x-internal-secret": "test-gateway-secret" } },
+      );
+      expect(targetedHybridMacRes.status).toBe(200);
+      const targetedHybridMac = (await targetedHybridMacRes.json()) as {
+        provider: {
+          id: string;
+          kind: string;
+          s3EndpointUrl: string | null;
+          credentials: {
+            s3EndpointUrl?: string;
+            s3Region?: string;
+            s3AccessKeyId?: string;
+            s3SecretAccessKey?: string;
+          } | null;
+        };
+        fallbackProviders: unknown[];
+      };
+      expect(targetedHybridMac.provider.id).toBe("mac-studio-m2-ultra");
+      expect(targetedHybridMac.provider.s3EndpointUrl).toBe(
+        "https://demo-acct.r2.cloudflarestorage.com",
+      );
+      expect(targetedHybridMac.provider.credentials?.s3Region).toBe("auto");
+      expect(targetedHybridMac.provider.credentials?.s3AccessKeyId).toBe(
+        "r2-key-id",
+      );
+      expect(targetedHybridMac.fallbackProviders).toEqual([]);
+
+      // Multiple dedicated deployments for the same catalog model (`qwen-coder`)
+      const secondQwenDepRes = await app.request(
+        "http://localhost:3001/api/v1/deployments",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "dep-qwen-coder-mac",
+            modelId: "qwen-coder",
+            providerId: "mac-studio-m2-ultra",
+            instanceType: "apple-m2-ultra",
+            minReplicas: 0,
+            maxReplicas: 1,
+            idleTimeoutSec: 300,
+          }),
+        },
+      );
+      expect(secondQwenDepRes.status).toBe(201);
+
+      const defaultQwenDep = (await (
+        await app.request(
+          "http://localhost:3001/internal/deployments/qwen-coder",
+          { headers: { "x-internal-secret": "test-gateway-secret" } },
+        )
+      ).json()) as {
+        deployment: { id: string };
+        provider: { id: string };
+      };
+      expect(defaultQwenDep.provider.id).toBe("local-aws-emulator");
+
+      const targetedMacQwenDep = (await (
+        await app.request(
+          "http://localhost:3001/internal/deployments/qwen-coder?providerId=mac-studio-m2-ultra",
+          { headers: { "x-internal-secret": "test-gateway-secret" } },
+        )
+      ).json()) as {
+        deployment: { id: string; instanceType: string };
+        provider: { id: string; kind: string };
+        fallbackProviders: unknown[];
+      };
+      expect(targetedMacQwenDep.deployment.id).toBe("dep-qwen-coder-mac");
+      expect(targetedMacQwenDep.deployment.instanceType).toBe("apple-m2-ultra");
+      expect(targetedMacQwenDep.provider.id).toBe("mac-studio-m2-ultra");
+      expect(targetedMacQwenDep.fallbackProviders).toEqual([]);
+
+      const unconfiguredQwenProvRes = await app.request(
+        "http://localhost:3001/internal/deployments/qwen-coder?providerId=runpod-eu-r2",
+        { headers: { "x-internal-secret": "test-gateway-secret" } },
+      );
+      expect(unconfiguredQwenProvRes.status).toBe(404);
     } finally {
       await close();
     }

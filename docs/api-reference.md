@@ -69,11 +69,12 @@ Issues a scoped `ngpu_sk_...` API key for coding harnesses and inference clients
 {
   "name": "laptop-opencode",
   "allowedModels": ["qwen-coder"],
+  "providerId": "mac-studio-standby",
   "organizationId": "org_optional"
 }
 ```
 
-_(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models.)_
+_(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models; omit `providerId` to use each model's default deployment topology rather than pinning the key to a specific compute provider.)_
 
 **Response (`201 Created`):**
 
@@ -82,6 +83,7 @@ _(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models.)_
   "id": "b15d907a-1a42-4c0c-9a91-82b5a2fd8a10",
   "name": "laptop-opencode",
   "prefix": "ngpu_sk_a1b2c",
+  "providerId": "mac-studio-standby",
   "rawKey": "ngpu_sk_a1b2c3d4..."
 }
 ```
@@ -90,7 +92,7 @@ _(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models.)_
 
 ### `GET /api/v1/keys` & `DELETE /api/v1/keys/:id`
 
-Lists (`GET`) or revokes (`DELETE`) the authenticated operator's `ngpu_sk_` API keys (`Authorization: Bearer <SESSION_TOKEN>`). Secret SHA-256 digests and raw keys are never returned on `GET /api/v1/keys`. Once revoked, `POST /internal/verify-key` returns `{"valid": false}`.
+Lists (`GET`) or revokes (`DELETE`) the authenticated operator's `ngpu_sk_` API keys (`Authorization: Bearer <SESSION_TOKEN>`). Each listed key includes its `allowedModels` and optional pinned `providerId` (`null` when unpinned). Secret SHA-256 digests and raw keys are never returned on `GET /api/v1/keys`. Once revoked, `POST /internal/verify-key` returns `{"valid": false}`.
 
 ```bash
 curl http://127.0.0.1:3001/api/v1/keys \
@@ -231,7 +233,7 @@ Lists (`GET`, optional `?baseModelId=<id>`), registers (`POST`, requires `Author
 
 ### `GET /api/v1/deployments` & `POST /api/v1/deployments`
 
-Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds` and `loraAdapters` bindings).
+Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds` and `loraAdapters` bindings). Multiple deployments can be registered for the same `modelId` across different `providerId` backends so callers can target a specific GPU provider on demand.
 
 **`POST /api/v1/deployments` Request:**
 
@@ -302,14 +304,14 @@ curl "http://127.0.0.1:3001/api/v1/usage?apiKeyId=b15d907a-1a42-4c0c-9a91-82b5a2
 
 Used exclusively by the Rust Gateway:
 
-| Method & Path                        | Description                                                                                                                                                                                                                             |
-| :----------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST /internal/verify-key`          | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels }`. Cached in the Gateway for 60 seconds.                                                              |
-| `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider, fallbackProviders, loraAdapters }` for `:modelId`, decrypting AES-256-GCM credentials on primary and ordered fallback providers and resolving attached LoRA adapter S3 URIs and scale factors. |
-| `GET /internal/leases`               | Lists persisted active `worker_leases` rows enriched with decrypted `provider` records so a restarting Gateway can re-adopt or terminate orphaned cloud workers.                                                                        |
-| `POST /internal/leases`              | Upserts an active worker lease (`workerId`, `deploymentId`, `modelId`, `providerId`, `providerInstanceId`, `inferenceBaseUrl`, `idleTimeoutSec`).                                                                                       |
-| `DELETE /internal/leases/:workerId`  | Deletes a persisted worker lease once terminated.                                                                                                                                                                                       |
-| `POST /internal/usage`               | Records per-request `promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, and `totalLatencyMs`.                                                                                                                                  |
+| Method & Path                        | Description                                                                                                                                                                                                                           |
+| :----------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /internal/verify-key`          | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels, providerId }`. Cached in the Gateway for 60 seconds.                                                |
+| `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider, fallbackProviders, loraAdapters }` for `:modelId` (with optional `?providerId=<id>` filtering across dedicated deployments or hybrid fallback providers, returning `404` when unconfigured). |
+| `GET /internal/leases`               | Lists persisted active `worker_leases` rows enriched with decrypted `provider` records so a restarting Gateway can re-adopt or terminate orphaned cloud workers.                                                                      |
+| `POST /internal/leases`              | Upserts an active worker lease (`workerId`, `deploymentId`, `modelId`, `providerId`, `providerInstanceId`, `inferenceBaseUrl`, `idleTimeoutSec`).                                                                                     |
+| `DELETE /internal/leases/:workerId`  | Deletes a persisted worker lease once terminated.                                                                                                                                                                                     |
+| `POST /internal/usage`               | Records per-request `promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, and `totalLatencyMs`.                                                                                                                                |
 
 ---
 
