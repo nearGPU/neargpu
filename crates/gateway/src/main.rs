@@ -1185,4 +1185,572 @@ mod tests {
         runpod_srv.abort();
         live_wrk_srv.abort();
     }
+
+    #[tokio::test]
+    async fn explicit_provider_targeting_isolates_worker_pools_enforces_precedence_and_expands_models_list()
+     {
+        use axum::extract::Query;
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use futures_util::{SinkExt, StreamExt};
+        use neargpu_protocol::{
+            DeploymentRecord, GatewayToNodeFrame, ModelRecord, NodeToGatewayFrame, ProviderKind,
+            ProviderRecord, ProviderRuntimeCredentials, ResolvedDeploymentTopology,
+        };
+        use serde::Deserialize;
+        use serde_json::Value;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpStream;
+        use tokio_tungstenite::{
+            client_async,
+            tungstenite::{Message, client::IntoClientRequest},
+        };
+
+        #[derive(Deserialize)]
+        struct ProviderQuery {
+            #[serde(rename = "providerId")]
+            provider_id: Option<String>,
+        }
+
+        // 1. Simulated cloud worker HTTP server + mock RunPod REST API
+        let cloud_wrk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_wrk_addr = cloud_wrk_listener.local_addr().unwrap();
+        let cloud_wrk_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/chat/completions",
+                    post(|Json(req): Json<Value>| async move {
+                        assert_eq!(req.get("model").and_then(Value::as_str), Some("qwen-coder"));
+                        Json(json!({
+                            "choices": [{ "message": { "role": "assistant", "content": "RUNPOD_CLOUD_REPLY" } }],
+                            "usage": { "prompt_tokens": 12, "completion_tokens": 4 }
+                        }))
+                    }),
+                );
+            let _ = axum::serve(cloud_wrk_listener, app).await;
+        });
+
+        let spawned_cloud_pods = Arc::new(AtomicUsize::new(0));
+        let spawned_cloud_h = Arc::clone(&spawned_cloud_pods);
+        let runpod_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runpod_addr = runpod_listener.local_addr().unwrap();
+        let runpod_srv = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/pods",
+                post(move |Json(payload): Json<Value>| {
+                    let count = spawned_cloud_h.fetch_add(1, Ordering::SeqCst) + 1;
+                    let pod_id = format!("pod_target_{count}");
+                    let pod_id_reg = pod_id.clone();
+                    let bootstrap_str = payload["env"]["WORKER_BOOTSTRAP_JSON"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    let bootstrap: WorkerBootstrapPayload =
+                        serde_json::from_str(&bootstrap_str).unwrap();
+                    let worker_base = format!("http://{cloud_wrk_addr}");
+
+                    tokio::spawn(async move {
+                        let mut req = reqwest::Client::new()
+                            .post(format!(
+                                "{}/internal/nodes/register",
+                                bootstrap.gateway_control_url
+                            ))
+                            .json(&NodeRegistrationRequest {
+                                worker_id: format!("wrk-target-cloud-{count}"),
+                                provider_instance_id: pod_id_reg,
+                                deployment_id: bootstrap.deployment_id,
+                                model_id: bootstrap.model_id,
+                                inference_base_url: worker_base,
+                                join_token: bootstrap.join_token,
+                            });
+                        if let Some(tok) = bootstrap.cluster_token {
+                            req = req.header("x-cluster-token", tok);
+                        }
+                        let _ = req.send().await;
+                    });
+
+                    async move { (StatusCode::CREATED, Json(json!({ "id": pod_id }))) }
+                }),
+            );
+            let _ = axum::serve(runpod_listener, app).await;
+        });
+
+        let mac_studio_prov = ProviderRecord {
+            id: "mac-studio".to_string(),
+            name: "Mac Studio".to_string(),
+            kind: ProviderKind::RemoteNode,
+            endpoint_url: Some("node://mac-studio".to_string()),
+            region: "lan".to_string(),
+            credentials: None,
+            s3_endpoint_url: None,
+        };
+        let mac_mini_prov = ProviderRecord {
+            id: "mac-mini".to_string(),
+            name: "Mac Mini".to_string(),
+            kind: ProviderKind::RemoteNode,
+            endpoint_url: Some("node://mac-mini".to_string()),
+            region: "lan".to_string(),
+            credentials: None,
+            s3_endpoint_url: None,
+        };
+        let runpod_prov = ProviderRecord {
+            id: "runpod-cloud".to_string(),
+            name: "RunPod Cloud".to_string(),
+            kind: ProviderKind::Runpod,
+            endpoint_url: Some(format!("http://{runpod_addr}")),
+            region: "eu-ro-1".to_string(),
+            credentials: Some(ProviderRuntimeCredentials {
+                api_key: Some("rp_target_key".to_string()),
+                ..Default::default()
+            }),
+            s3_endpoint_url: None,
+        };
+
+        let mut provider_map = HashMap::new();
+        provider_map.insert("mac-studio".to_string(), mac_studio_prov.clone());
+        provider_map.insert("mac-mini".to_string(), mac_mini_prov.clone());
+        provider_map.insert("runpod-cloud".to_string(), runpod_prov.clone());
+        let provider_map = Arc::new(provider_map);
+        let provider_map_cp = Arc::clone(&provider_map);
+
+        // 2. Mock Control Plane supporting /api/v1/models, /api/v1/deployments, /internal/verify-key, and ?providerId=
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/api/v1/models",
+                    get(|| async {
+                        Json(json!({
+                            "models": [{ "id": "qwen-coder" }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/deployments",
+                    get(|| async {
+                        Json(json!({
+                            "deployments": [{
+                                "id": "dep-hybrid-qwen",
+                                "modelId": "qwen-coder",
+                                "providerId": "mac-studio",
+                                "fallbackProviderIds": ["mac-mini", "runpod-cloud"]
+                            }]
+                        }))
+                    }),
+                )
+                .route(
+                    "/internal/verify-key",
+                    post(|Json(body): Json<Value>| async move {
+                        match body.get("token").and_then(Value::as_str) {
+                            Some("ngpu_sk_unpinned") => Json(json!({
+                                "valid": true,
+                                "keyId": "k-unpinned",
+                                "allowedModels": ["qwen-coder"],
+                                "providerId": null
+                            })),
+                            Some("ngpu_sk_pinned_cloud") => Json(json!({
+                                "valid": true,
+                                "keyId": "k-pinned-cloud",
+                                "allowedModels": ["qwen-coder"],
+                                "providerId": "runpod-cloud"
+                            })),
+                            Some("ngpu_sk_strict_mac_only") => Json(json!({
+                                "valid": true,
+                                "keyId": "k-strict-mac",
+                                "allowedModels": ["qwen-coder@mac-studio"],
+                                "providerId": null
+                            })),
+                            _ => Json(json!({ "valid": false })),
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/deployments/{model_id}",
+                    get(
+                        move |Path(model_id): Path<String>, Query(q): Query<ProviderQuery>| {
+                            let pmap = Arc::clone(&provider_map_cp);
+                            async move {
+                                if model_id != "qwen-coder" {
+                                    return StatusCode::NOT_FOUND.into_response();
+                                }
+                                let (primary, fallbacks) = match q.provider_id.as_deref() {
+                                    Some(pid) => {
+                                        let Some(p) = pmap.get(pid).cloned() else {
+                                            return StatusCode::NOT_FOUND.into_response();
+                                        };
+                                        (p, vec![])
+                                    }
+                                    None => (
+                                        pmap.get("mac-studio").unwrap().clone(),
+                                        vec![
+                                            pmap.get("mac-mini").unwrap().clone(),
+                                            pmap.get("runpod-cloud").unwrap().clone(),
+                                        ],
+                                    ),
+                                };
+                                Json(ResolvedDeploymentTopology {
+                                    deployment: DeploymentRecord {
+                                        id: "dep-hybrid-qwen".to_string(),
+                                        model_id: model_id.clone(),
+                                        provider_id: "mac-studio".to_string(),
+                                        fallback_provider_ids: vec![
+                                            "mac-mini".to_string(),
+                                            "runpod-cloud".to_string(),
+                                        ],
+                                        instance_type: "NVIDIA RTX A6000".to_string(),
+                                        min_replicas: 0,
+                                        max_replicas: 3,
+                                        max_concurrent_per_worker: 4,
+                                        idle_timeout_sec: 60,
+                                        status: "ready".to_string(),
+                                    },
+                                    model: ModelRecord {
+                                        id: model_id,
+                                        display_name: "Qwen Coder".to_string(),
+                                        hf_repo: "Qwen/Qwen3".to_string(),
+                                        s3_uri: "s3://weights/qwen.gguf".to_string(),
+                                        format: "gguf".to_string(),
+                                        engine: EngineKind::LlamaServer,
+                                        vram_required_mb: 4096,
+                                        engine_config: ModelEngineConfig {
+                                            context_length: 8192,
+                                            tool_call_grammar: true,
+                                            cache_reuse_tokens: 256,
+                                            speculative_decoding: None,
+                                            extra_args: vec![],
+                                        },
+                                    },
+                                    provider: primary,
+                                    fallback_providers: fallbacks,
+                                    lora_adapters: vec![],
+                                })
+                                .into_response()
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/internal/leases",
+                    get(|| async { Json(json!({ "leases": [] })) })
+                        .post(|| async { (StatusCode::CREATED, Json(json!({ "ok": true }))) }),
+                )
+                .route(
+                    "/internal/usage",
+                    post(|| async { (StatusCode::CREATED, Json(json!({ "id": "u-1" }))) }),
+                );
+            let _ = axum::serve(cp_listener, app).await;
+        });
+
+        // 3. Start Gateway public + internal worker router
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let cp_url = format!("http://{cp_addr}");
+        let coord = ScaleToZeroCoordinator::new(
+            cp_url.clone(),
+            "sec".to_string(),
+            format!("http://{gw_addr}"),
+            Some("cluster-tok-target".to_string()),
+        );
+        let pub_state = PublicGatewayState {
+            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
+            coordinator: Arc::clone(&coord),
+            http: reqwest::Client::new(),
+            control_plane_url: cp_url,
+            internal_secret: "sec".to_string(),
+        };
+        let gw_app = Router::new()
+            .route("/v1/models", get(handle_list_models))
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .with_state(pub_state)
+            .merge(build_worker_control_router(Arc::clone(&coord)));
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        // 4. Connect TWO distinct standby Macs (`mac-studio` and `mac-mini`) via /internal/tunnel
+        async fn spawn_mock_standby_mac(
+            gw_addr: std::net::SocketAddr,
+            node_id: &'static str,
+            marker_reply: &'static str,
+        ) -> tokio::task::JoinHandle<()> {
+            let ws_url = format!("ws://{gw_addr}/internal/tunnel");
+            let mut ws_req = ws_url.into_client_request().unwrap();
+            ws_req.headers_mut().insert(
+                "x-cluster-token",
+                axum::http::HeaderValue::from_static("cluster-tok-target"),
+            );
+            let tcp = TcpStream::connect(gw_addr).await.unwrap();
+            let (ws_stream, _) = client_async(ws_req, tcp).await.unwrap();
+            let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+            let hello = serde_json::to_string(&NodeToGatewayFrame::StandbyHello {
+                node_id: node_id.to_string(),
+                hostname: format!("{node_id}.local"),
+                vram_mb: 32768,
+            })
+            .unwrap();
+            ws_sink.send(Message::Text(hello.into())).await.unwrap();
+
+            tokio::spawn(async move {
+                while let Some(Ok(msg)) = ws_rx.next().await {
+                    if let Message::Text(txt) = msg
+                        && let Ok(frame) = serde_json::from_str::<GatewayToNodeFrame>(&txt)
+                    {
+                        match frame {
+                            GatewayToNodeFrame::SpawnEngine {
+                                request_id,
+                                worker_id,
+                                bootstrap,
+                            } => {
+                                let ready =
+                                    serde_json::to_string(&NodeToGatewayFrame::EngineReady {
+                                        request_id,
+                                        worker_id,
+                                        model_id: bootstrap.model_id,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(ready.into())).await;
+                            }
+                            GatewayToNodeFrame::HttpRequest {
+                                stream_id,
+                                body_b64,
+                                ..
+                            } => {
+                                let decoded = BASE64.decode(body_b64.as_bytes()).unwrap();
+                                let req_json: Value = serde_json::from_slice(&decoded).unwrap();
+                                // Gateway MUST strip `@<provider>` before forwarding upstream!
+                                assert_eq!(
+                                    req_json.get("model").and_then(Value::as_str),
+                                    Some("qwen-coder")
+                                );
+
+                                let head =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseHead {
+                                        stream_id: stream_id.clone(),
+                                        status: 200,
+                                        content_type: "application/json".to_string(),
+                                    })
+                                    .unwrap();
+                                let body_bytes = serde_json::to_vec(&json!({
+                                    "choices": [{ "message": { "role": "assistant", "content": marker_reply } }],
+                                    "usage": { "prompt_tokens": 9, "completion_tokens": 3 }
+                                }))
+                                .unwrap();
+                                let chunk =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseChunk {
+                                        stream_id: stream_id.clone(),
+                                        chunk_b64: BASE64.encode(&body_bytes),
+                                    })
+                                    .unwrap();
+                                let end =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseEnd {
+                                        stream_id,
+                                        error: None,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(head.into())).await;
+                                let _ = ws_sink.send(Message::Text(chunk.into())).await;
+                                let _ = ws_sink.send(Message::Text(end.into())).await;
+                            }
+                            GatewayToNodeFrame::StopEngine {
+                                request_id,
+                                worker_id,
+                            } => {
+                                let stopped =
+                                    serde_json::to_string(&NodeToGatewayFrame::EngineStopped {
+                                        request_id,
+                                        worker_id,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(stopped.into())).await;
+                            }
+                        }
+                    }
+                }
+            })
+        }
+
+        let mac_mini_task = spawn_mock_standby_mac(gw_addr, "mac-mini", "MAC_MINI_REPLY").await;
+        let mac_studio_task =
+            spawn_mock_standby_mac(gw_addr, "mac-studio", "MAC_STUDIO_REPLY").await;
+
+        for _ in 0..30 {
+            if coord.tunnels.standby_snapshot().await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(coord.tunnels.standby_snapshot().await.len(), 2);
+
+        let client = reqwest::Client::new();
+
+        // 5. Verify GET /v1/models lists base + provider-qualified targets filtered by key permissions
+        let models_all: Value = client
+            .get(format!("http://{gw_addr}/v1/models"))
+            .header("authorization", "Bearer ngpu_sk_unpinned")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let all_ids: Vec<&str> = models_all["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            all_ids,
+            vec![
+                "qwen-coder",
+                "qwen-coder@mac-studio",
+                "qwen-coder@mac-mini",
+                "qwen-coder@runpod-cloud"
+            ]
+        );
+
+        let models_strict: Value = client
+            .get(format!("http://{gw_addr}/v1/models"))
+            .header("authorization", "Bearer ngpu_sk_strict_mac_only")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let strict_ids: Vec<&str> = models_strict["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str))
+            .collect();
+        assert_eq!(strict_ids, vec!["qwen-coder@mac-studio"]);
+
+        // 6. Enforce 400 on malformed selector and 403 on unauthorized model@provider target
+        let bad_sel_res = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_unpinned")
+            .json(&json!({ "model": "qwen-coder@", "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_sel_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let forbidden_res = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_strict_mac_only")
+            .json(&json!({ "model": "qwen-coder@runpod-cloud", "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forbidden_res.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(spawned_cloud_pods.load(Ordering::SeqCst), 0);
+
+        // 7. Key pinned to `runpod-cloud` sending bare `qwen-coder` spawns and routes to cloud pod
+        let pinned_cloud_res: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_pinned_cloud")
+            .json(&json!({
+                "model": "qwen-coder",
+                "messages": [{ "role": "user", "content": "Hi cloud" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            pinned_cloud_res["choices"][0]["message"]["content"].as_str(),
+            Some("RUNPOD_CLOUD_REPLY")
+        );
+        assert_eq!(spawned_cloud_pods.load(Ordering::SeqCst), 1);
+
+        // 8. Even with `runpod-cloud` warm, explicit `qwen-coder@mac-studio` and `qwen-coder@mac-mini`
+        //    isolate their worker pools and claim the exact `node://<nodeId>` standby Macs!
+        let studio_res: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_unpinned")
+            .json(&json!({
+                "model": "qwen-coder@mac-studio",
+                "messages": [{ "role": "user", "content": "Hi studio" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            studio_res["choices"][0]["message"]["content"].as_str(),
+            Some("MAC_STUDIO_REPLY")
+        );
+
+        let mini_res: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_unpinned")
+            .json(&json!({
+                "model": "qwen-coder@mac-mini",
+                "messages": [{ "role": "user", "content": "Hi mini" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            mini_res["choices"][0]["message"]["content"].as_str(),
+            Some("MAC_MINI_REPLY")
+        );
+
+        // 9. Precedence: `x-ngpu-provider` overrides key pin, and inline `model@provider` overrides both
+        let hdr_override_res: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_pinned_cloud")
+            .header("x-ngpu-provider", "mac-studio")
+            .json(&json!({
+                "model": "qwen-coder",
+                "messages": [{ "role": "user", "content": "Header override" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            hdr_override_res["choices"][0]["message"]["content"].as_str(),
+            Some("MAC_STUDIO_REPLY")
+        );
+
+        let inline_override_res: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_pinned_cloud")
+            .header("x-ngpu-provider", "mac-studio")
+            .json(&json!({
+                "model": "qwen-coder@mac-mini",
+                "messages": [{ "role": "user", "content": "Inline override" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            inline_override_res["choices"][0]["message"]["content"].as_str(),
+            Some("MAC_MINI_REPLY")
+        );
+
+        mac_studio_task.abort();
+        mac_mini_task.abort();
+        gw_srv.abort();
+        cp_srv.abort();
+        runpod_srv.abort();
+        cloud_wrk_srv.abort();
+    }
 }

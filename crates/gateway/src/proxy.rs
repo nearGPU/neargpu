@@ -13,6 +13,7 @@ use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io,
     pin::Pin,
     sync::Arc,
@@ -41,6 +42,31 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(body)).into_response()
 }
 
+pub fn parse_model_selector(raw_model: &str) -> Result<(&str, Option<&str>), &'static str> {
+    let trimmed = raw_model.trim();
+    if trimmed.is_empty() {
+        return Err("Model ID must not be empty");
+    }
+    if let Some((base, prov)) = trimmed.split_once('@') {
+        let base = base.trim();
+        let prov = prov.trim();
+        if base.is_empty() || prov.is_empty() || prov.contains('@') {
+            return Err("Invalid model@provider selector; expected '<modelId>@<providerId>'");
+        }
+        return Ok((base, Some(prov)));
+    }
+    Ok((trimmed, None))
+}
+
+fn extract_provider_header(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-ngpu-provider")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub async fn handle_list_models(
     State(state): State<PublicGatewayState>,
     headers: HeaderMap,
@@ -54,12 +80,17 @@ pub async fn handle_list_models(
         }
     };
 
-    let resp = match state
+    let models_fut = state
         .http
         .get(format!("{}/api/v1/models", state.control_plane_url))
-        .send()
-        .await
-    {
+        .send();
+    let deps_fut = state
+        .http
+        .get(format!("{}/api/v1/deployments", state.control_plane_url))
+        .send();
+    let (models_res, deps_res) = tokio::join!(models_fut, deps_fut);
+
+    let resp = match models_res {
         Ok(r) => r,
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, err.to_string()),
     };
@@ -68,18 +99,58 @@ pub async fn handle_list_models(
         .json()
         .await
         .unwrap_or_else(|_| json!({ "models": [] }));
+
+    let mut providers_by_model: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(d_resp) = deps_res
+        && d_resp.status().is_success()
+        && let Ok(deps_body) = d_resp.json::<Value>().await
+        && let Some(dep_arr) = deps_body.get("deployments").and_then(Value::as_array)
+    {
+        for dep in dep_arr {
+            let Some(model_id) = dep.get("modelId").and_then(Value::as_str) else {
+                continue;
+            };
+            let entry = providers_by_model.entry(model_id.to_string()).or_default();
+            if let Some(primary_id) = dep.get("providerId").and_then(Value::as_str)
+                && !primary_id.is_empty()
+                && !entry.iter().any(|p| p == primary_id)
+            {
+                entry.push(primary_id.to_string());
+            }
+            if let Some(fb_arr) = dep.get("fallbackProviderIds").and_then(Value::as_array) {
+                for fb in fb_arr.iter().filter_map(Value::as_str) {
+                    if !fb.is_empty() && !entry.iter().any(|p| p == fb) {
+                        entry.push(fb.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     let mut data = Vec::new();
     if let Some(arr) = body.get("models").and_then(|m| m.as_array()) {
         for m in arr {
-            if let Some(id) = m.get("id").and_then(|v| v.as_str())
-                && caller.can_access_model(id)
-            {
-                data.push(json!({
-                    "id": id,
-                    "object": "model",
-                    "created": 1764547200,
-                    "owned_by": "neargpu",
-                }));
+            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                if caller.can_access_target(id, caller.provider_id.as_deref()) {
+                    data.push(json!({
+                        "id": id,
+                        "object": "model",
+                        "created": 1764547200,
+                        "owned_by": "neargpu",
+                    }));
+                }
+                if let Some(providers) = providers_by_model.get(id) {
+                    for prov_id in providers {
+                        if caller.can_access_target(id, Some(prov_id)) {
+                            data.push(json!({
+                                "id": format!("{id}@{prov_id}"),
+                                "object": "model",
+                                "created": 1764547200,
+                                "owned_by": "neargpu",
+                            }));
+                        }
+                    }
+                }
             }
         }
     }
@@ -137,16 +208,29 @@ async fn proxy_inference_request(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, format!("Invalid JSON: {err}")),
     };
 
-    let model_id = payload
+    let raw_model_field = payload
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("qwen-coder")
         .to_string();
 
-    if !caller.can_access_model(&model_id) {
+    let (model_id, inline_provider) = match parse_model_selector(&raw_model_field) {
+        Ok((base, prov)) => (base.to_string(), prov.map(str::to_string)),
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let target_provider = inline_provider
+        .or_else(|| extract_provider_header(&headers))
+        .or_else(|| caller.provider_id.clone());
+
+    if !caller.can_access_target(&model_id, target_provider.as_deref()) {
+        let requested_desc = match target_provider.as_deref() {
+            Some(p) => format!("{model_id}@{p}"),
+            None => model_id,
+        };
         return json_error(
             StatusCode::FORBIDDEN,
-            format!("API key not authorized for model '{model_id}'"),
+            format!("API key not authorized for model '{requested_desc}'"),
         );
     }
 
@@ -155,9 +239,17 @@ async fn proxy_inference_request(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let prefix_hash = compute_prefix_hash(&payload);
-    let upstream_body =
-        prepare_upstream_body(body_bytes, &mut payload, upstream_path, is_streaming);
-    let is_warm = state.coordinator.has_warm_worker(&model_id).await;
+    let upstream_body = prepare_upstream_body(
+        body_bytes,
+        &mut payload,
+        &model_id,
+        upstream_path,
+        is_streaming,
+    );
+    let is_warm = state
+        .coordinator
+        .has_warm_worker_for_target(&model_id, target_provider.as_deref())
+        .await;
 
     // Streaming requests hitting a scaled-to-zero deployment immediately open an SSE stream
     // and emit `: keepalive` comment frames while the GPU worker provisions and loads weights.
@@ -165,6 +257,7 @@ async fn proxy_inference_request(
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
         let state_bg = state.clone();
         let key_id = caller.key_id.clone();
+        let target_bg = target_provider.clone();
 
         tokio::spawn(async move {
             let _ = tx
@@ -173,7 +266,11 @@ async fn proxy_inference_request(
                 )))
                 .await;
 
-            let acquire_fut = state_bg.coordinator.acquire_worker(&model_id, prefix_hash);
+            let acquire_fut = state_bg.coordinator.acquire_worker_for_target(
+                &model_id,
+                target_bg.as_deref(),
+                prefix_hash,
+            );
             tokio::pin!(acquire_fut);
 
             let mut keepalive_tick = tokio::time::interval(Duration::from_millis(1500));
@@ -270,7 +367,7 @@ async fn proxy_inference_request(
     // Warm streaming OR non-streaming request (cold or warm): acquire lease before sending response headers
     let lease = match state
         .coordinator
-        .acquire_worker(&model_id, prefix_hash)
+        .acquire_worker_for_target(&model_id, target_provider.as_deref(), prefix_hash)
         .await
     {
         Ok(l) => l,
@@ -446,10 +543,17 @@ async fn dispatch_upstream_request(
 pub fn prepare_upstream_body(
     raw_bytes: Bytes,
     payload: &mut Value,
+    base_model_id: &str,
     upstream_path: &str,
     is_streaming: bool,
 ) -> Bytes {
-    if !is_streaming || upstream_path != "/v1/chat/completions" {
+    let needs_model_rewrite = payload
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m != base_model_id);
+    let needs_include_usage = is_streaming && upstream_path == "/v1/chat/completions";
+
+    if !needs_model_rewrite && !needs_include_usage {
         return raw_bytes;
     }
 
@@ -458,19 +562,29 @@ pub fn prepare_upstream_body(
     };
 
     let mut mutated = false;
-    match root_obj.get_mut("stream_options") {
-        None | Some(Value::Null) => {
-            root_obj.insert(
-                "stream_options".to_string(),
-                json!({ "include_usage": true }),
-            );
-            mutated = true;
+    if needs_model_rewrite {
+        root_obj.insert(
+            "model".to_string(),
+            Value::String(base_model_id.to_string()),
+        );
+        mutated = true;
+    }
+
+    if needs_include_usage {
+        match root_obj.get_mut("stream_options") {
+            None | Some(Value::Null) => {
+                root_obj.insert(
+                    "stream_options".to_string(),
+                    json!({ "include_usage": true }),
+                );
+                mutated = true;
+            }
+            Some(Value::Object(opts)) if !opts.contains_key("include_usage") => {
+                opts.insert("include_usage".to_string(), Value::Bool(true));
+                mutated = true;
+            }
+            _ => {}
         }
-        Some(Value::Object(opts)) if !opts.contains_key("include_usage") => {
-            opts.insert("include_usage".to_string(), Value::Bool(true));
-            mutated = true;
-        }
-        _ => {}
     }
 
     if mutated {
@@ -679,22 +793,59 @@ mod tests {
     use tokio::{net::TcpListener, sync::oneshot};
 
     #[test]
+    fn parses_valid_model_provider_selectors_and_rejects_malformed_inputs() {
+        assert_eq!(parse_model_selector("qwen-coder"), Ok(("qwen-coder", None)));
+        assert_eq!(
+            parse_model_selector(" qwen-coder@mac-studio "),
+            Ok(("qwen-coder", Some("mac-studio")))
+        );
+        assert!(parse_model_selector("").is_err());
+        assert!(parse_model_selector("qwen-coder@").is_err());
+        assert!(parse_model_selector("@mac-studio").is_err());
+        assert!(parse_model_selector("qwen-coder@mac@extra").is_err());
+    }
+
+    #[test]
     fn injects_include_usage_only_for_openai_streaming_requests() {
         let raw = Bytes::from_static(br#"{"model":"qwen-coder","stream":true,"messages":[]}"#);
         let mut parsed: Value = serde_json::from_slice(&raw).unwrap();
-        let out = prepare_upstream_body(raw, &mut parsed, "/v1/chat/completions", true);
+        let out =
+            prepare_upstream_body(raw, &mut parsed, "qwen-coder", "/v1/chat/completions", true);
         let updated: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(
             updated.pointer("/stream_options/include_usage"),
             Some(&Value::Bool(true))
         );
 
-        // Anthropic /v1/messages stays untouched
+        // Anthropic /v1/messages stays untouched when model is already base modelId
         let anth_raw = Bytes::from_static(br#"{"model":"qwen-coder","stream":true,"messages":[]}"#);
         let mut anth_parsed: Value = serde_json::from_slice(&anth_raw).unwrap();
-        let anth_out =
-            prepare_upstream_body(anth_raw.clone(), &mut anth_parsed, "/v1/messages", true);
+        let anth_out = prepare_upstream_body(
+            anth_raw.clone(),
+            &mut anth_parsed,
+            "qwen-coder",
+            "/v1/messages",
+            true,
+        );
         assert_eq!(anth_out, anth_raw);
+
+        // Anthropic /v1/messages rewrites model@provider back to base modelId
+        let anth_qual = Bytes::from_static(
+            br#"{"model":"qwen-coder@mac-studio","stream":false,"messages":[]}"#,
+        );
+        let mut anth_qual_parsed: Value = serde_json::from_slice(&anth_qual).unwrap();
+        let anth_qual_out = prepare_upstream_body(
+            anth_qual,
+            &mut anth_qual_parsed,
+            "qwen-coder",
+            "/v1/messages",
+            false,
+        );
+        let anth_qual_json: Value = serde_json::from_slice(&anth_qual_out).unwrap();
+        assert_eq!(
+            anth_qual_json.get("model").and_then(Value::as_str),
+            Some("qwen-coder")
+        );
     }
 
     #[test]

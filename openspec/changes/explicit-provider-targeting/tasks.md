@@ -6,7 +6,7 @@
 
 ## 2. Gateway Explicit Provider Routing, Pool Isolation & Model Discovery
 
-- [ ] 2.1 Implement `model@provider` > `x-ngpu-provider` > key-pinned `providerId` target resolution, `allowedModels` target authorization, upstream `"model"` payload rewriting, provider-isolated warm worker selection and per-target single-flight provisioning, `node://<nodeId>` / `node_id` standby tunnel matching, and `<modelId>@<providerId>` expansion on `GET /v1/models` in `crates/gateway` (`src/auth_cache.rs`, `src/proxy.rs`, `src/coordinator.rs`, `src/tunnel.rs`), add Rust unit and integration tests covering concurrent multi-provider routing and unauthorized target rejection, and document harness provider selection in `docs/harnesses.md`, verifying `bun run check` passes
+- [x] 2.1 Implement `model@provider` > `x-ngpu-provider` > key-pinned `providerId` target resolution, `allowedModels` target authorization, upstream `"model"` payload rewriting, provider-isolated warm worker selection and per-target single-flight provisioning, `node://<nodeId>` / `node_id` standby tunnel matching, and `<modelId>@<providerId>` expansion on `GET /v1/models` in `crates/gateway` (`src/auth_cache.rs`, `src/proxy.rs`, `src/coordinator.rs`, `src/tunnel.rs`), add Rust unit and integration tests covering concurrent multi-provider routing and unauthorized target rejection, and document harness provider selection in `docs/harnesses.md`, verifying `bun run check` passes
 
 ## 3. Operator CLI & Benchmark Runner Provider Targeting
 

@@ -182,7 +182,68 @@ export ANTHROPIC_API_KEY="ngpu_sk_local_dev_harness_key_0001"
 
 ---
 
-## 5. Tuning Models & Deployments for Agentic Coding Loops
+## 5. Targeting Specific GPU Backends (`model@provider`, Key Pinning & Headers)
+
+When a single catalog model (`qwen-coder`) is deployed across multiple GPU backends—for example, a standby Mac Studio over `/internal/tunnel` alongside AWS EC2 or RunPod—you can route sessions explicitly without registering duplicate catalog models.
+
+The Gateway resolves the target provider in deterministic precedence order:
+
+1. **Inline `model@provider` selector** (`"model": "qwen-coder@mac-studio"`)
+2. **`x-ngpu-provider` request header** (`x-ngpu-provider: runpod-prod`)
+3. **API key's pinned `providerId`** (`POST /api/v1/keys` with `"providerId": "mac-studio"`)
+4. **Default deployment topology** (ordered primary → fallback failover)
+
+### Option A: Interactive `/model` Picker (`<modelId>@<providerId>`)
+
+`GET /v1/models` automatically advertises both the base catalog ID (`qwen-coder`) and every authorized `<modelId>@<providerId>` target configured across your deployments (`qwen-coder@mac-studio`, `qwen-coder@aws-ec2`, `qwen-coder@runpod-prod`). The Gateway strips `@<providerId>` before forwarding `"model": "qwen-coder"` to `llama-server`, so you can switch backends directly from the CLI or `/model` picker:
+
+```bash
+# Run against your standby Mac Studio
+opencode run -m neargpu/qwen-coder@mac-studio "Refactor crates/gateway/src/proxy.rs"
+
+# Run the exact same catalog model on cloud GPUs
+pi --provider neargpu --model qwen-coder@runpod-prod
+```
+
+### Option B: Pinning Different Harnesses via Dedicated `ngpu_sk_...` Keys
+
+To have `OpenCode` always target your standby Mac while `Pi` spins up cloud GPUs concurrently—without changing model IDs in either harness config—issue separate keys with `providerId` set (or restrict `allowedModels` to `["qwen-coder@mac-studio"]` for strict enforcement):
+
+```bash
+# Key 1: defaults bare `qwen-coder` requests to `mac-studio`
+curl -X POST http://127.0.0.1:3001/api/v1/keys \
+  -H "Authorization: Bearer <SESSION_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "opencode-mac", "allowedModels": ["qwen-coder"], "providerId": "mac-studio"}'
+
+# Key 2: defaults bare `qwen-coder` requests to `runpod-prod`
+curl -X POST http://127.0.0.1:3001/api/v1/keys \
+  -H "Authorization: Bearer <SESSION_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"name": "pi-cloud", "allowedModels": ["qwen-coder"], "providerId": "runpod-prod"}'
+```
+
+Warm worker pools in the Gateway are isolated per `(modelId, providerId)`, so both harnesses run concurrently against their respective GPUs without cross-routing. If you join multiple standby Macs via `ngpu node join --node-id <nodeId>`, set `"endpointUrl": "node://<nodeId>"` when registering each `"remote-node"` provider to bind each provider ID strictly to its corresponding Mac.
+
+### Option C: Per-Request `x-ngpu-provider` Header
+
+SDK clients and scripts can keep `"model": "qwen-coder"` and select a backend per HTTP call:
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $NGPU_API_KEY" \
+  -H "x-ngpu-provider: mac-studio" \
+  -d '{
+    "model": "qwen-coder",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Reply with PONG."}]
+  }'
+```
+
+---
+
+## 6. Tuning Models & Deployments for Agentic Coding Loops
 
 When registering models (`POST /api/v1/models`) and deployments (`POST /api/v1/deployments`) for heavy multi-file coding sessions, tune these three parameters:
 

@@ -8,13 +8,23 @@ use std::time::{Duration, Instant};
 pub struct ValidatedCaller {
     pub key_id: String,
     pub allowed_models: Vec<String>,
+    pub provider_id: Option<String>,
 }
 
 impl ValidatedCaller {
-    pub fn can_access_model(&self, model_id: &str) -> bool {
-        self.allowed_models
+    pub fn can_access_target(&self, base_model_id: &str, target_provider: Option<&str>) -> bool {
+        if self
+            .allowed_models
             .iter()
-            .any(|m| m == "*" || m == model_id)
+            .any(|m| m == "*" || m == base_model_id)
+        {
+            return true;
+        }
+        if let Some(prov) = target_provider {
+            let qualified = format!("{base_model_id}@{prov}");
+            return self.allowed_models.iter().any(|m| m == &qualified);
+        }
+        false
     }
 }
 
@@ -34,6 +44,7 @@ struct VerifyKeyResp {
     valid: bool,
     key_id: Option<String>,
     allowed_models: Option<Vec<String>>,
+    provider_id: Option<String>,
 }
 
 pub struct AuthVerifier {
@@ -104,6 +115,10 @@ impl AuthVerifier {
         let caller = ValidatedCaller {
             key_id: resp.key_id.unwrap_or_else(|| "unknown".to_string()),
             allowed_models: resp.allowed_models.unwrap_or_else(|| vec!["*".to_string()]),
+            provider_id: resp
+                .provider_id
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty()),
         };
 
         self.cache.insert(

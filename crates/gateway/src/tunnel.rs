@@ -12,7 +12,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
-use neargpu_protocol::{GatewayToNodeFrame, NodeToGatewayFrame, WorkerBootstrapPayload};
+use neargpu_protocol::{
+    GatewayToNodeFrame, NodeToGatewayFrame, ProviderRecord, WorkerBootstrapPayload,
+};
 use serde::Serialize;
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -194,9 +196,17 @@ impl TunnelRegistry {
 
     pub async fn claim_and_spawn_standby(
         &self,
+        candidate_provider: &ProviderRecord,
         vram_required_mb: u32,
         bootstrap: WorkerBootstrapPayload,
     ) -> Result<Option<(String, String)>> {
+        let explicit_node_id = candidate_provider
+            .endpoint_url
+            .as_deref()
+            .and_then(|u| u.strip_prefix("node://"))
+            .map(|s| s.trim_end_matches('/').trim())
+            .filter(|s| !s.is_empty());
+
         let candidates: Vec<Arc<StandbyNodeRecord>> = self
             .standby_nodes
             .iter()
@@ -204,16 +214,49 @@ impl TunnelRegistry {
             .collect();
 
         let mut chosen: Option<(Arc<StandbyNodeRecord>, String)> = None;
-        for node in candidates {
-            if node.vram_mb < vram_required_mb {
-                continue;
+
+        if let Some(required_id) = explicit_node_id {
+            for node in candidates {
+                if node.node_id != required_id || node.vram_mb < vram_required_mb {
+                    continue;
+                }
+                let mut active = node.active_worker_id.lock().await;
+                if active.is_none() {
+                    let worker_id = format!("wrk-standby-{}", Uuid::new_v4());
+                    *active = Some(worker_id.clone());
+                    chosen = Some((Arc::clone(&node), worker_id));
+                    break;
+                }
             }
-            let mut active = node.active_worker_id.lock().await;
-            if active.is_none() {
-                let worker_id = format!("wrk-standby-{}", Uuid::new_v4());
-                *active = Some(worker_id.clone());
-                chosen = Some((Arc::clone(&node), worker_id));
-                break;
+        } else {
+            // Pass 1: prefer an idle standby node whose `node_id` matches `candidate_provider.id`.
+            for node in &candidates {
+                if node.node_id != candidate_provider.id || node.vram_mb < vram_required_mb {
+                    continue;
+                }
+                let mut active = node.active_worker_id.lock().await;
+                if active.is_none() {
+                    let worker_id = format!("wrk-standby-{}", Uuid::new_v4());
+                    *active = Some(worker_id.clone());
+                    chosen = Some((Arc::clone(node), worker_id));
+                    break;
+                }
+            }
+
+            // Pass 2: fall back to any other idle standby node in the pool with sufficient VRAM.
+            if chosen.is_none() {
+                for node in candidates {
+                    if node.node_id == candidate_provider.id || node.vram_mb < vram_required_mb {
+                        continue;
+                    }
+                    let mut active = node.active_worker_id.lock().await;
+                    if active.is_none() {
+                        let worker_id = format!("wrk-standby-{}", Uuid::new_v4());
+                        *active = Some(worker_id.clone());
+                        chosen = Some((Arc::clone(&node), worker_id));
+                        break;
+                    }
+                }
             }
         }
 
