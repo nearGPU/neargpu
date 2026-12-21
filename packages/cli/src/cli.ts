@@ -120,7 +120,7 @@ function usageText(): string {
     "  ngpu adapt jobs [--status <status>] [--base-model <modelId>] [--json]",
     "  ngpu adapt gate --baseline <scorecard.json> --candidate <scorecard.json> [--job-id <id>] [--max-regression-pct <n>] [--json]",
     "  ngpu keys list [--json]",
-    "  ngpu keys create [--name <label>] [--models <id1,id2>] [--json]",
+    "  ngpu keys create [--name <label>] [--models <id1,id2>] [--provider <providerId>] [--json]",
     "  ngpu keys revoke <keyId> [--json]",
     "  ngpu node join [--gateway-url <url>] [--cluster-token <token>] [--node-id <id>] [--vram-mb <mb>] [--once]",
     "  ngpu fleet [--json]",
@@ -1463,12 +1463,17 @@ export async function runNgpuCli(
           deps.stdout("No API keys found.");
         } else {
           for (const k of keys) {
-            const status = k.revokedAt ? "revoked" : "active";
+            const status =
+              k.revokedAt || k.enabled === false ? "revoked" : "active";
             const allowed = Array.isArray(k.allowedModels)
               ? (k.allowedModels as string[]).join(",")
               : "*";
+            const pinnedProv =
+              typeof k.providerId === "string" && k.providerId.length > 0
+                ? k.providerId
+                : "default";
             deps.stdout(
-              `${String(k.id)}\t${String(k.prefix)}...\t${status}\tmodels=${allowed}\t${String(k.name)}`,
+              `${String(k.id)}\t${String(k.prefix)}...\t${status}\tmodels=${allowed}\tprovider=${pinnedProv}\t${String(k.name)}`,
             );
           }
         }
@@ -1478,6 +1483,8 @@ export async function runNgpuCli(
       if (action === "create") {
         const name = asString(opts.name) ?? "harness-key";
         const allowedModels = splitCsv(opts.models);
+        const providerId =
+          asString(opts.provider) ?? asString(opts["provider-id"]);
         const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/keys`, {
           method: "POST",
           headers: {
@@ -1487,6 +1494,7 @@ export async function runNgpuCli(
           body: JSON.stringify({
             name,
             ...(allowedModels.length > 0 ? { allowedModels } : {}),
+            ...(providerId ? { providerId } : {}),
             ...(asString(opts.org)
               ? { organizationId: asString(opts.org) }
               : {}),
@@ -1501,8 +1509,12 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
+          const pinNote =
+            typeof body.providerId === "string" && body.providerId.length > 0
+              ? ` [provider=${body.providerId}]`
+              : "";
           deps.stdout(
-            `Created API key (${String(body.id)}):\n${String(body.rawKey)}`,
+            `Created API key (${String(body.id)})${pinNote}:\n${String(body.rawKey)}`,
           );
         }
         return 0;

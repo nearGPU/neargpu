@@ -10,7 +10,7 @@
 
 ## 3. Operator CLI & Benchmark Runner Provider Targeting
 
-- [ ] 3.1 Add `--provider <providerId>` to `ngpu keys create` and pinned-provider display in `ngpu keys list` in `packages/cli`, add `--provider <providerId>` (scoped key pinning, manual `--api-key` `model@provider` fallback, and scorecard `providerId` attribution) in `packages/bench`, add unit tests in `packages/cli` and `packages/bench`, and document CLI key pinning and per-provider benchmarking in `docs/benchmarks.md` and `docs/developer-guide.md`, verifying `bun run check` passes
+- [x] 3.1 Add `--provider <providerId>` to `ngpu keys create` and pinned-provider display in `ngpu keys list` in `packages/cli`, add `--provider <providerId>` (scoped key pinning, manual `--api-key` `model@provider` fallback, and scorecard `providerId` attribution) in `packages/bench`, add unit tests in `packages/cli` and `packages/bench`, and document CLI key pinning and per-provider benchmarking in `docs/benchmarks.md` and `docs/developer-guide.md`, verifying `bun run check` passes
 
 ## 4. Offline End-to-End Multi-Provider Targeting Verification
 

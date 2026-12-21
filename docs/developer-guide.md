@@ -221,6 +221,20 @@ bun run ngpu deployments create \
 
 Inspect `bun run ngpu fleet` and `bun run ngpu usage --model qwen-fast-unload` during a traffic burst: the gateway wakes `mac-studio-01` first at `$0/hr`, bursts additional replicas onto `runpod-burst` only while concurrent requests exceed `2`, and reaps every cloud pod back to zero once idle.
 
+When you want explicit control over which GPU backend handles a session—for example, running `OpenCode` against your standby Mac while pinning `Pi` or a benchmark rollout to `runpod-burst` concurrently—target the provider directly via `<modelId>@<providerId>` or issue a provider-pinned key:
+
+```bash
+# Switch backends on demand from any harness or interactive /model picker
+opencode run -m neargpu/qwen-fast-unload@office-mac-pool "Review crates/gateway/src/proxy.rs"
+opencode run -m neargpu/qwen-fast-unload@runpod-burst "Review crates/gateway/src/coordinator.rs"
+
+# Or pin a dedicated harness key to a specific GPU backend
+bun run ngpu keys create \
+  --name pi-cloud-key \
+  --models qwen-fast-unload \
+  --provider runpod-burst
+```
+
 ### Step 4: Accelerate decode speed and gate custom quantizations (ML systems engineer)
 
 When serving 30B+ coding models or adapting weights to an internal codebase, you can speed up multi-line code edits using zero-draft N-gram speculative decoding (`--spec-type ngram-mod`), mount S3-backed LoRA `.gguf` adapters (`ngpu adapters push`), or run importance-matrix quantization (`ngpu adapt quantize`).

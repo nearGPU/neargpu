@@ -417,9 +417,42 @@ describe("@neargpu/cli (`ngpu`)", () => {
       const listedKeys = JSON.parse(keyList.out[0]!).keys as Array<{
         id: string;
         revokedAt: string | null;
+        providerId: string | null;
       }>;
       expect(listedKeys[0]!.id).toBe(createdKey.id);
       expect(listedKeys[0]!.revokedAt).not.toBeNull();
+      expect(listedKeys[0]!.providerId).toBeNull();
+
+      // Issue a provider-pinned key via `ngpu keys create --provider` and inspect human-readable `ngpu keys list`
+      const pinnedCreate = await run([
+        "keys",
+        "create",
+        "--name",
+        "pi-aws-burst",
+        "--models",
+        "qwen-cli",
+        "--provider",
+        "aws-burst",
+      ]);
+      expect(pinnedCreate.code).toBe(0);
+      expect(pinnedCreate.out[0]).toContain("[provider=aws-burst]");
+
+      const humanKeysList = await run(["keys", "list"]);
+      expect(humanKeysList.code).toBe(0);
+      expect(
+        humanKeysList.out.some(
+          (line) =>
+            line.includes("provider=aws-burst") &&
+            line.includes("pi-aws-burst"),
+        ),
+      ).toBe(true);
+      expect(
+        humanKeysList.out.some(
+          (line) =>
+            line.includes("provider=default") &&
+            line.includes("opencode-macbook"),
+        ),
+      ).toBe(true);
 
       // Join standby Mac node via `ngpu node join`
       const joinRes = await run([

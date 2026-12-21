@@ -24,6 +24,7 @@ export interface RunBenchmarkOptions {
   suite: SuiteKind;
   harness: HarnessKind;
   modelId: string;
+  providerId?: string;
   gatewayUrl: string;
   controlPlaneUrl: string;
   outputDir: string;
@@ -50,22 +51,53 @@ export interface RunBenchmarkOutput {
   scorecardMdPath: string;
 }
 
+function splitModelAndProvider(
+  rawModelId: string,
+  explicitProviderId?: string,
+): { baseModelId: string; providerId?: string } {
+  const trimmedModel = rawModelId.trim();
+  const trimmedProv = explicitProviderId?.trim() || undefined;
+  const atIdx = trimmedModel.indexOf("@");
+  if (atIdx > 0 && atIdx < trimmedModel.length - 1) {
+    const base = trimmedModel.slice(0, atIdx).trim();
+    const inlineProv = trimmedModel.slice(atIdx + 1).trim();
+    return {
+      baseModelId: base,
+      providerId: trimmedProv ?? (inlineProv || undefined),
+    };
+  }
+  return {
+    baseModelId: trimmedModel,
+    providerId: trimmedProv,
+  };
+}
+
 export async function runBenchmark(
   opts: RunBenchmarkOptions,
 ): Promise<RunBenchmarkOutput> {
   const runId = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const startedAt = new Date().toISOString();
+  const { baseModelId, providerId } = splitModelAndProvider(
+    opts.modelId,
+    opts.providerId,
+  );
 
   let apiKey = opts.apiKey;
   let apiKeyId = opts.apiKeyId;
+  let harnessModelId = baseModelId;
   if (!apiKey) {
     const provisioned = await provisionScopedBenchmarkKey(
       opts.controlPlaneUrl,
-      opts.modelId,
+      baseModelId,
       runId,
+      providerId,
     );
     apiKey = provisioned.apiKey;
     apiKeyId = provisioned.apiKeyId;
+  } else if (providerId) {
+    // When using a caller-supplied API key alongside `--provider`, qualify `model@provider`
+    // so both built-in and external CLI harnesses target the chosen backend without needing a new key.
+    harnessModelId = `${baseModelId}@${providerId}`;
   }
 
   let tasks: BenchTask[];
@@ -105,7 +137,7 @@ export async function runBenchmark(
             {
               gatewayUrl: opts.gatewayUrl,
               apiKey,
-              modelId: opts.modelId,
+              modelId: harnessModelId,
               timeoutMs: opts.timeoutMs ?? 180_000,
               maxTurns: opts.maxTurns,
               binaryOverride: opts.binaryOverride,
@@ -118,7 +150,7 @@ export async function runBenchmark(
         : await evaluatePolyglotTask(task, adapter, {
             gatewayUrl: opts.gatewayUrl,
             apiKey,
-            modelId: opts.modelId,
+            modelId: harnessModelId,
             timeoutMs: opts.timeoutMs ?? 120_000,
             maxTurns: opts.maxTurns,
             binaryOverride: opts.binaryOverride,
@@ -127,7 +159,9 @@ export async function runBenchmark(
     results.push(res);
     predictions.push({
       instance_id: task.instanceId,
-      model_name_or_path: `${opts.harness}/${opts.modelId}`,
+      model_name_or_path: providerId
+        ? `${opts.harness}/${baseModelId}@${providerId}`
+        : `${opts.harness}/${baseModelId}`,
       model_patch: res.modelPatch,
     });
   }
@@ -137,7 +171,7 @@ export async function runBenchmark(
 
   const telemetry = await fetchControlPlaneTelemetry(opts.controlPlaneUrl, {
     apiKeyId,
-    modelId: apiKeyId ? undefined : opts.modelId,
+    modelId: apiKeyId ? undefined : baseModelId,
     limit: 1000,
   });
 
@@ -146,7 +180,8 @@ export async function runBenchmark(
     runId,
     suite: opts.suite,
     harness: opts.harness,
-    modelId: opts.modelId,
+    modelId: baseModelId,
+    providerId,
     gatewayUrl: opts.gatewayUrl,
     startedAt,
     completedAt,
