@@ -14,7 +14,7 @@
 
 ## 4. `ngpu` CLI Interconnect Flags & Multi-Mac Thunderbolt Documentation
 
-- [ ] 4.1 Add `--peer-addr <ip>` and `--rdma-device <iface>` to `ngpu node join`, support `--engine mlx` on `ngpu models push`, and display standby `peerAddr` and RDMA capability in `ngpu fleet` in `packages/cli` (`src/cli.ts`), add CLI unit tests in `packages/cli/src/cli.test.ts`, and document Thunderbolt 4 (`ring`) and Thunderbolt 5 RDMA (`jaccl`) multi-Mac gang clustering in `docs/local-development.md`, `docs/cloud-deployment.md`, and `docs/developer-guide.md`, verifying `bun run check` passes
+- [x] 4.1 Add `--peer-addr <ip>` and `--rdma-device <iface>` to `ngpu node join`, support `--engine mlx` on `ngpu models push`, and display standby `peerAddr` and RDMA capability in `ngpu fleet` in `packages/cli` (`src/cli.ts`), add CLI unit tests in `packages/cli/src/cli.test.ts`, and document Thunderbolt 4 (`ring`) and Thunderbolt 5 RDMA (`jaccl`) multi-Mac gang clustering in `docs/local-development.md`, `docs/cloud-deployment.md`, and `docs/developer-guide.md`, verifying `bun run check` passes
 
 ## 5. Offline End-to-End Two-Node Gang Pooling, Failover & Atomic Scale-to-Zero Verification
 

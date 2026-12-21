@@ -875,4 +875,210 @@ describe("@neargpu/cli (`ngpu`)", () => {
       await rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test("registers gang:// Thunderbolt providers, pushes --engine mlx models, forwards --peer-addr/--rdma-device on node join, and displays fleet interconnect metadata", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-gang-"));
+    const configPath = join(tmp, "config.json");
+    const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+
+    try {
+      await bootstrapSchema(db, pglite);
+      const auth = createAuth(db, {
+        baseURL: "http://cp.local",
+        secret: "test-secret-with-at-least-32-characters-long!!",
+      });
+      const app = createControlPlaneApp({
+        db,
+        auth,
+        internalSharedSecret: "internal-gang-sec",
+        credentialsEncryptionSecret: "test-provider-encryption-secret!!",
+      });
+
+      const fetchImpl: typeof fetch = (async (input, init) => {
+        const req =
+          input instanceof Request ? input : new Request(String(input), init);
+        const url = new URL(req.url);
+        if (url.host === "gw.local" && url.pathname === "/internal/fleet") {
+          return Response.json({
+            workers: [
+              {
+                workerId: "wrk-gang-42",
+                modelId: "qwen-72b-mlx",
+                inFlight: 1,
+                idleMs: 0,
+                inferenceBaseUrl: "tunnel://wrk-gang-42",
+              },
+            ],
+            standbyNodes: [
+              {
+                nodeId: "mac-studio-0",
+                hostname: "mac-studio-0.local",
+                vramMb: 65536,
+                peerAddr: "169.254.10.1",
+                rdmaDevice: "rdma_en2",
+                rdmaCapable: true,
+                busy: true,
+                activeWorkerId: "wrk-gang-42",
+              },
+              {
+                nodeId: "mac-studio-1",
+                hostname: "mac-studio-1.local",
+                vramMb: 65536,
+                peerAddr: "169.254.10.2",
+                rdmaCapable: false,
+                busy: true,
+                activeWorkerId: "wrk-gang-42",
+              },
+            ],
+          });
+        }
+        return await app.fetch(req);
+      }) as typeof fetch;
+
+      const spawned: SpawnCommandRequest[] = [];
+      const run = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const code = await runNgpuCli(args, {
+          fetchImpl,
+          configPath,
+          env: {},
+          stdout: (l) => out.push(l),
+          stderr: (l) => err.push(l),
+          spawnCommand: async (req) => {
+            spawned.push(req);
+            return 0;
+          },
+        });
+        return { code, out, err };
+      };
+
+      expect(
+        (
+          await run([
+            "login",
+            "--control-plane-url",
+            "http://cp.local",
+            "--gateway-url",
+            "http://gw.local",
+            "--cluster-token",
+            "cluster-gang-tok",
+            "--email",
+            "gang@local.inference",
+            "--password",
+            "GangSecurePassword123!",
+            "--sign-up",
+          ])
+        ).code,
+      ).toBe(0);
+
+      // 1. Register multi-Mac Thunderbolt gang provider
+      const provRes = await run([
+        "providers",
+        "add",
+        "--id",
+        "tb-gang",
+        "--name",
+        "Thunderbolt 2-Mac Gang",
+        "--kind",
+        "remote-node",
+        "--endpoint-url",
+        "gang://mac-studio-0,mac-studio-1?transport=auto",
+        "--json",
+      ]);
+      expect(provRes.code).toBe(0);
+
+      // 2. Push MLX distributed model (`--engine mlx`, defaults format to `safetensors`)
+      const mlxPush = await run([
+        "models",
+        "push",
+        "--id",
+        "qwen-72b-mlx",
+        "--s3-uri",
+        "s3://inference-weights/qwen-72b-mlx-4bit",
+        "--engine",
+        "mlx",
+        "--vram-mb",
+        "98304",
+        "--skip-seed",
+        "--json",
+      ]);
+      expect(mlxPush.code).toBe(0);
+      const listedModels = await run(["models", "list", "--json"]);
+      const modelsArr = JSON.parse(listedModels.out[0]!).models as Array<{
+        id: string;
+        engine: string;
+        format: string;
+        vramRequiredMb: number;
+      }>;
+      expect(modelsArr).toEqual([
+        expect.objectContaining({
+          id: "qwen-72b-mlx",
+          engine: "mlx",
+          format: "safetensors",
+          vramRequiredMb: 98304,
+        }),
+      ]);
+
+      // 3. Join standby Mac with Thunderbolt IP + TB5 RDMA device flags
+      const joinRes = await run([
+        "node",
+        "join",
+        "--node-agent-bin",
+        "/usr/local/bin/neargpu-node-agent",
+        "--node-id",
+        "mac-studio-0",
+        "--vram-mb",
+        "65536",
+        "--peer-addr",
+        "169.254.10.1",
+        "--rdma-device",
+        "rdma_en2",
+        "--once",
+      ]);
+      expect(joinRes.code).toBe(0);
+      expect(spawned[0]!.cmd).toEqual([
+        "/usr/local/bin/neargpu-node-agent",
+        "standby",
+        "--gateway-url",
+        "http://gw.local",
+        "--cluster-token",
+        "cluster-gang-tok",
+        "--node-id",
+        "mac-studio-0",
+        "--vram-mb",
+        "65536",
+        "--peer-addr",
+        "169.254.10.1",
+        "--rdma-device",
+        "rdma_en2",
+        "--once",
+      ]);
+
+      // 4. Verify human-readable `ngpu fleet` prints peerAddr and RDMA capability
+      const fleetHuman = await run(["fleet"]);
+      expect(fleetHuman.code).toBe(0);
+      expect(
+        fleetHuman.out.some(
+          (line) =>
+            line.includes("mac-studio-0") &&
+            line.includes("peer=169.254.10.1") &&
+            line.includes("rdma=rdma_en2") &&
+            line.includes("worker=wrk-gang-42"),
+        ),
+      ).toBe(true);
+      expect(
+        fleetHuman.out.some(
+          (line) =>
+            line.includes("mac-studio-1") &&
+            line.includes("peer=169.254.10.2") &&
+            line.includes("rdma=none") &&
+            line.includes("worker=wrk-gang-42"),
+        ),
+      ).toBe(true);
+    } finally {
+      await close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

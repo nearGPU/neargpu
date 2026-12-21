@@ -210,6 +210,58 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
 > [!NOTE]
 > While idle, `neargpu-node-agent standby` uses `0 MB` of Metal GPU memory and sends `20s` WebSocket `Ping` keepalives. When a coding request arrives, the Gateway wakes `llama-server` over the WebSocket, streams SSE tokens back, and sends `StopEngine` once `idleTimeoutSec` elapses. If the standby Mac is asleep, disconnected, or saturated past `maxConcurrentPerWorker`, the Gateway automatically fails over or scales out (`1 -> maxReplicas`) across `fallbackProviderIds`.
 
+### Cluster multiple Thunderbolt-connected Macs into one unified gang (`gang://`)
+
+When a model's memory footprint exceeds any single Mac's unified memory (for example, running a 70B–120B checkpoint across two `64 GB` Macs for `128 GB` combined capacity), cable the Macs directly over Thunderbolt and register a `gang://` provider. `nearGPU` supports both Thunderbolt 3/4 IP Bridge TCP collectives (`ring`, `169.254.x.x`) and macOS 26.2+ Thunderbolt 5 RDMA (`jaccl`, `--rdma-device`) while keeping HTTP/SSE ingress routed solely through Rank `0`'s outbound WebSocket tunnel.
+
+1. Assign static link-local Thunderbolt Bridge addresses on each Mac (for example, `169.254.10.1` on Mac 0 and `169.254.10.2` on Mac 1), then register a `gang://` provider and an `--engine mlx` (or `--engine mistral-rs`) deployment:
+
+   ```bash
+   bun run ngpu providers add \
+     --id tb-mac-gang \
+     --name "Thunderbolt 2-Mac Gang" \
+     --kind remote-node \
+     --endpoint-url "gang://mac-studio-0,mac-studio-1?transport=auto"
+
+   bun run ngpu models push \
+     --id qwen-72b-mlx \
+     --engine mlx \
+     --s3-uri s3://inference-weights/qwen-72b-mlx-4bit \
+     --vram-mb 98304 \
+     --skip-seed
+
+   bun run ngpu deployments create \
+     --id dep-qwen-72b-gang \
+     --model qwen-72b-mlx \
+     --provider tb-mac-gang \
+     --fallback-providers local-aws-emulator \
+     --idle-timeout 300
+   ```
+
+2. Join each Mac to the Gateway, passing `--peer-addr` for the Thunderbolt Bridge IP and optional `--rdma-device` on Thunderbolt 5 Macs with RDMA enabled:
+
+   ```bash
+   # On Mac 0 (Rank 0 head node; omit --rdma-device on Thunderbolt 3/4 Macs to auto-select TCP ring)
+   bun run ngpu node join \
+     --gateway-url http://<gateway-host>:8080 \
+     --cluster-token local-dev-cluster-token \
+     --node-id mac-studio-0 \
+     --vram-mb 65536 \
+     --peer-addr 169.254.10.1 \
+     --rdma-device rdma_en2
+
+   # On Mac 1 (Rank 1 headless collective follower)
+   bun run ngpu node join \
+     --gateway-url http://<gateway-host>:8080 \
+     --cluster-token local-dev-cluster-token \
+     --node-id mac-studio-1 \
+     --vram-mb 65536 \
+     --peer-addr 169.254.10.2 \
+     --rdma-device rdma_en2
+   ```
+
+3. Run `bun run ngpu fleet` to confirm both Macs report their Thunderbolt `peer=` address and `rdma=` status. When idle timeout elapses—or if any gang member disconnects mid-session—the Gateway fences and unloads every rank atomically so surviving Macs never leak unified memory.
+
 ### Speculative decoding, LoRA mounting & `imatrix` adaptation (`ngpu adapt`)
 
 Enable zero-draft N-gram speculative decoding (`ngram-mod`), attach S3-backed LoRA `.gguf` adapters, or run domain-calibrated importance-matrix quantization (`llama-imatrix` + `llama-quantize`) gated on `@neargpu/bench` scorecards:

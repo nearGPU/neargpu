@@ -221,6 +221,20 @@ bun run ngpu deployments create \
 
 Inspect `bun run ngpu fleet` and `bun run ngpu usage --model qwen-fast-unload` during a traffic burst: the gateway wakes `mac-studio-01` first at `$0/hr`, bursts additional replicas onto `runpod-burst` only while concurrent requests exceed `2`, and reaps every cloud pod back to zero once idle.
 
+If you have two or more Macs cabled directly via Thunderbolt, you can also pool their unified memory into one logical scale-to-zero worker (`gang://<node0>,<node1>?transport=auto`) for models that do not fit on a single machine. With `transport=auto`, the gateway negotiates zero-copy RDMA (`jaccl`) when every member joins with `--rdma-device` on macOS 26.2+ Thunderbolt 5 hardware, falls back to TCP `ring` over Thunderbolt 3/4 IP Bridge (`--peer-addr 169.254.10.x`), fences all ranks atomically on idle or disconnect, and spills over to `--fallback-providers` whenever any member Mac is offline:
+
+```bash
+bun run ngpu providers add \
+  --id office-tb-gang \
+  --name "Office Thunderbolt Mac Gang" \
+  --kind remote-node \
+  --endpoint-url "gang://mac-studio-01,mac-studio-02?transport=auto"
+
+# Join Rank 0 and Rank 1 on their respective Macs (add --rdma-device rdma_en2 on TB5 RDMA)
+bun run ngpu node join --node-id mac-studio-01 --vram-mb 65536 --peer-addr 169.254.10.1
+bun run ngpu node join --node-id mac-studio-02 --vram-mb 65536 --peer-addr 169.254.10.2
+```
+
 When you want explicit control over which GPU backend handles a session—for example, running `OpenCode` against your standby Mac while pinning `Pi` or a benchmark rollout to `runpod-burst` concurrently—target the provider directly via `<modelId>@<providerId>` or issue a provider-pinned key:
 
 ```bash

@@ -109,7 +109,7 @@ function usageText(): string {
     "  ngpu providers list [--json]",
     "  ngpu providers add --id <id> --name <name> --kind <aws-ec2|akash|openstack|prime-intellect|runpod|remote-node> [options]",
     "  ngpu models list [--json]",
-    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--file <local.gguf> | --skip-seed] [--spec-type <mode>] [options]",
+    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--engine <llama-server|mistral-rs|mlx>] [--file <local.gguf> | --skip-seed] [--spec-type <mode>] [options]",
     "  ngpu adapters list [--base-model <modelId>] [--json]",
     "  ngpu adapters push --id <id> --s3-uri <s3://bucket/key> [--base-model <modelId>] [--file <lora.gguf> | --skip-seed] [options]",
     "  ngpu adapters delete <adapterId> [--json]",
@@ -122,7 +122,7 @@ function usageText(): string {
     "  ngpu keys list [--json]",
     "  ngpu keys create [--name <label>] [--models <id1,id2>] [--provider <providerId>] [--json]",
     "  ngpu keys revoke <keyId> [--json]",
-    "  ngpu node join [--gateway-url <url>] [--cluster-token <token>] [--node-id <id>] [--vram-mb <mb>] [--once]",
+    "  ngpu node join [--gateway-url <url>] [--cluster-token <token>] [--node-id <id>] [--vram-mb <mb>] [--peer-addr <ip>] [--rdma-device <iface>] [--once]",
     "  ngpu fleet [--json]",
     "  ngpu usage [--model <modelId>] [--key-id <apiKeyId>] [--limit <n>] [--json]",
     "",
@@ -351,6 +351,8 @@ export async function runNgpuCli(
       limit: { type: "string" },
       // node join
       "node-id": { type: "string" },
+      "peer-addr": { type: "string" },
+      "rdma-device": { type: "string" },
       "cache-dir": { type: "string" },
       once: { type: "boolean" },
     },
@@ -801,8 +803,9 @@ export async function runNgpuCli(
         const displayName =
           asString(opts.name) ?? (localFile ? basename(localFile) : id);
         const hfRepo = asString(opts["hf-repo"]) ?? `local/${id}`;
-        const format = asString(opts.format) ?? "gguf";
         const engine = asString(opts.engine) ?? "llama-server";
+        const format =
+          asString(opts.format) ?? (engine === "mlx" ? "safetensors" : "gguf");
         const vramRequiredMb = asInt(opts["vram-mb"], "vram-mb") ?? 8192;
         const contextLength =
           asInt(opts["context-length"], "context-length") ?? 32768;
@@ -1574,6 +1577,14 @@ export async function runNgpuCli(
       if (vramMb !== undefined) {
         args.push("--vram-mb", String(vramMb));
       }
+      const peerAddr = asString(opts["peer-addr"]);
+      if (peerAddr) {
+        args.push("--peer-addr", peerAddr);
+      }
+      const rdmaDevice = asString(opts["rdma-device"]);
+      if (rdmaDevice) {
+        args.push("--rdma-device", rdmaDevice);
+      }
       if (opts.once) {
         args.push("--once");
       }
@@ -1623,8 +1634,22 @@ export async function runNgpuCli(
           );
         }
         for (const n of standbyNodes) {
+          const peer =
+            typeof n.peerAddr === "string" && n.peerAddr.length > 0
+              ? ` peer=${n.peerAddr}`
+              : "";
+          const rdma =
+            typeof n.rdmaDevice === "string" && n.rdmaDevice.length > 0
+              ? ` rdma=${n.rdmaDevice}`
+              : n.rdmaCapable === true
+                ? " rdma=capable"
+                : " rdma=none";
+          const workerTag =
+            typeof n.activeWorkerId === "string" && n.activeWorkerId.length > 0
+              ? ` worker=${n.activeWorkerId}`
+              : "";
           deps.stdout(
-            `  [standby] ${String(n.nodeId)} host=${String(n.hostname)} vram=${String(n.vramMb)}MiB busy=${Boolean(n.busy)}`,
+            `  [standby] ${String(n.nodeId)} host=${String(n.hostname)} vram=${String(n.vramMb)}MiB busy=${Boolean(n.busy)}${peer}${rdma}${workerTag}`,
           );
         }
       }
