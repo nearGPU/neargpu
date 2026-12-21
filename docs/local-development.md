@@ -357,9 +357,10 @@ bun run ngpu deployments create \
 Sizing and behavior to expect:
 
 - **`--vram-mb`:** use the weights file size plus a few GB for the context cache, and keep it at or below what the node advertises. `26000` suits a 19.2 GB file.
-- **Context:** each `llama-server` request slot gets the full `--context-length` (four slots of `32768` with `llama.cpp` 1.2.0), so concurrent requests do not split it.
+- **Context:** `--context-length` sizes one pool that all request slots share (`llama.cpp` 1.2.0 opens four slots). One request can use the whole pool, and concurrent requests add up against it. Size it for your largest prompt plus whatever runs at the same time; a coding agent can send more than 25,000 tokens of instructions and tool definitions before the first user message.
+- **Changing a model:** models have no update or delete route. To change the context length or engine arguments, push a second model id with `--skip-seed` and the same `--s3-uri`, then create a deployment for it. A standby node serves one model at a time, so a request for the other model returns `503` until the idle timeout releases the node or you restart the node agent.
 - **Disk:** a pushed model is stored three times under `.data/`: your download in `models/`, the shards in `s3-overflow/`, and the reassembled file in `worker-cache/`. Delete the `models/` copy if you will not push it again.
-- **Reasoning models:** models that think before answering can spend hundreds of tokens on a one-line reply. Use streaming or a client timeout of several minutes.
+- **Reasoning models:** models that think before answering can spend hundreds of tokens on a one-line reply. Use streaming and a client timeout of several minutes: the Gateway waits at most 300 seconds for a worker's response headers, and a non-streaming request only gets them once the whole reply is ready, so a slower one returns `502`. A request can lower the effort with `"reasoning_effort": "low"` when the model's chat template supports levels. To change the default for every request, register the model through `POST /api/v1/models` with `"extraArgs": ["--reasoning-effort", "low"]` in `engineConfig`; `ngpu models push` has no flag for it.
 
 ### Expose the Gateway to your LAN
 

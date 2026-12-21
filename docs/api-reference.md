@@ -204,6 +204,7 @@ Lists (`GET`) or registers (`POST`, requires `Authorization: Bearer <SESSION_TOK
 ```
 
 - Optional `engineConfig.speculativeDecoding.mode`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"`, `"draft-simple"`, or `"draft-eagle3"` (`draftModelS3Uri` starting with `s3://` is required for `"draft-simple"` and `"draft-eagle3"`).
+- Optional `engineConfig.extraArgs`: up to 512 strings appended to the `llama-server` command line after the generated arguments, for example `["--reasoning-effort", "low"]`.
 
 **Response (`201 Created`):** `{"id": "qwen-coder"}`
 
