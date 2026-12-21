@@ -14,7 +14,7 @@
 
 ## 4. Offline End-to-End Multi-Provider Targeting Verification
 
-- [ ] 4.1 Extend `scripts/e2e-offline.ts` to verify that a single catalog model (`qwen-hybrid`) can be routed explicitly to both `mac-standby-e2e` (over `/internal/tunnel`) and `local-aws-emulator` (emulated EC2) via `model@provider`, `x-ngpu-provider`, and a provider-pinned `ngpu_sk_...` harness key while advertising `<modelId>@<providerId>` on `GET /v1/models`, verifying `bun run check` and `bun run e2e:offline` pass
+- [x] 4.1 Extend `scripts/e2e-offline.ts` to verify that a single catalog model (`qwen-hybrid`) can be routed explicitly to both `mac-standby-e2e` (over `/internal/tunnel`) and `local-aws-emulator` (emulated EC2) via `model@provider`, `x-ngpu-provider`, and a provider-pinned `ngpu_sk_...` harness key while advertising `<modelId>@<providerId>` on `GET /v1/models`, verifying `bun run check` and `bun run e2e:offline` pass
 
 ## Workflow follow-up
 

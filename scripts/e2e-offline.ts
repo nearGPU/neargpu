@@ -109,7 +109,7 @@ async function main() {
   });
 
   try {
-    console.log("==> [1/12] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
+    console.log("==> [1/13] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
     const seedProc = spawn({
       cmd: [
         "./target/debug/neargpu-node-agent",
@@ -129,7 +129,7 @@ async function main() {
     assert(seedExit === 0, `seed-s3 exited with code ${seedExit}`);
 
     console.log(
-      "==> [2/12] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...",
+      "==> [2/13] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...",
     );
     const cpProc = spawn({
       cmd: ["bun", "apps/control-plane/src/server.ts"],
@@ -149,7 +149,7 @@ async function main() {
     await waitForHttpOk(`${CONTROL_PLANE_URL}/health`);
 
     console.log(
-      "==> [3/12] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...",
+      "==> [3/13] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...",
     );
     const gwProc = spawn({
       cmd: ["./target/debug/neargpu-gateway"],
@@ -183,7 +183,7 @@ async function main() {
     children.push(recProc);
 
     console.log(
-      "==> [4/12] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first & speculative topologies...",
+      "==> [4/13] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first & speculative topologies...",
     );
     const unauthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`);
     assert(
@@ -354,7 +354,7 @@ async function main() {
     console.log("    Verified initial scale = 0 (zero active GPU workers).");
 
     console.log(
-      "==> [5/12] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...",
+      "==> [5/13] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...",
     );
     const t0 = performance.now();
     const streamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
@@ -459,7 +459,7 @@ async function main() {
     );
 
     console.log(
-      "==> [6/12] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...",
+      "==> [6/13] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...",
     );
     const tWarm = performance.now();
     const warmRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
@@ -490,7 +490,7 @@ async function main() {
     );
 
     console.log(
-      "==> [7/12] Running real `opencode` CLI harness against private gateway...",
+      "==> [7/13] Running real `opencode` CLI harness against private gateway...",
     );
     const ocTmpHome = "/tmp/neargpu-opencode-home";
     const ocWorkdir = "/tmp/neargpu-opencode-work";
@@ -540,7 +540,7 @@ async function main() {
     );
 
     console.log(
-      "==> [8/12] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
+      "==> [8/13] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
     );
     const baselineScorecardPath = join(cliTmpDir, "baseline-scorecard.json");
     const benchOutDir = await mkdtemp(join(tmpdir(), "neargpu-e2e-bench-"));
@@ -591,7 +591,7 @@ async function main() {
     }
 
     console.log(
-      `==> [9/12] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
+      `==> [9/13] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
 
@@ -602,7 +602,7 @@ async function main() {
     );
 
     console.log(
-      "==> [10/12] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel), streaming Metal inference & N-gram speculative decoding...",
+      "==> [10/13] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel), streaming Metal inference & N-gram speculative decoding...",
     );
     const standbyProc = spawn({
       cmd: [
@@ -793,7 +793,216 @@ async function main() {
     );
 
     console.log(
-      "==> [11/12] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
+      "==> [11/13] Verifying explicit multi-provider targeting (`GET /v1/models`, `model@provider`, `x-ngpu-provider`, and provider-pinned `ngpu_sk_...` key)...",
+    );
+    const modelsListRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    assert(
+      modelsListRes.ok,
+      `GET /v1/models failed with ${modelsListRes.status}`,
+    );
+    const modelsListBody = (await modelsListRes.json()) as {
+      data: Array<{ id: string }>;
+    };
+    const advertisedModelIds = modelsListBody.data.map((m) => m.id);
+    assert(
+      advertisedModelIds.includes("qwen-hybrid") &&
+        advertisedModelIds.includes("qwen-hybrid@mac-standby-e2e") &&
+        advertisedModelIds.includes("qwen-hybrid@local-aws-emulator"),
+      `Expected qwen-hybrid and provider-qualified targets in GET /v1/models, got ${JSON.stringify(advertisedModelIds)}`,
+    );
+
+    const pinnedEc2Key = await execNgpuJson<{
+      id: string;
+      providerId: string | null;
+      rawKey: string;
+    }>([
+      "keys",
+      "create",
+      "--name",
+      "e2e-pinned-ec2-harness-key",
+      "--models",
+      "qwen-hybrid",
+      "--provider",
+      "local-aws-emulator",
+    ]);
+    assert(
+      pinnedEc2Key.providerId === "local-aws-emulator",
+      `Expected providerId=local-aws-emulator on pinned key, got ${JSON.stringify(pinnedEc2Key)}`,
+    );
+
+    // 1. Wake `qwen-hybrid@mac-standby-e2e` over `/internal/tunnel`
+    const explicitMacRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid@mac-standby-e2e",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content:
+                "Reply with the exact word TARGET_MAC_OK and nothing else.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      explicitMacRes.ok,
+      `Explicit qwen-hybrid@mac-standby-e2e failed: ${explicitMacRes.status}`,
+    );
+    const explicitMacJson = (await explicitMacRes.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    const explicitMacReply =
+      explicitMacJson.choices[0]?.message.content.trim() ?? "";
+    console.log(
+      `    qwen-hybrid@mac-standby-e2e response: "${explicitMacReply}"`,
+    );
+    assert(
+      explicitMacReply.toUpperCase().includes("TARGET_MAC_OK"),
+      `Expected TARGET_MAC_OK from mac-standby-e2e, got "${explicitMacReply}"`,
+    );
+
+    // 2. While `mac-standby-e2e` is warm, send bare `qwen-hybrid` using the EC2-pinned key ->
+    //    must isolate worker pools and wake a second concurrent worker on `local-aws-emulator`!
+    const pinnedEc2Res = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${pinnedEc2Key.rawKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content:
+                "Reply with the exact word PINNED_EC2_OK and nothing else.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      pinnedEc2Res.ok,
+      `Pinned EC2 key completion failed: ${pinnedEc2Res.status}`,
+    );
+    const pinnedEc2Json = (await pinnedEc2Res.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    const pinnedEc2Reply =
+      pinnedEc2Json.choices[0]?.message.content.trim() ?? "";
+    console.log(
+      `    Pinned EC2 key (bare qwen-hybrid) response: "${pinnedEc2Reply}"`,
+    );
+    assert(
+      pinnedEc2Reply.toUpperCase().includes("PINNED_EC2_OK"),
+      `Expected PINNED_EC2_OK from pinned EC2 key, got "${pinnedEc2Reply}"`,
+    );
+
+    const dualProviderFleet = await execNgpuJson<{
+      workers: Array<{
+        workerId: string;
+        modelId: string;
+        providerId: string;
+        inferenceBaseUrl: string;
+      }>;
+    }>(["fleet"]);
+    const activeProviderIds = dualProviderFleet.workers
+      .filter((w) => w.modelId === "qwen-hybrid")
+      .map((w) => w.providerId)
+      .sort();
+    assert(
+      activeProviderIds.length === 2 &&
+        activeProviderIds[0] === "local-aws-emulator" &&
+        activeProviderIds[1] === "mac-standby-e2e",
+      `Expected concurrent warm workers on both local-aws-emulator and mac-standby-e2e, got ${JSON.stringify(dualProviderFleet.workers)}`,
+    );
+    console.log(
+      `    Verified 2 isolated concurrent workers for qwen-hybrid: ${activeProviderIds.join(" + ")}`,
+    );
+
+    // 3. Verify `x-ngpu-provider` overrides key pin and `qwen-hybrid@local-aws-emulator` hits warm EC2 worker
+    const headerOverrideRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${pinnedEc2Key.rawKey}`,
+          "x-ngpu-provider": "mac-standby-e2e",
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content: "Reply with the exact word HEADER_MAC_OK.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      headerOverrideRes.ok,
+      `x-ngpu-provider override failed: ${headerOverrideRes.status}`,
+    );
+
+    const explicitEc2Res = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid@local-aws-emulator",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content: "Reply with the exact word INLINE_EC2_OK.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      explicitEc2Res.ok,
+      `qwen-hybrid@local-aws-emulator warm hit failed: ${explicitEc2Res.status}`,
+    );
+
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 4}s for both targeted workers (standby tunnel + EC2) to scale down to zero...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
+    const afterDualTargetIdle = await execNgpuJson<{ workers: unknown[] }>([
+      "fleet",
+    ]);
+    assert(
+      afterDualTargetIdle.workers.length === 0,
+      `Expected 0 active workers after dual-provider idle unload, got ${afterDualTargetIdle.workers.length}`,
+    );
+
+    console.log(
+      "==> [12/13] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
     );
     standbyProc.kill("SIGTERM");
     await standbyProc.exited;
@@ -896,11 +1105,11 @@ async function main() {
       avgTtftMs: number | null;
     }>(["usage", "--model", "qwen-hybrid"]);
     assert(
-      hybridUsage.events === 2 &&
+      hybridUsage.events === 6 &&
         hybridUsage.promptTokens > 0 &&
         hybridUsage.completionTokens > 0 &&
         (hybridUsage.avgTtftMs ?? 0) > 0,
-      `Expected 2 streamed usage events for qwen-hybrid (tunnel + failover), got ${JSON.stringify(hybridUsage)}`,
+      `Expected 6 usage events for qwen-hybrid (tunnel + 4 explicit multi-provider requests + failover), got ${JSON.stringify(hybridUsage)}`,
     );
 
     const keyUsageData = (await (
@@ -929,7 +1138,7 @@ async function main() {
     );
 
     console.log(
-      "==> [12/12] Executing offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) into `aws/aws-emulator` S3 & `ngpu adapt gate` promotion...",
+      "==> [13/13] Executing offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) into `aws/aws-emulator` S3 & `ngpu adapt gate` promotion...",
     );
     const calibrationCorpusPath = join(cliTmpDir, "repo-calibration.txt");
     const calibrationText = [
@@ -1029,7 +1238,7 @@ async function main() {
     ).json()) as { usage: unknown[] };
 
     console.log(
-      `\n✅ ALL 12 OFFLINE END-TO-END, STANDBY TUNNEL, FAILOVER, SPECULATIVE & ADAPTATION STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
+      `\n✅ ALL 13 OFFLINE END-TO-END, STANDBY TUNNEL, EXPLICIT PROVIDER TARGETING, FAILOVER, SPECULATIVE & ADAPTATION STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
     );
   } finally {
     await cleanup();
