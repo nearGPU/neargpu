@@ -147,7 +147,7 @@ You can manage providers, model uploads, fallback deployments, API keys, and sec
 
 ### Authenticate and manage keys or models
 
-Log in against your local Control Plane (`~/.config/neargpu/config.json` is written with `0600` permissions) and inspect live fleet or token telemetry:
+Log in against your local Control Plane (`~/.config/neargpu/config.json` is written with `0600` permissions; set `NGPU_CONFIG_PATH` to use another file) and inspect live fleet or token telemetry. Sign up with any email except `operator@local.inference`: local seeding already creates that account, so `--sign-up` with it fails with `User already exists`.
 
 ```bash
 # Authenticate with email/password (or pass --device for browser device-code flow)
@@ -155,7 +155,7 @@ bun run ngpu login \
   --control-plane-url http://127.0.0.1:3001 \
   --gateway-url http://127.0.0.1:8080 \
   --cluster-token local-dev-cluster-token \
-  --email operator@local.inference \
+  --email admin@local.inference \
   --password "your-strong-local-password" \
   --sign-up
 
@@ -205,6 +205,8 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
      --node-id mac-studio-m2 \
      --vram-mb 65536
    ```
+
+   The Gateway listens on `127.0.0.1:8080` by default, so start it with `GATEWAY_PUBLIC_ADDR=0.0.0.0:8080` before another machine can join or send requests (see [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan) first). Set `--vram-mb` to the GPU memory that `llama-server --list-devices` reports on the joining Mac, minus some headroom: Metal exposes less than the installed memory (`53084 MiB` on a 64 GB M4 Max). Without the flag the node advertises `32768`.
 
 <!-- prettier-ignore -->
 > [!NOTE]
@@ -269,8 +271,129 @@ bun run e2e:offline
 
 ---
 
+## 8. Single Mac as Gateway and Worker (Standby Tunnel, No Reconciler)
+
+Sections 4 and 5 wake the model through emulated EC2 and `neargpu-local-reconciler`. To serve a model from one Mac to itself or to its LAN, a simpler layout is to run the Control Plane and Gateway natively and join the same machine as a `remote-node` standby worker. The reconciler is not involved.
+
+| Process                      | Runs as                            | Listens on                                  |
+| :--------------------------- | :--------------------------------- | :------------------------------------------ |
+| `aws/aws-emulator`           | Docker container                   | `127.0.0.1:9297`                            |
+| Control Plane                | Bun                                | `127.0.0.1:3001`                            |
+| Gateway                      | Native binary                      | `127.0.0.1:8080` (public), `127.0.0.1:8081` |
+| `neargpu-node-agent standby` | Native binary                      | Nothing; it dials out to the Gateway        |
+| `llama-server`               | Child of the node agent while warm | An ephemeral localhost port                 |
+
+Only the emulator needs Docker. It is still required in this layout because the worker loads weights only from S3-compatible storage (an `s3Uri` plus its manifest); it has no local-file path. To run without Docker, give the provider real S3 or R2 credentials instead.
+
+### Build release binaries
+
+```bash
+sfw cargo build --release --bin neargpu-gateway --bin neargpu-node-agent
+```
+
+The `ngpu` CLI looks for `./target/debug/neargpu-node-agent`, then `./target/release/neargpu-node-agent`; set `NODE_AGENT_BIN` to choose one. A machine that only joins as a worker needs `llama-server` (`brew install llama.cpp`) and `sfw cargo build --release -p neargpu-node-agent`, nothing else.
+
+### Start the stack
+
+Generate the secrets once into a git-ignored file, so every process and every restart uses the same values:
+
+```bash
+mkdir -p .data/stack
+(umask 077; cat > .data/stack/env <<EOF
+export INTERNAL_CONTROL_SECRET=$(openssl rand -hex 32)
+export GATEWAY_CLUSTER_TOKEN=$(openssl rand -hex 32)
+export BETTER_AUTH_SECRET=$(openssl rand -hex 32)
+export AWS_ENDPOINT_URL=https://127.0.0.1:9297
+export S3_ENDPOINT_URL=https://127.0.0.1:9297
+export GATEWAY_PUBLIC_CONTROL_URL=http://127.0.0.1:8080
+EOF
+)
+```
+
+Then start each process from the repository root, in its own terminal, after `. .data/stack/env`:
+
+```bash
+bun run emulator:up
+bun run control-plane:start
+./target/release/neargpu-gateway
+GATEWAY_CONTROL_URL=http://127.0.0.1:8080 NODE_ID=this-mac NODE_VRAM_MB=48000 \
+  ./target/release/neargpu-node-agent standby
+```
+
+Run the node agent from the repository root: it finds the emulator's CA and credentials under `.data/aws-emulator/9297/` by relative path. Pick `NODE_VRAM_MB` as described in section 6.
+
+### Register and serve a model
+
+```bash
+bun run ngpu login \
+  --control-plane-url http://127.0.0.1:3001 \
+  --gateway-url http://127.0.0.1:8080 \
+  --cluster-token "$GATEWAY_CLUSTER_TOKEN" \
+  --email admin@local.inference \
+  --password "your-strong-local-password" \
+  --sign-up
+
+bun run ngpu providers add --id local-mac --name "This Mac" --kind remote-node
+
+bun run ngpu models push \
+  --id my-model \
+  --file .data/models/my-model-Q4_K_M.gguf \
+  --s3-uri s3://inference-weights/my-model-Q4_K_M.gguf \
+  --s3-endpoint-url https://127.0.0.1:9297 \
+  --vram-mb 26000 \
+  --context-length 32768
+
+bun run ngpu deployments create \
+  --id dep-my-model \
+  --model my-model \
+  --provider local-mac \
+  --max-replicas 1 \
+  --max-concurrent 2 \
+  --idle-timeout 600
+```
+
+`bun run ngpu fleet` should list one standby node. The first `/v1/chat/completions` request for `my-model` then loads it; a 19.2 GB `Q4_K_M` file took about 10 seconds to first token on a 64 GB M4 Max.
+
+Sizing and behavior to expect:
+
+- **`--vram-mb`:** use the weights file size plus a few GB for the context cache, and keep it at or below what the node advertises. `26000` suits a 19.2 GB file.
+- **Context:** each `llama-server` request slot gets the full `--context-length` (four slots of `32768` with `llama.cpp` 1.2.0), so concurrent requests do not split it.
+- **Disk:** a pushed model is stored three times under `.data/`: your download in `models/`, the shards in `s3-overflow/`, and the reassembled file in `worker-cache/`. Delete the `models/` copy if you will not push it again.
+- **Reasoning models:** models that think before answering can spend hundreds of tokens on a one-line reply. Use streaming or a client timeout of several minutes.
+
+### Expose the Gateway to your LAN
+
+Everything above listens on localhost. Before you bind the Gateway to the network, close the local-development defaults:
+
+1. **Keep `GATEWAY_CLUSTER_TOKEN` set.** The `/internal/*` worker routes are served on the public listener as well.
+2. **Turn seeding off and revoke the dev key.** With seeding on, the Control Plane creates `operator@local.inference` with the password written in `apps/control-plane/src/server.ts`, and on every start it inserts a new enabled `ngpu_sk_local_dev_harness_key_0001` row, so a revoked dev key works again after the next restart. Add `export SEED_LOCAL_DEFAULTS=0` to `.data/stack/env`, restart the Control Plane, and revoke the key from the seeded account:
+
+   ```bash
+   export NGPU_CONFIG_PATH=$(mktemp -d)/operator.json
+   bun run ngpu login --control-plane-url http://127.0.0.1:3001 --gateway-url http://127.0.0.1:8080 \
+     --email operator@local.inference --password '<password from server.ts>'
+   bun run ngpu keys list
+   bun run ngpu keys revoke <keyId>
+   unset NGPU_CONFIG_PATH
+   ```
+
+3. **Issue one key per client,** scoped to the models it may use, so you can revoke one without cutting off the others:
+
+   ```bash
+   bun run ngpu keys create --name teammate-laptop --models my-model
+   ```
+
+4. **Restart the Gateway with `GATEWAY_PUBLIC_ADDR=0.0.0.0:8080`.** The Control Plane and the internal listener stay on localhost. The standby node reconnects by itself; a warm model is dropped and reloads on the next request.
+
+Clients then use `http://<this-mac>:8080/v1` with their key (see [`docs/harnesses.md`](./harnesses.md)). This is plain HTTP, so the key and prompts cross the network unencrypted: use it on a trusted network only, or put the Gateway behind TLS as in [`docs/cloud-deployment.md`](./cloud-deployment.md). This layout was verified with the seeded local catalog present on first start.
+
+---
+
 ## Troubleshooting
 
 - **`seed-s3` fails with connection refused on `:9297`:** Ensure Docker is running and `bun run emulator:up` shows `neargpu-aws-emulator` healthy.
 - **`aws/aws-emulator` container restarted and TLS fails:** Restarting the container without `.data/aws-emulator` volume persistence regenerates `ca.pem` and `emulator_credentials`. Always start via `bun run emulator:up` so `.data/aws-emulator/9297/` stays mounted in the workspace.
 - **Replacing the default model locally:** Seed your new `.gguf` to `s3://inference-weights/<file>.gguf` and either set `DEFAULT_MODEL_S3_URI` before starting `control-plane` (with a fresh `.data/pglite` or `DATABASE_URL=memory://`) or register a new model and deployment via `POST /api/v1/models` and `POST /api/v1/deployments` (see [`docs/api-reference.md`](./api-reference.md)).
+- **`ngpu login --sign-up` fails with `User already exists`:** the email is `operator@local.inference`, which local seeding creates. Sign up with another email.
+- **`sfw cargo build` fails with `SSL certificate problem: unable to get local issuer certificate`:** cargo does not trust the firewall's certificate for `index.crates.io`. Run the build as `sfw sh -c 'CARGO_HTTP_CAINFO="$SSL_CERT_FILE" exec cargo build --workspace'`, which keeps the dependency checks on.
+- **Another machine cannot reach the Gateway on `:8080`:** it listens on `127.0.0.1` unless `GATEWAY_PUBLIC_ADDR` says otherwise. Follow [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan).
