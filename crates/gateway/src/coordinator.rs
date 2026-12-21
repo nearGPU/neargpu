@@ -928,6 +928,7 @@ impl ScaleToZeroCoordinator {
                 engine: topo.model.engine.clone(),
                 engine_config: topo.model.engine_config.clone(),
                 lora_adapters: topo.lora_adapters.clone(),
+                gang: None,
                 gateway_control_url: self.gateway_control_url.clone(),
                 join_token: join_token.clone(),
                 cluster_token: self.cluster_token.clone(),

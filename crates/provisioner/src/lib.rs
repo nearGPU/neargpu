@@ -125,6 +125,7 @@ mod tests {
                 extra_args: vec!["--no-mmap".to_string()],
             },
             lora_adapters: vec![],
+            gang: None,
             gateway_control_url: "https://gw.example.com".to_string(),
             join_token: "join-uuid-1234".to_string(),
             cluster_token: Some("cluster-tok-xyz".to_string()),

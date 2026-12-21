@@ -230,6 +230,7 @@ mod tests {
                 gateway_control_url: "https://gw.example.com".to_string(),
                 join_token: join_token.clone(),
                 cluster_token: Some("cluster-secret-token-42".to_string()),
+                gang: None,
             },
         );
 
@@ -452,6 +453,8 @@ mod tests {
             node_id: "mac-studio-2".to_string(),
             hostname: "mac-studio.local".to_string(),
             vram_mb: 65536,
+            peer_addr: None,
+            rdma_device: None,
         })
         .unwrap();
         ws_sink.send(Message::Text(hello.into())).await.unwrap();
@@ -864,6 +867,8 @@ mod tests {
             node_id: "mac-mini-m4".to_string(),
             hostname: "mac-mini.local".to_string(),
             vram_mb: 32768,
+            peer_addr: None,
+            rdma_device: None,
         })
         .unwrap();
         ws_sink.send(Message::Text(hello.into())).await.unwrap();
@@ -1489,6 +1494,8 @@ mod tests {
                 node_id: node_id.to_string(),
                 hostname: format!("{node_id}.local"),
                 vram_mb: 32768,
+                peer_addr: None,
+                rdma_device: None,
             })
             .unwrap();
             ws_sink.send(Message::Text(hello.into())).await.unwrap();
@@ -1748,6 +1755,568 @@ mod tests {
 
         mac_studio_task.abort();
         mac_mini_task.abort();
+        gw_srv.abort();
+        cp_srv.abort();
+        runpod_srv.abort();
+        cloud_wrk_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn multi_node_gang_pooling_transport_negotiation_failover_and_disconnect_fencing() {
+        use axum::{
+            Json,
+            extract::{Path, Query},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{delete, get, post},
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use futures_util::{SinkExt, StreamExt};
+        use neargpu_protocol::{
+            DeploymentRecord, GangBootstrapConfig, GangTransport, GatewayToNodeFrame, ModelRecord,
+            NodeToGatewayFrame, ProviderKind, ProviderRecord, ProviderRuntimeCredentials,
+            ResolvedDeploymentTopology,
+        };
+        use serde::Deserialize;
+        use serde_json::{Value, json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpStream;
+        use tokio::sync::Mutex;
+        use tokio_tungstenite::{
+            client_async,
+            tungstenite::{Message, client::IntoClientRequest},
+        };
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct GangProviderQuery {
+            provider_id: Option<String>,
+        }
+
+        // 1. Mock cloud worker HTTP endpoint for partial-gang failover
+        let cloud_wrk_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_wrk_addr = cloud_wrk_listener.local_addr().unwrap();
+        let cloud_wrk_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                Json(json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "CLOUD_FALLBACK_OK" } }],
+                    "usage": { "prompt_tokens": 11, "completion_tokens": 4 }
+                }))
+            }),
+        );
+        let cloud_wrk_srv = tokio::spawn(async move {
+            let _ = axum::serve(cloud_wrk_listener, cloud_wrk_app).await;
+        });
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_url = format!("http://{gw_addr}");
+
+        // 2. Mock RunPod REST v1 server (`POST /pods` + `DELETE /pods/{id}`) for `cloud-backup`
+        let runpod_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runpod_addr = runpod_listener.local_addr().unwrap();
+        let runpod_app = Router::new()
+            .route(
+                "/pods",
+                post(move |Json(payload): Json<Value>| async move {
+                    let pod_id = "pod_gang_fallback_1".to_string();
+                    let pod_id_reg = pod_id.clone();
+                    let bootstrap_str = payload["env"]["WORKER_BOOTSTRAP_JSON"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    let bootstrap: WorkerBootstrapPayload =
+                        serde_json::from_str(&bootstrap_str).unwrap();
+                    let worker_base = format!("http://{cloud_wrk_addr}");
+
+                    tokio::spawn(async move {
+                        let mut req = reqwest::Client::new()
+                            .post(format!(
+                                "{}/internal/nodes/register",
+                                bootstrap.gateway_control_url
+                            ))
+                            .json(&NodeRegistrationRequest {
+                                worker_id: "wrk-cloud-fallback-1".to_string(),
+                                provider_instance_id: pod_id_reg,
+                                deployment_id: bootstrap.deployment_id,
+                                model_id: bootstrap.model_id,
+                                inference_base_url: worker_base,
+                                join_token: bootstrap.join_token,
+                            });
+                        if let Some(tok) = bootstrap.cluster_token {
+                            req = req.header("x-cluster-token", tok);
+                        }
+                        let _ = req.send().await;
+                    });
+
+                    (StatusCode::CREATED, Json(json!({ "id": pod_id })))
+                }),
+            )
+            .route(
+                "/pods/{pod_id}",
+                delete(|| async { StatusCode::NO_CONTENT }),
+            );
+        let runpod_srv = tokio::spawn(async move {
+            let _ = axum::serve(runpod_listener, runpod_app).await;
+        });
+
+        // 3. Mock Control Plane serving a 48 GiB (`49152` MiB) MLX model backed by `gang://mac-0,mac-1?transport=auto`
+        //    with `cloud-backup` as fallbackProvider
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_url = format!("http://{cp_addr}");
+
+        let gang_prov = ProviderRecord {
+            id: "tb-gang".to_string(),
+            name: "Thunderbolt 2-Mac Gang".to_string(),
+            kind: ProviderKind::RemoteNode,
+            endpoint_url: Some("gang://mac-0,mac-1?transport=auto".to_string()),
+            region: "office-lan".to_string(),
+            credentials: None,
+            s3_endpoint_url: None,
+        };
+        let cloud_prov = ProviderRecord {
+            id: "cloud-backup".to_string(),
+            name: "Cloud Backup".to_string(),
+            kind: ProviderKind::Runpod,
+            endpoint_url: Some(format!("http://{runpod_addr}")),
+            region: "SECURE".to_string(),
+            credentials: Some(ProviderRuntimeCredentials {
+                api_key: Some("rp_test".to_string()),
+                s3_endpoint_url: Some("https://acct.r2.cloudflarestorage.com".to_string()),
+                s3_region: Some("auto".to_string()),
+                s3_access_key_id: Some("r2-key".to_string()),
+                s3_secret_access_key: Some("r2-sec".to_string()),
+                ..Default::default()
+            }),
+            s3_endpoint_url: None,
+        };
+
+        let cp_app = Router::new()
+            .route(
+                "/internal/verify-key",
+                post(|| async {
+                    Json(json!({
+                        "valid": true,
+                        "keyId": "key-gang-e2e",
+                        "allowedModels": ["qwen-gang-72b"],
+                        "providerId": null
+                    }))
+                }),
+            )
+            .route(
+                "/internal/deployments/{model_id}",
+                get(
+                    move |Path(model_id): Path<String>, Query(q): Query<GangProviderQuery>| {
+                        let gang_p = gang_prov.clone();
+                        let cloud_p = cloud_prov.clone();
+                        async move {
+                            if model_id != "qwen-gang-72b" {
+                                return StatusCode::NOT_FOUND.into_response();
+                            }
+                            let (primary, fallbacks) = match q.provider_id.as_deref() {
+                                Some("tb-gang") => (gang_p, vec![]),
+                                Some("cloud-backup") => (cloud_p, vec![]),
+                                Some(_) => return StatusCode::NOT_FOUND.into_response(),
+                                None => (gang_p, vec![cloud_p]),
+                            };
+
+                            Json(ResolvedDeploymentTopology {
+                                deployment: DeploymentRecord {
+                                    id: "dep-qwen-gang-72b".to_string(),
+                                    model_id: model_id.clone(),
+                                    provider_id: "tb-gang".to_string(),
+                                    fallback_provider_ids: vec!["cloud-backup".to_string()],
+                                    instance_type: "Apple Silicon Gang".to_string(),
+                                    min_replicas: 0,
+                                    max_replicas: 1,
+                                    max_concurrent_per_worker: 4,
+                                    idle_timeout_sec: 1,
+                                    status: "ready".to_string(),
+                                },
+                                model: ModelRecord {
+                                    id: model_id,
+                                    display_name: "Qwen 72B MLX Gang".to_string(),
+                                    hf_repo: "mlx-community/Qwen2.5-Coder-72B-4bit".to_string(),
+                                    s3_uri: "s3://weights/qwen-72b-mlx-4bit".to_string(),
+                                    format: "safetensors".to_string(),
+                                    engine: EngineKind::Mlx,
+                                    vram_required_mb: 49152,
+                                    engine_config: ModelEngineConfig {
+                                        context_length: 32768,
+                                        tool_call_grammar: true,
+                                        cache_reuse_tokens: 256,
+                                        speculative_decoding: None,
+                                        extra_args: vec![],
+                                    },
+                                },
+                                provider: primary,
+                                fallback_providers: fallbacks,
+                                lora_adapters: vec![],
+                            })
+                            .into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/internal/leases",
+                get(|| async { Json(json!({ "leases": [] })) })
+                    .post(|| async { (StatusCode::CREATED, Json(json!({ "ok": true }))) }),
+            )
+            .route(
+                "/internal/leases/{worker_id}",
+                delete(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/internal/usage",
+                post(|| async { (StatusCode::CREATED, Json(json!({ "id": "u-gang-1" }))) }),
+            );
+        let cp_srv = tokio::spawn(async move {
+            let _ = axum::serve(cp_listener, cp_app).await;
+        });
+
+        // 4. Start Gateway (`ScaleToZeroCoordinator::new` automatically starts the 1s idle reaper)
+        let coord = ScaleToZeroCoordinator::new(
+            cp_url.clone(),
+            "sec".to_string(),
+            gw_url.clone(),
+            Some("cluster-tok-gang".to_string()),
+        );
+        let pub_state = PublicGatewayState {
+            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
+            coordinator: Arc::clone(&coord),
+            http: reqwest::Client::new(),
+            control_plane_url: cp_url,
+            internal_secret: "sec".to_string(),
+        };
+        let gw_app = Router::new()
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .with_state(pub_state)
+            .merge(build_worker_control_router(Arc::clone(&coord)));
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        struct MockGangMemberObs {
+            spawns: Mutex<Vec<GangBootstrapConfig>>,
+            stops: AtomicUsize,
+            http_requests: AtomicUsize,
+        }
+
+        async fn connect_mock_gang_mac(
+            gw_addr: std::net::SocketAddr,
+            node_id: &'static str,
+            vram_mb: u32,
+            peer_addr: Option<&'static str>,
+            rdma_device: Option<&'static str>,
+        ) -> (tokio::task::JoinHandle<()>, Arc<MockGangMemberObs>) {
+            let ws_url = format!("ws://{gw_addr}/internal/tunnel");
+            let mut ws_req = ws_url.into_client_request().unwrap();
+            ws_req.headers_mut().insert(
+                "x-cluster-token",
+                axum::http::HeaderValue::from_static("cluster-tok-gang"),
+            );
+            let tcp = TcpStream::connect(gw_addr).await.unwrap();
+            let (ws_stream, _) = client_async(ws_req, tcp).await.unwrap();
+            let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+            let hello = serde_json::to_string(&NodeToGatewayFrame::StandbyHello {
+                node_id: node_id.to_string(),
+                hostname: format!("{node_id}.local"),
+                vram_mb,
+                peer_addr: peer_addr.map(ToString::to_string),
+                rdma_device: rdma_device.map(ToString::to_string),
+            })
+            .unwrap();
+            ws_sink.send(Message::Text(hello.into())).await.unwrap();
+
+            let obs = Arc::new(MockGangMemberObs {
+                spawns: Mutex::new(Vec::new()),
+                stops: AtomicUsize::new(0),
+                http_requests: AtomicUsize::new(0),
+            });
+            let obs_for_task = Arc::clone(&obs);
+
+            let task = tokio::spawn(async move {
+                let mut current_transport = "UNKNOWN";
+                while let Some(Ok(msg)) = ws_rx.next().await {
+                    if let Message::Text(txt) = msg
+                        && let Ok(frame) = serde_json::from_str::<GatewayToNodeFrame>(&txt)
+                    {
+                        match frame {
+                            GatewayToNodeFrame::SpawnEngine {
+                                request_id,
+                                worker_id,
+                                bootstrap,
+                            } => {
+                                if let Some(ref gang) = bootstrap.gang {
+                                    current_transport = match gang.transport {
+                                        GangTransport::Jaccl => "JACCL",
+                                        GangTransport::Ring => "RING",
+                                    };
+                                    obs_for_task.spawns.lock().await.push(gang.clone());
+                                }
+                                let ready =
+                                    serde_json::to_string(&NodeToGatewayFrame::EngineReady {
+                                        request_id,
+                                        worker_id,
+                                        model_id: bootstrap.model_id,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(ready.into())).await;
+                            }
+                            GatewayToNodeFrame::HttpRequest { stream_id, .. } => {
+                                obs_for_task.http_requests.fetch_add(1, Ordering::SeqCst);
+                                let head =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseHead {
+                                        stream_id: stream_id.clone(),
+                                        status: 200,
+                                        content_type: "application/json".to_string(),
+                                    })
+                                    .unwrap();
+                                let reply_text = format!("GANG_{current_transport}_{node_id}_OK");
+                                let body_bytes = serde_json::to_vec(&json!({
+                                    "choices": [{ "message": { "role": "assistant", "content": reply_text } }],
+                                    "usage": { "prompt_tokens": 12, "completion_tokens": 5 }
+                                }))
+                                .unwrap();
+                                let chunk =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseChunk {
+                                        stream_id: stream_id.clone(),
+                                        chunk_b64: BASE64.encode(&body_bytes),
+                                    })
+                                    .unwrap();
+                                let end =
+                                    serde_json::to_string(&NodeToGatewayFrame::HttpResponseEnd {
+                                        stream_id,
+                                        error: None,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(head.into())).await;
+                                let _ = ws_sink.send(Message::Text(chunk.into())).await;
+                                let _ = ws_sink.send(Message::Text(end.into())).await;
+                            }
+                            GatewayToNodeFrame::StopEngine {
+                                request_id,
+                                worker_id,
+                            } => {
+                                obs_for_task.stops.fetch_add(1, Ordering::SeqCst);
+                                let stopped =
+                                    serde_json::to_string(&NodeToGatewayFrame::EngineStopped {
+                                        request_id,
+                                        worker_id,
+                                    })
+                                    .unwrap();
+                                let _ = ws_sink.send(Message::Text(stopped.into())).await;
+                            }
+                        }
+                    }
+                }
+            });
+
+            (task, obs)
+        }
+
+        let client = reqwest::Client::new();
+
+        // PHASE 1: Only `mac-0` (32 GiB) is connected -> gang is incomplete, `mac-0` stays idle,
+        //          and Gateway fails over cleanly to `cloud-backup`!
+        let (mac0_task, mac0_obs) = connect_mock_gang_mac(
+            gw_addr,
+            "mac-0",
+            32768,
+            Some("169.254.10.1"),
+            Some("rdma_en2"),
+        )
+        .await;
+
+        for _ in 0..30 {
+            if coord.tunnels.standby_snapshot().await.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(coord.tunnels.standby_snapshot().await.len(), 1);
+
+        let fallback_res: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_gang_test")
+            .json(&json!({
+                "model": "qwen-gang-72b",
+                "messages": [{ "role": "user", "content": "Partial gang should fail over" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            fallback_res["choices"][0]["message"]["content"].as_str(),
+            Some("CLOUD_FALLBACK_OK")
+        );
+        assert!(
+            mac0_obs.spawns.lock().await.is_empty(),
+            "surviving Mac must not receive SpawnEngine when gang member is missing"
+        );
+        let snap_after_partial = coord.tunnels.standby_snapshot().await;
+        assert!(!snap_after_partial[0].busy);
+
+        // Wait for the temporary cloud worker (`idleTimeoutSec: 1`) to scale back to 0
+        for _ in 0..35 {
+            if !coord.has_warm_worker("qwen-gang-72b").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!coord.has_warm_worker("qwen-gang-72b").await);
+
+        // PHASE 2: Connect `mac-1` (32 GiB, TB5 RDMA `rdma_en3`) -> 32 + 32 = 64 GiB >= 48 GiB!
+        //          Auto transport selects `Jaccl`, wakes Rank 0 + Rank 1, routes HTTP solely to Rank 0.
+        let (mac1_task, mac1_obs) = connect_mock_gang_mac(
+            gw_addr,
+            "mac-1",
+            32768,
+            Some("169.254.10.2"),
+            Some("rdma_en3"),
+        )
+        .await;
+
+        for _ in 0..30 {
+            if coord.tunnels.standby_snapshot().await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let jaccl_res: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_gang_test")
+            .json(&json!({
+                "model": "qwen-gang-72b",
+                "messages": [{ "role": "user", "content": "Wake full TB5 RDMA gang" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            jaccl_res["choices"][0]["message"]["content"].as_str(),
+            Some("GANG_JACCL_mac-0_OK")
+        );
+        assert_eq!(mac0_obs.http_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            mac1_obs.http_requests.load(Ordering::SeqCst),
+            0,
+            "follower Rank 1 must never receive HTTP requests"
+        );
+
+        {
+            let m0_spawns = mac0_obs.spawns.lock().await;
+            let m1_spawns = mac1_obs.spawns.lock().await;
+            assert_eq!(m0_spawns.len(), 1);
+            assert_eq!(m1_spawns.len(), 1);
+            assert_eq!(m0_spawns[0].gang_id, m1_spawns[0].gang_id);
+            assert!(m0_spawns[0].gang_id.starts_with("wrk-gang-"));
+            assert_eq!(m0_spawns[0].world_size, 2);
+            assert_eq!(m0_spawns[0].rank, 0);
+            assert_eq!(m1_spawns[0].rank, 1);
+            assert_eq!(m0_spawns[0].transport, GangTransport::Jaccl);
+            assert_eq!(m1_spawns[0].transport, GangTransport::Jaccl);
+            assert_eq!(m0_spawns[0].peers.len(), 2);
+            assert_eq!(m0_spawns[0].peers[0].peer_addr, "169.254.10.1");
+            assert_eq!(m0_spawns[0].peers[1].peer_addr, "169.254.10.2");
+            assert_eq!(
+                m0_spawns[0].peers[1].collective_port,
+                m0_spawns[0].peers[0].collective_port + 1
+            );
+        }
+
+        let active_snaps = coord.tunnels.standby_snapshot().await;
+        assert_eq!(active_snaps.len(), 2);
+        assert!(active_snaps.iter().all(|s| s.busy && s.rdma_capable));
+        assert_eq!(
+            active_snaps[0].active_worker_id,
+            active_snaps[1].active_worker_id
+        );
+
+        // PHASE 2B: Abruptly disconnect follower Rank 1 (`mac-1`) -> Gateway immediately fences Rank 0 (`mac-0`)!
+        mac1_task.abort();
+        for _ in 0..40 {
+            let snaps = coord.tunnels.standby_snapshot().await;
+            if snaps.len() == 1 && !snaps[0].busy && !coord.has_warm_worker("qwen-gang-72b").await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let fenced_snaps = coord.tunnels.standby_snapshot().await;
+        assert_eq!(fenced_snaps.len(), 1);
+        assert_eq!(fenced_snaps[0].node_id, "mac-0");
+        assert!(
+            !fenced_snaps[0].busy,
+            "surviving Rank 0 must be fenced back to idle immediately on follower disconnect"
+        );
+        assert_eq!(mac0_obs.stops.load(Ordering::SeqCst), 1);
+        assert!(!coord.has_warm_worker("qwen-gang-72b").await);
+
+        // PHASE 3: Reconnect `mac-1` over Thunderbolt 4 IP Bridge (`rdma_device: None`) ->
+        //          `transport=auto` negotiates `GangTransport::Ring`, then idle reaper stops BOTH ranks atomically!
+        let (mac1_tb4_task, mac1_tb4_obs) =
+            connect_mock_gang_mac(gw_addr, "mac-1", 32768, Some("169.254.10.2"), None).await;
+        for _ in 0..30 {
+            if coord.tunnels.standby_snapshot().await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let ring_res: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_gang_test")
+            .json(&json!({
+                "model": "qwen-gang-72b@tb-gang",
+                "messages": [{ "role": "user", "content": "Wake TB4 TCP ring gang" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            ring_res["choices"][0]["message"]["content"].as_str(),
+            Some("GANG_RING_mac-0_OK")
+        );
+        {
+            let m0_spawns = mac0_obs.spawns.lock().await;
+            let m1_spawns = mac1_tb4_obs.spawns.lock().await;
+            assert_eq!(m0_spawns.len(), 2);
+            assert_eq!(m1_spawns.len(), 1);
+            assert_eq!(m0_spawns[1].transport, GangTransport::Ring);
+            assert_eq!(m1_spawns[0].transport, GangTransport::Ring);
+        }
+
+        // Wait for idle reaper (`idleTimeoutSec: 1`) to scale BOTH ranks back to zero atomically
+        for _ in 0..40 {
+            let snaps = coord.tunnels.standby_snapshot().await;
+            if snaps.len() == 2 && snaps.iter().all(|s| !s.busy) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let idle_snaps = coord.tunnels.standby_snapshot().await;
+        assert_eq!(idle_snaps.len(), 2);
+        assert!(idle_snaps.iter().all(|s| !s.busy));
+        assert_eq!(mac0_obs.stops.load(Ordering::SeqCst), 2);
+        assert_eq!(mac1_tb4_obs.stops.load(Ordering::SeqCst), 1);
+        assert!(!coord.has_warm_worker("qwen-gang-72b").await);
+
+        mac0_task.abort();
+        mac1_tb4_task.abort();
         gw_srv.abort();
         cp_srv.abort();
         runpod_srv.abort();

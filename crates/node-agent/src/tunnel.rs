@@ -316,6 +316,8 @@ async fn run_single_standby_session(
         node_id: cfg.node_id.clone(),
         hostname: cfg.hostname.clone(),
         vram_mb: cfg.vram_mb,
+        peer_addr: None,
+        rdma_device: None,
     })?;
     sink.send(Message::Text(hello.into())).await?;
 

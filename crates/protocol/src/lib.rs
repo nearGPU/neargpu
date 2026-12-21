@@ -20,6 +20,36 @@ pub enum ProviderKind {
 pub enum EngineKind {
     LlamaServer,
     MistralRs,
+    Mlx,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum GangTransport {
+    Jaccl,
+    Ring,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GangPeerSpec {
+    pub rank: u32,
+    pub node_id: String,
+    pub peer_addr: String,
+    pub collective_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdma_device: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GangBootstrapConfig {
+    pub gang_id: String,
+    pub world_size: u32,
+    pub rank: u32,
+    pub transport: GangTransport,
+    pub coordinator_addr: String,
+    pub peers: Vec<GangPeerSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -149,6 +179,8 @@ pub struct WorkerBootstrapPayload {
     pub engine_config: ModelEngineConfig,
     #[serde(default)]
     pub lora_adapters: Vec<ResolvedLoraAdapter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gang: Option<GangBootstrapConfig>,
     pub gateway_control_url: String,
     pub join_token: String,
     #[serde(default)]
@@ -263,6 +295,10 @@ pub enum NodeToGatewayFrame {
         node_id: String,
         hostname: String,
         vram_mb: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_addr: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rdma_device: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     EphemeralHello {
@@ -363,5 +399,50 @@ mod tests {
         assert_eq!(job.target_quant.as_deref(), Some("Q4_K_M"));
         assert_eq!(job.params.chunks, Some(8));
         assert_eq!(job.params.allow_requantize, Some(true));
+
+        let legacy_hello: NodeToGatewayFrame = serde_json::from_str(
+            r#"{"type":"standbyHello","nodeId":"mac-0","hostname":"mac-0.local","vramMb":65536}"#,
+        )
+        .unwrap();
+        match legacy_hello {
+            NodeToGatewayFrame::StandbyHello {
+                node_id,
+                peer_addr,
+                rdma_device,
+                ..
+            } => {
+                assert_eq!(node_id, "mac-0");
+                assert_eq!(peer_addr, None);
+                assert_eq!(rdma_device, None);
+            }
+            _ => panic!("expected StandbyHello"),
+        }
+
+        let gang_cfg = GangBootstrapConfig {
+            gang_id: "wrk-gang-1".to_string(),
+            world_size: 2,
+            rank: 0,
+            transport: GangTransport::Jaccl,
+            coordinator_addr: "169.254.10.1:34100".to_string(),
+            peers: vec![
+                GangPeerSpec {
+                    rank: 0,
+                    node_id: "mac-0".to_string(),
+                    peer_addr: "169.254.10.1".to_string(),
+                    collective_port: 34100,
+                    rdma_device: Some("rdma_en2".to_string()),
+                },
+                GangPeerSpec {
+                    rank: 1,
+                    node_id: "mac-1".to_string(),
+                    peer_addr: "169.254.10.2".to_string(),
+                    collective_port: 34101,
+                    rdma_device: Some("rdma_en2".to_string()),
+                },
+            ],
+        };
+        let gang_json = serde_json::to_string(&gang_cfg).unwrap();
+        let round_trip: GangBootstrapConfig = serde_json::from_str(&gang_json).unwrap();
+        assert_eq!(round_trip, gang_cfg);
     }
 }

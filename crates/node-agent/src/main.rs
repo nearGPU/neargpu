@@ -322,6 +322,7 @@ mod tests {
                 extra_args: vec![],
             },
             lora_adapters: vec![],
+            gang: None,
             gateway_control_url: "https://gw.example.com".to_string(),
             join_token: "tok-1".to_string(),
             cluster_token: Some("cluster-1".to_string()),

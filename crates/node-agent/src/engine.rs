@@ -291,7 +291,7 @@ impl EngineBackend for MistralRsBackend {
 pub fn build_engine_backend(kind: &EngineKind) -> Box<dyn EngineBackend> {
     match kind {
         EngineKind::LlamaServer => Box::new(LlamaServerBackend::new()),
-        EngineKind::MistralRs => Box::new(MistralRsBackend::new()),
+        EngineKind::MistralRs | EngineKind::Mlx => Box::new(MistralRsBackend::new()),
     }
 }
 

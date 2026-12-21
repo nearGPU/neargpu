@@ -6,7 +6,7 @@
 
 ## 2. Protocol & Gateway Atomic Multi-Node Gang Scheduling & Disconnect Fencing
 
-- [ ] 2.1 Add `EngineKind::Mlx`, `GangTransport` (`Jaccl`, `Ring`), `GangPeerSpec`, `GangBootstrapConfig`, and `StandbyHello` `peer_addr` / `rdma_device` fields in `crates/protocol`, implement deadlock-free atomic `gang://` claiming by combined VRAM, `auto`/`jaccl`/`ring` transport negotiation, Rank `0..N-1` `SpawnEngine` / `EngineReady` barriers, Rank `0` HTTP/SSE routing, atomic multi-rank `StopEngine` idle teardown, and mid-session member disconnect fencing in `crates/gateway` (`src/tunnel.rs`, `src/coordinator.rs`), and add Rust unit and integration tests in `crates/protocol` and `crates/gateway`, verifying `bun run check` passes
+- [x] 2.1 Add `EngineKind::Mlx`, `GangTransport` (`Jaccl`, `Ring`), `GangPeerSpec`, `GangBootstrapConfig`, and `StandbyHello` `peer_addr` / `rdma_device` fields in `crates/protocol`, implement deadlock-free atomic `gang://` claiming by combined VRAM, `auto`/`jaccl`/`ring` transport negotiation, Rank `0..N-1` `SpawnEngine` / `EngineReady` barriers, Rank `0` HTTP/SSE routing, atomic multi-rank `StopEngine` idle teardown, and mid-session member disconnect fencing in `crates/gateway` (`src/tunnel.rs`, `src/coordinator.rs`), and add Rust unit and integration tests in `crates/protocol` and `crates/gateway`, verifying `bun run check` passes
 
 ## 3. Worker Runtime Interconnect Flags, `MlxBackend` (`jaccl`/`ring`) & `MistralRsBackend` `RING_CONFIG`
 
