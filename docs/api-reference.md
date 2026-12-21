@@ -137,6 +137,7 @@ curl http://127.0.0.1:3001/api/v1/providers
 Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentials at rest using WebCrypto **AES-256-GCM** (`PROVIDER_CREDENTIALS_KEY`).
 
 - Supported `kind` values: `"aws-ec2"`, `"akash"`, `"openstack"`, `"prime-intellect"`, `"runpod"`, `"remote-node"`.
+- For `"remote-node"` standby providers, `endpointUrl` is optional: omit to claim any idle standby Mac in the pool, set `"node://<nodeId>"` to bind strictly to one machine, or set `"gang://<node0>,<node1>[,...][?transport=auto|jaccl|ring]"` (at least 2 distinct member node IDs) to pool multiple Thunderbolt-cabled Macs as one scale-to-zero gang worker.
 
 **Request (`Authorization: Bearer <SESSION_TOKEN>`):**
 
@@ -177,7 +178,7 @@ Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentia
 Lists (`GET`) or registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) an Open-Weights model backed by S3/R2 sharded weights.
 
 - `format`: `"gguf"` (default) or `"safetensors"`
-- `engine`: `"llama-server"` (default) or `"mistral-rs"`
+- `engine`: `"llama-server"` (default), `"mistral-rs"`, or `"mlx"`
 
 **`POST /api/v1/models` Request:**
 

@@ -2,7 +2,7 @@
 
 ## 1. Control Plane `"mlx"` Engine & `gang://` Provider Validation
 
-- [ ] 1.1 Extend `EngineKind` in `packages/db` (`src/schema.ts`) and `POST /api/v1/models` in `apps/control-plane` (`src/app.ts`) to accept `"mlx"`, add `gang://<node0>,<node1>[,...][?transport=auto|jaccl|ring]` validation on `POST /api/v1/providers` requiring at least two distinct member node IDs, add unit tests in `apps/control-plane/src/control-plane.test.ts`, and document `"mlx"` and `gang://` provider endpoints in `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 1.1 Extend `EngineKind` in `packages/db` (`src/schema.ts`) and `POST /api/v1/models` in `apps/control-plane` (`src/app.ts`) to accept `"mlx"`, add `gang://<node0>,<node1>[,...][?transport=auto|jaccl|ring]` validation on `POST /api/v1/providers` requiring at least two distinct member node IDs, add unit tests in `apps/control-plane/src/control-plane.test.ts`, and document `"mlx"` and `gang://` provider endpoints in `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 2. Protocol & Gateway Atomic Multi-Node Gang Scheduling & Disconnect Fencing
 

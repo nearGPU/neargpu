@@ -49,6 +49,57 @@ const MAX_MODEL_EXTRA_ARGS = 512;
 const MAX_DEPLOYMENT_FALLBACK_PROVIDERS = 32;
 const MAX_DEPLOYMENT_LORA_ADAPTERS = 32;
 
+function validateGangEndpointUrl(rawUrl: string): string | null {
+  const withoutScheme = rawUrl.slice("gang://".length);
+  if (!withoutScheme || withoutScheme.includes("#")) {
+    return "Invalid gang:// endpointUrl";
+  }
+  const qIdx = withoutScheme.indexOf("?");
+  const rawMembers = (
+    qIdx >= 0 ? withoutScheme.slice(0, qIdx) : withoutScheme
+  ).replace(/\/+$/, "");
+  const rawQuery = qIdx >= 0 ? withoutScheme.slice(qIdx + 1) : undefined;
+
+  if (!rawMembers || rawMembers.includes("/")) {
+    return "gang:// endpointUrl must list comma-separated node IDs (e.g. gang://mac-0,mac-1)";
+  }
+
+  const parts = rawMembers.split(",");
+  if (parts.length < 2) {
+    return "gang:// endpointUrl requires at least two distinct member node IDs";
+  }
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (!part || part.trim() !== part || /\s/.test(part)) {
+      return `Invalid member node ID '${part}' in gang:// endpointUrl`;
+    }
+    if (seen.has(part)) {
+      return `Duplicate member node ID '${part}' in gang:// endpointUrl`;
+    }
+    seen.add(part);
+  }
+
+  if (rawQuery !== undefined && rawQuery.length > 0) {
+    const params = new URLSearchParams(rawQuery);
+    for (const key of params.keys()) {
+      if (key !== "transport") {
+        return `Unsupported query parameter '${key}' in gang:// endpointUrl`;
+      }
+    }
+    const transport = params.get("transport");
+    if (
+      transport !== null &&
+      transport !== "auto" &&
+      transport !== "jaccl" &&
+      transport !== "ring"
+    ) {
+      return `Unsupported gang:// transport '${transport}'; expected auto, jaccl, or ring`;
+    }
+  }
+
+  return null;
+}
+
 const providerCredentialsSchema = z.object({
   apiKey: z.string().min(1).optional(),
   awsAccessKeyId: z.string().min(1).optional(),
@@ -174,23 +225,56 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       return c.json({ error: "Unauthorized" }, 401);
     }
 
-    const schema = z.object({
-      id: z.string().min(1),
-      name: z.string().min(1),
-      kind: z.enum([
-        "aws-ec2",
-        "akash",
-        "openstack",
-        "prime-intellect",
-        "runpod",
-        "remote-node",
-      ]),
-      endpointUrl: z.string().url().optional(),
-      region: z.string().min(1).default("us-east-1"),
-      organizationId: z.string().min(1).optional(),
-      enabled: z.boolean().default(true),
-      credentials: providerCredentialsSchema.optional(),
-    });
+    const schema = z
+      .object({
+        id: z.string().min(1),
+        name: z.string().min(1),
+        kind: z.enum([
+          "aws-ec2",
+          "akash",
+          "openstack",
+          "prime-intellect",
+          "runpod",
+          "remote-node",
+        ]),
+        endpointUrl: z.string().min(1).optional(),
+        region: z.string().min(1).default("us-east-1"),
+        organizationId: z.string().min(1).optional(),
+        enabled: z.boolean().default(true),
+        credentials: providerCredentialsSchema.optional(),
+      })
+      .superRefine((val, ctx) => {
+        if (!val.endpointUrl) return;
+        if (val.endpointUrl.startsWith("gang://")) {
+          if (val.kind !== "remote-node") {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ["endpointUrl"],
+              message:
+                "gang:// endpointUrl is only supported on remote-node providers",
+            });
+            return;
+          }
+          const gangErr = validateGangEndpointUrl(val.endpointUrl);
+          if (gangErr) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ["endpointUrl"],
+              message: gangErr,
+            });
+          }
+          return;
+        }
+        try {
+          new URL(val.endpointUrl);
+        } catch {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["endpointUrl"],
+            message: "Invalid url",
+          });
+        }
+      });
     const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
@@ -267,7 +351,9 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       hfRepo: z.string().min(1),
       s3Uri: z.string().startsWith("s3://"),
       format: z.enum(["gguf", "safetensors"]).default("gguf"),
-      engine: z.enum(["llama-server", "mistral-rs"]).default("llama-server"),
+      engine: z
+        .enum(["llama-server", "mistral-rs", "mlx"])
+        .default("llama-server"),
       vramRequiredMb: z.number().int().positive().default(4096),
       engineConfig: z
         .object({

@@ -964,6 +964,126 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         { headers: { "x-internal-secret": "test-gateway-secret" } },
       );
       expect(unconfiguredQwenProvRes.status).toBe(404);
+
+      // 12. Thunderbolt multi-Mac gang:// provider validation and engine: "mlx" catalog support
+      for (const invalidBody of [
+        {
+          id: "bad-gang-single",
+          name: "Single Node Gang",
+          kind: "remote-node",
+          endpointUrl: "gang://mac-only-one",
+        },
+        {
+          id: "bad-gang-dup",
+          name: "Duplicate Node Gang",
+          kind: "remote-node",
+          endpointUrl: "gang://mac-0,mac-0",
+        },
+        {
+          id: "bad-gang-transport",
+          name: "Invalid Transport Gang",
+          kind: "remote-node",
+          endpointUrl: "gang://mac-0,mac-1?transport=infiniband",
+        },
+        {
+          id: "bad-gang-kind",
+          name: "Non-Remote Gang",
+          kind: "runpod",
+          endpointUrl: "gang://mac-0,mac-1",
+        },
+      ]) {
+        const badRes = await app.request(
+          "http://localhost:3001/api/v1/providers",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${bearerToken}`,
+            },
+            body: JSON.stringify(invalidBody),
+          },
+        );
+        expect(badRes.status).toBe(400);
+      }
+
+      const gangProvRes = await app.request(
+        "http://localhost:3001/api/v1/providers",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "office-tb5-gang",
+            name: "Two-Mac Studio Thunderbolt Gang",
+            kind: "remote-node",
+            endpointUrl: "gang://mac-studio-0,mac-studio-1?transport=auto",
+            region: "lan",
+          }),
+        },
+      );
+      expect(gangProvRes.status).toBe(201);
+
+      const mlxModelRes = await app.request(
+        "http://localhost:3001/api/v1/models",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "qwen3-235b-mlx",
+            displayName: "Qwen3 235B A22B MLX 4-bit",
+            hfRepo: "mlx-community/Qwen3-235B-A22B-4bit",
+            s3Uri: "s3://r2-weights/qwen3-235b-mlx.safetensors",
+            format: "safetensors",
+            engine: "mlx",
+            vramRequiredMb: 114688,
+          }),
+        },
+      );
+      expect(mlxModelRes.status).toBe(201);
+
+      const gangDepRes = await app.request(
+        "http://localhost:3001/api/v1/deployments",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            id: "dep-qwen3-235b-gang",
+            modelId: "qwen3-235b-mlx",
+            providerId: "office-tb5-gang",
+            fallbackProviderIds: ["runpod-eu-r2"],
+            instanceType: "apple-tb-gang",
+            minReplicas: 0,
+            maxReplicas: 1,
+            idleTimeoutSec: 600,
+          }),
+        },
+      );
+      expect(gangDepRes.status).toBe(201);
+
+      const resolvedGangTopo = (await (
+        await app.request(
+          "http://localhost:3001/internal/deployments/qwen3-235b-mlx",
+          { headers: { "x-internal-secret": "test-gateway-secret" } },
+        )
+      ).json()) as {
+        model: { engine: string; format: string; vramRequiredMb: number };
+        provider: { id: string; endpointUrl: string | null };
+      };
+      expect(resolvedGangTopo.model.engine).toBe("mlx");
+      expect(resolvedGangTopo.model.format).toBe("safetensors");
+      expect(resolvedGangTopo.model.vramRequiredMb).toBe(114688);
+      expect(resolvedGangTopo.provider.id).toBe("office-tb5-gang");
+      expect(resolvedGangTopo.provider.endpointUrl).toBe(
+        "gang://mac-studio-0,mac-studio-1?transport=auto",
+      );
     } finally {
       await close();
     }
