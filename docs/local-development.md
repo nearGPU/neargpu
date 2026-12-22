@@ -208,6 +208,26 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
 
    The Gateway listens on `127.0.0.1:8080` by default, so start it with `GATEWAY_PUBLIC_ADDR=0.0.0.0:8080` before another machine can join or send requests (see [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan) first). Set `--vram-mb` to the GPU memory that `llama-server --list-devices` reports on the joining Mac, minus some headroom: Metal exposes less than the installed memory (`53084 MiB` on a 64 GB M4 Max). Without the flag the node advertises `32768`.
 
+   **If you pushed the model to the local emulator, copy the file to the second Mac.** The emulator holds only the first 256 MiB of a model. The rest stays in `.data/s3-overflow/` on the Mac that pushed it, so another Mac cannot download it. A worker that already has the full file skips the download, but it still reads the model's manifest from S3 on every start. It therefore needs the emulator's certificate and credentials, and port `9297` forwarded next to the Gateway's:
+
+   ```bash
+   # On the second Mac, in an empty folder: copy the worker, the credentials and the model
+   ssh <user>@<gateway-mac> 'cd <repo> && tar cf - target/release/neargpu-node-agent \
+     .data/aws-emulator/9297/ca.pem .data/aws-emulator/9297/emulator_credentials \
+     .data/worker-cache/<bucket>/<model>.gguf' | tar xf -
+
+   # Forward the Gateway and the emulator, and leave this running
+   ssh -N -L 8080:127.0.0.1:8080 -L 9297:127.0.0.1:9297 <user>@<gateway-mac>
+
+   # In a second terminal, in the same folder
+   GATEWAY_CLUSTER_TOKEN=<token> ./target/release/neargpu-node-agent standby \
+     --gateway-url http://127.0.0.1:8080 --node-id <name> --vram-mb <MiB>
+   ```
+
+   If the model's `extraArgs` name a draft model, copy that file to the same relative path too. With a real S3 or R2 bucket, the second Mac downloads the model itself, but not a draft model named that way.
+
+   A provider without an endpoint URL wakes any idle standby Mac, and prefers the one whose node id equals the provider id. To choose the Mac per session, give each one its own provider and deployment, and ask for `<model>@<provider>` ([how to pick one](./harnesses.md#option-a-interactive-model-picker-modelidproviderid)).
+
 <!-- prettier-ignore -->
 > [!NOTE]
 > While idle, `neargpu-node-agent standby` uses `0 MB` of Metal GPU memory and sends `20s` WebSocket `Ping` keepalives. When a coding request arrives, the Gateway wakes `llama-server` over the WebSocket, streams SSE tokens back, and sends `StopEngine` once `idleTimeoutSec` elapses. If the standby Mac is asleep, disconnected, or saturated past `maxConcurrentPerWorker`, the Gateway automatically fails over or scales out (`1 -> maxReplicas`) across `fallbackProviderIds`.
