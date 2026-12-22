@@ -297,6 +297,8 @@ Enable zero-draft N-gram speculative decoding (`ngram-mod`), attach S3-backed Lo
 <!-- prettier-ignore -->
 > [!NOTE]
 > **On a Mac, use shorter drafts for coding agents.** The `16`/`48`/`12` values in the example below suit a model that repeats prompt text word for word. Agents that number the lines they read, such as OpenCode, rarely give it 12 matching tokens in a row, and a Mac pays noticeably for each long draft it rejects. With Muse Glimmer 1.5 30B on an M4 Max, OpenCode-style edits ran at `0.94x` the normal speed with `16`/`48`/`12`, and at `1.34x` with `--spec-ngram-min 4 --spec-ngram-max 12 --spec-ngram-match 5`. Results vary by model, so measure yours. Alternate the two settings request by request, because a Mac slows down as it heats up.
+>
+> **If the model has its own draft model, use that instead.** Muse Glimmer 1.5 30B has a 1.9 GB DFlash-2 draft model. On the same Mac it ran OpenCode-style edits at `2.1x` the normal speed, and explanations and new code at `1.5x` to `1.7x`, where n-gram drafts barely help. With two requests at once, each ran at `2.0x` to `2.7x`. Adding n-gram drafts was slower than the draft model alone. The worker does not download a draft model for this mode, so put the file on the worker's disk and pass it in [`engineConfig.extraArgs`](./api-reference.md#get-apiv1models--post-apiv1models): `["--spec-type", "draft-dflash2", "-md", ".data/models/<draft>.gguf", "--spec-draft-n-max", "7", "--spec-draft-sampling", "probabilistic"]`. A relative path starts from the folder the worker runs in.
 
 ```bash
 # 1. Register a model with zero-draft N-gram speculative decoding

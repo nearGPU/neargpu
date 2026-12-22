@@ -49,7 +49,7 @@ The worker loads weights only from S3-compatible storage. There is no way to poi
 - **Registered models cannot be edited or deleted through the API.** To change the context length or engine arguments, register a second model id with `--skip-seed` and the same `--s3-uri`, plus a deployment. A standby node serves one model at a time; the other model returns `503` until the node is idle.
 - **A gang (`gang://`) does not split a model on its own.** Without a runner in `MLX_DISTRIBUTED_BIN`, Mac 0 loads the whole model and the other Macs only hold a connection.
 - **The Gateway waits 300 seconds for a worker's response headers** (`crates/gateway/src/tunnel.rs`). A non-streaming request that takes longer returns `502`, so test long prompts with `"stream": true`.
-- **Speculative decoding** supports the n-gram modes, `draft-simple` and `draft-eagle3` (`SpeculativeDecodingMode` in `crates/protocol/src/lib.rs`). Other `llama-server` draft modes need a code change first.
+- **Speculative decoding** supports the n-gram modes, `draft-simple` and `draft-eagle3` (`SpeculativeDecodingMode` in `crates/protocol/src/lib.rs`). Pass other `llama-server` draft modes in `engineConfig.extraArgs`, with the draft model already on the worker's disk.
 
 ## Ask the user before you do these
 
