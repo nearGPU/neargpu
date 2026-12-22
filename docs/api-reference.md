@@ -425,7 +425,7 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
    ```
 3. **Standby reverse-WebSocket GPU worker mode:**
    ```bash
-   neargpu-node-agent standby --gateway-url <url> --cluster-token <token> --node-id <id> --vram-mb <mb>
+   neargpu-node-agent standby --gateway-url <url> --cluster-token <token> --node-id <id> --vram-mb <mb> [--peer-addr <ip>] [--rdma-device <iface>] [--once]
    ```
 4. **Worker daemon mode (invoked automatically inside GPU instances/containers):**
    Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded base, speculative draft, and LoRA `.gguf` weights into `WORKER_CACHE_DIR`, starts `llama-server` or `mistralrs` on an ephemeral localhost port, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
@@ -486,5 +486,7 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 | `GATEWAY_CONTROL_URL`   | `http://127.0.0.1:8080`                                     | Gateway URL that `neargpu-node-agent standby` dials (same as `--gateway-url`).                                                                                       |
 | `NODE_ID`               | `standby-<random>`                                          | Node id reported by `neargpu-node-agent standby` (same as `--node-id`).                                                                                              |
 | `NODE_VRAM_MB`          | `32768`                                                     | GPU memory in MiB advertised by `neargpu-node-agent standby` (same as `--vram-mb`).                                                                                  |
+| `NODE_PEER_ADDR`        | unset                                                       | Thunderbolt Bridge or LAN peer IP advertised by `neargpu-node-agent standby` for `gang://` collectives (same as `--peer-addr`).                                      |
+| `NODE_RDMA_DEVICE`      | unset                                                       | Thunderbolt 5 RDMA interface name (for example, `rdma_en2`) advertised by `neargpu-node-agent standby` (same as `--rdma-device`).                                    |
 | `STANDBY_CONNECT_ONCE`  | unset                                                       | Set to `"1"` to exit instead of reconnecting when the standby tunnel closes (same as `--once`).                                                                      |
 | `NGPU_CONFIG_PATH`      | `~/.config/neargpu/config.json`                             | Credentials file read and written by the `ngpu` CLI.                                                                                                                 |
