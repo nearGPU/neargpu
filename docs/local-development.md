@@ -266,7 +266,11 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
 
 ### Speculative decoding, LoRA mounting & `imatrix` adaptation (`ngpu adapt`)
 
-Enable zero-draft N-gram speculative decoding (`ngram-mod`), attach S3-backed LoRA `.gguf` adapters, or run domain-calibrated importance-matrix quantization (`llama-imatrix` + `llama-quantize`) gated on `@neargpu/bench` scorecards:
+Enable zero-draft N-gram speculative decoding (`ngram-mod`), attach S3-backed LoRA `.gguf` adapters, or run domain-calibrated importance-matrix quantization (`llama-imatrix` + `llama-quantize`) gated on `@neargpu/bench` scorecards.
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> **On a Mac, use shorter drafts for coding agents.** The `16`/`48`/`12` values in the example below suit a model that repeats prompt text word for word. Agents that number the lines they read, such as OpenCode, rarely give it 12 matching tokens in a row, and a Mac pays noticeably for each long draft it rejects. With Muse Glimmer 1.5 30B on an M4 Max, OpenCode-style edits ran at `0.94x` the normal speed with `16`/`48`/`12`, and at `1.34x` with `--spec-ngram-min 4 --spec-ngram-max 12 --spec-ngram-match 5`. Results vary by model, so measure yours. Alternate the two settings request by request, because a Mac slows down as it heats up.
 
 ```bash
 # 1. Register a model with zero-draft N-gram speculative decoding
