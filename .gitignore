@@ -7,3 +7,4 @@ target/
 dist/
 .vercel/
 .wrangler/
+.DS_Store
