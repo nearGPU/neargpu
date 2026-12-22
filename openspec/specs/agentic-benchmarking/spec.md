@@ -43,3 +43,10 @@ The benchmark runner SHALL support comparing a candidate `scorecard.json` agains
 #### Scenario: Failing the benchmark gate when a candidate regresses accuracy
 - **WHEN** `bun run bench` (or `compareScorecards`) evaluates a candidate scorecard with `0%` resolved against a baseline scorecard with `50%` resolved and `--max-regression-pct 0`
 - **THEN** the gate SHALL mark `passed: false`, list the regressed task IDs, and return a non-zero exit code
+
+### Requirement: Provider-Targeted Benchmark Execution and Scorecard Attribution
+The benchmark runner SHALL accept an optional `--provider <providerId>` flag, pin its per-run scoped API key (or target `model@provider` when using a caller-supplied key) so both built-in and external CLI harnesses evaluate against the chosen provider, and record `providerId` in `scorecard.json` and `scorecard.md`.
+
+#### Scenario: Benchmarking a model on a specific GPU provider
+- **WHEN** an operator runs `bun run bench --suite local-polyglot --harness opencode --model qwen-coder --provider local-aws-emulator`
+- **THEN** the runner SHALL provision a run-scoped `ngpu_sk_` key pinned to `local-aws-emulator`, route every harness inference turn to `local-aws-emulator`, and include `providerId: "local-aws-emulator"` in `scorecard.json` and `scorecard.md`

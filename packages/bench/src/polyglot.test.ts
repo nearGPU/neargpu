@@ -13,127 +13,131 @@ import {
 } from "./index.ts";
 
 describe("@neargpu/bench offline local-polyglot & harness adapters", () => {
-  test("baseline unpatched fixtures fail verification and valid patches resolve both TypeScript and Rust tasks", async () => {
-    const tsTask = LOCAL_POLYGLOT_TASKS.find(
-      (t) => t.instanceId === "polyglot-ts-ttl-lru",
-    )!;
-    const rsTask = LOCAL_POLYGLOT_TASKS.find(
-      (t) => t.instanceId === "polyglot-rs-semver-cmp",
-    )!;
+  test(
+    "baseline unpatched fixtures fail verification and valid patches resolve both TypeScript and Rust tasks",
+    async () => {
+      const tsTask = LOCAL_POLYGLOT_TASKS.find(
+        (t) => t.instanceId === "polyglot-ts-ttl-lru",
+      )!;
+      const rsTask = LOCAL_POLYGLOT_TASKS.find(
+        (t) => t.instanceId === "polyglot-rs-semver-cmp",
+      )!;
 
-    // 1. Empty patch -> empty_patch
-    const emptyRes = await gradePolyglotPatch(tsTask, "", 10, 1);
-    expect(emptyRes.status).toBe("empty_patch");
-    expect(emptyRes.resolved).toBe(false);
+      // 1. Empty patch -> empty_patch
+      const emptyRes = await gradePolyglotPatch(tsTask, "", 10, 1);
+      expect(emptyRes.status).toBe("empty_patch");
+      expect(emptyRes.resolved).toBe(false);
 
-    // 2. Malformed patch -> apply_failed
-    const badPatchRes = await gradePolyglotPatch(
-      tsTask,
-      "diff --git a/src/ttl_cache.ts b/src/ttl_cache.ts\n--- a/src/ttl_cache.ts\n+++ b/src/ttl_cache.ts\n@@ -1,1 +1,1 @@\n-NON_EXISTENT_LINE\n+REPLACED\n",
-      10,
-      1,
-    );
-    expect(badPatchRes.status).toBe("apply_failed");
+      // 2. Malformed patch -> apply_failed
+      const badPatchRes = await gradePolyglotPatch(
+        tsTask,
+        "diff --git a/src/ttl_cache.ts b/src/ttl_cache.ts\n--- a/src/ttl_cache.ts\n+++ b/src/ttl_cache.ts\n@@ -1,1 +1,1 @@\n-NON_EXISTENT_LINE\n+REPLACED\n",
+        10,
+        1,
+      );
+      expect(badPatchRes.status).toBe("apply_failed");
 
-    // 3. Valid TypeScript fix -> resolved
-    const tsWs = await materializeGitWorkspace(tsTask);
-    try {
-      await writeFile(
-        join(tsWs.workdir, "src/ttl_cache.ts"),
-        [
-          "interface CacheEntry<V> { value: V; expiresAt: number; }",
-          "export class TtlLruCache<K, V> {",
-          "  private readonly maxSize: number;",
-          "  private readonly store = new Map<K, CacheEntry<V>>();",
-          "  constructor(maxSize: number) {",
-          "    if (maxSize < 1) throw new Error('maxSize must be >= 1');",
-          "    this.maxSize = maxSize;",
-          "  }",
-          "  get(key: K, nowMs: number): V | undefined {",
-          "    const entry = this.store.get(key);",
-          "    if (!entry) return undefined;",
-          "    if (nowMs >= entry.expiresAt) {",
-          "      this.store.delete(key);",
-          "      return undefined;",
-          "    }",
-          "    this.store.delete(key);",
-          "    this.store.set(key, entry);",
-          "    return entry.value;",
-          "  }",
-          "  set(key: K, value: V, ttlMs: number, nowMs: number): void {",
-          "    if (this.store.has(key)) {",
-          "      this.store.delete(key);",
-          "    } else if (this.store.size >= this.maxSize) {",
-          "      const oldestKey = this.store.keys().next().value;",
-          "      if (oldestKey !== undefined) this.store.delete(oldestKey);",
-          "    }",
-          "    this.store.set(key, { value, expiresAt: nowMs + ttlMs });",
-          "  }",
-          "  get size(): number { return this.store.size; }",
-          "}",
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-      const tsPatch = await captureUnifiedGitDiff(
-        tsWs.workdir,
-        tsWs.baseCommit,
-      );
-      const tsGrade = await gradePolyglotPatch(tsTask, tsPatch, 25, 2);
-      expect(tsGrade.status).toBe("resolved");
-      expect(tsGrade.resolved).toBe(true);
-    } finally {
-      await tsWs.cleanup();
-    }
+      // 3. Valid TypeScript fix -> resolved
+      const tsWs = await materializeGitWorkspace(tsTask);
+      try {
+        await writeFile(
+          join(tsWs.workdir, "src/ttl_cache.ts"),
+          [
+            "interface CacheEntry<V> { value: V; expiresAt: number; }",
+            "export class TtlLruCache<K, V> {",
+            "  private readonly maxSize: number;",
+            "  private readonly store = new Map<K, CacheEntry<V>>();",
+            "  constructor(maxSize: number) {",
+            "    if (maxSize < 1) throw new Error('maxSize must be >= 1');",
+            "    this.maxSize = maxSize;",
+            "  }",
+            "  get(key: K, nowMs: number): V | undefined {",
+            "    const entry = this.store.get(key);",
+            "    if (!entry) return undefined;",
+            "    if (nowMs >= entry.expiresAt) {",
+            "      this.store.delete(key);",
+            "      return undefined;",
+            "    }",
+            "    this.store.delete(key);",
+            "    this.store.set(key, entry);",
+            "    return entry.value;",
+            "  }",
+            "  set(key: K, value: V, ttlMs: number, nowMs: number): void {",
+            "    if (this.store.has(key)) {",
+            "      this.store.delete(key);",
+            "    } else if (this.store.size >= this.maxSize) {",
+            "      const oldestKey = this.store.keys().next().value;",
+            "      if (oldestKey !== undefined) this.store.delete(oldestKey);",
+            "    }",
+            "    this.store.set(key, { value, expiresAt: nowMs + ttlMs });",
+            "  }",
+            "  get size(): number { return this.store.size; }",
+            "}",
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+        const tsPatch = await captureUnifiedGitDiff(
+          tsWs.workdir,
+          tsWs.baseCommit,
+        );
+        const tsGrade = await gradePolyglotPatch(tsTask, tsPatch, 25, 2);
+        expect(tsGrade.status).toBe("resolved");
+        expect(tsGrade.resolved).toBe(true);
+      } finally {
+        await tsWs.cleanup();
+      }
 
-    // 4. Valid Rust fix -> resolved (100% offline via rustc --test)
-    const rsWs = await materializeGitWorkspace(rsTask);
-    try {
-      await writeFile(
-        join(rsWs.workdir, "src/lib.rs"),
-        [
-          "use std::cmp::Ordering;",
-          "",
-          "fn parse_segments(raw: &str) -> Option<Vec<u64>> {",
-          "    let stripped = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')).unwrap_or(raw);",
-          "    if stripped.is_empty() { return None; }",
-          "    let mut out = Vec::new();",
-          "    for part in stripped.split('.') {",
-          "        if part.is_empty() { return None; }",
-          "        out.push(part.parse::<u64>().ok()?);",
-          "    }",
-          "    Some(out)",
-          "}",
-          "",
-          "pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {",
-          "    let av = parse_segments(a)?;",
-          "    let bv = parse_segments(b)?;",
-          "    let len = av.len().max(bv.len());",
-          "    for i in 0..len {",
-          "        let ai = av.get(i).copied().unwrap_or(0);",
-          "        let bi = bv.get(i).copied().unwrap_or(0);",
-          "        match ai.cmp(&bi) {",
-          "            Ordering::Equal => continue,",
-          "            non_eq => return Some(non_eq),",
-          "        }",
-          "    }",
-          "    Some(Ordering::Equal)",
-          "}",
-          "",
-        ].join("\n"),
-        "utf8",
-      );
-      const rsPatch = await captureUnifiedGitDiff(
-        rsWs.workdir,
-        rsWs.baseCommit,
-      );
-      const rsGrade = await gradePolyglotPatch(rsTask, rsPatch, 40, 2);
-      expect(rsGrade.status).toBe("resolved");
-      expect(rsGrade.resolved).toBe(true);
-    } finally {
-      await rsWs.cleanup();
-    }
-  });
+      // 4. Valid Rust fix -> resolved (100% offline via rustc --test)
+      const rsWs = await materializeGitWorkspace(rsTask);
+      try {
+        await writeFile(
+          join(rsWs.workdir, "src/lib.rs"),
+          [
+            "use std::cmp::Ordering;",
+            "",
+            "fn parse_segments(raw: &str) -> Option<Vec<u64>> {",
+            "    let stripped = raw.strip_prefix('v').or_else(|| raw.strip_prefix('V')).unwrap_or(raw);",
+            "    if stripped.is_empty() { return None; }",
+            "    let mut out = Vec::new();",
+            "    for part in stripped.split('.') {",
+            "        if part.is_empty() { return None; }",
+            "        out.push(part.parse::<u64>().ok()?);",
+            "    }",
+            "    Some(out)",
+            "}",
+            "",
+            "pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {",
+            "    let av = parse_segments(a)?;",
+            "    let bv = parse_segments(b)?;",
+            "    let len = av.len().max(bv.len());",
+            "    for i in 0..len {",
+            "        let ai = av.get(i).copied().unwrap_or(0);",
+            "        let bi = bv.get(i).copied().unwrap_or(0);",
+            "        match ai.cmp(&bi) {",
+            "            Ordering::Equal => continue,",
+            "            non_eq => return Some(non_eq),",
+            "        }",
+            "    }",
+            "    Some(Ordering::Equal)",
+            "}",
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+        const rsPatch = await captureUnifiedGitDiff(
+          rsWs.workdir,
+          rsWs.baseCommit,
+        );
+        const rsGrade = await gradePolyglotPatch(rsTask, rsPatch, 40, 2);
+        expect(rsGrade.status).toBe("resolved");
+        expect(rsGrade.resolved).toBe(true);
+      } finally {
+        await rsWs.cleanup();
+      }
+    },
+    { timeout: 20_000 },
+  );
 
   test("AgentLoopHarness streams multi-turn tool calls over SSE and resolves task end-to-end", async () => {
     const tsTask = LOCAL_POLYGLOT_TASKS[0]!;

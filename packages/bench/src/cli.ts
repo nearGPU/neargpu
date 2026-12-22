@@ -18,6 +18,7 @@ Options:
   --harness <agent-loop|opencode|pi|fx>
                                       Coding harness adapter (default: agent-loop)
   --model <id>                        Target gateway model ID (default: qwen-coder)
+  --provider <id>                     Optional compute provider ID to target for this run
   --gateway-url <url>                 Gateway base URL (default: http://127.0.0.1:8080)
   --control-plane-url <url>           Control plane URL (default: http://127.0.0.1:3001)
   --dataset <path>                    SWE-bench JSONL file path (required for --suite swebench)
@@ -45,6 +46,7 @@ export async function runBenchCli(
       suite: { type: "string", default: "local-polyglot" },
       harness: { type: "string", default: "agent-loop" },
       model: { type: "string", default: "qwen-coder" },
+      provider: { type: "string" },
       "gateway-url": { type: "string", default: "http://127.0.0.1:8080" },
       "control-plane-url": { type: "string", default: "http://127.0.0.1:3001" },
       dataset: { type: "string" },
@@ -124,14 +126,16 @@ export async function runBenchCli(
   const timeoutMs = Number(values["timeout-sec"]) * 1000;
   const maxTurns = Number(values["max-turns"]);
 
+  const providerId = values.provider?.trim() || undefined;
   console.log(
-    `[bench] Running suite=${suite} harness=${harness} model=${values.model} -> ${outDir}`,
+    `[bench] Running suite=${suite} harness=${harness} model=${values.model}${providerId ? ` provider=${providerId}` : ""} -> ${outDir}`,
   );
 
   const output = await runBenchmark({
     suite,
     harness,
     modelId: values.model,
+    providerId,
     gatewayUrl: values["gateway-url"],
     controlPlaneUrl: values["control-plane-url"],
     outputDir: outDir,

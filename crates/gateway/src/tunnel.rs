@@ -11,10 +11,14 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures_util::{SinkExt, StreamExt};
-use neargpu_protocol::{GatewayToNodeFrame, NodeToGatewayFrame, WorkerBootstrapPayload};
+use futures_util::{SinkExt, StreamExt, future::join_all};
+use neargpu_protocol::{
+    GangBootstrapConfig, GangPeerSpec, GangTransport, GatewayToNodeFrame, NodeToGatewayFrame,
+    ProviderRecord, WorkerBootstrapPayload,
+};
 use serde::Serialize;
-use std::{io, sync::Arc, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, io, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{info, warn};
@@ -142,10 +146,120 @@ impl TunnelSession {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestedGangTransport {
+    Auto,
+    Jaccl,
+    Ring,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GangEndpointSpec {
+    pub node_ids: Vec<String>,
+    pub transport: RequestedGangTransport,
+}
+
+pub fn parse_gang_endpoint(raw_url: &str) -> Result<GangEndpointSpec> {
+    let without_scheme = raw_url
+        .strip_prefix("gang://")
+        .ok_or_else(|| anyhow!("expected gang:// scheme"))?;
+    if without_scheme.is_empty() || without_scheme.contains('#') {
+        return Err(anyhow!("invalid gang:// endpointUrl '{raw_url}'"));
+    }
+
+    let (raw_members, raw_query) = match without_scheme.split_once('?') {
+        Some((m, q)) => (m.trim_end_matches('/'), Some(q)),
+        None => (without_scheme.trim_end_matches('/'), None),
+    };
+
+    if raw_members.is_empty() || raw_members.contains('/') {
+        return Err(anyhow!(
+            "gang:// endpointUrl must list comma-separated node IDs"
+        ));
+    }
+
+    let mut node_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for part in raw_members.split(',') {
+        if part.is_empty() || part.trim() != part || part.chars().any(char::is_whitespace) {
+            return Err(anyhow!(
+                "invalid member node ID '{part}' in gang:// endpointUrl"
+            ));
+        }
+        if !seen.insert(part.to_string()) {
+            return Err(anyhow!(
+                "duplicate member node ID '{part}' in gang:// endpointUrl"
+            ));
+        }
+        node_ids.push(part.to_string());
+    }
+    if node_ids.len() < 2 {
+        return Err(anyhow!(
+            "gang:// endpointUrl requires at least 2 distinct member node IDs"
+        ));
+    }
+
+    let mut transport = RequestedGangTransport::Auto;
+    if let Some(q) = raw_query
+        && !q.is_empty()
+    {
+        for pair in q.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| anyhow!("malformed query parameter '{pair}' in gang:// URL"))?;
+            if k != "transport" {
+                return Err(anyhow!(
+                    "unsupported query parameter '{k}' in gang:// endpointUrl"
+                ));
+            }
+            transport = match v {
+                "auto" => RequestedGangTransport::Auto,
+                "jaccl" => RequestedGangTransport::Jaccl,
+                "ring" => RequestedGangTransport::Ring,
+                other => {
+                    return Err(anyhow!(
+                        "unsupported gang:// transport '{other}'; expected auto, jaccl, or ring"
+                    ));
+                }
+            };
+        }
+    }
+
+    Ok(GangEndpointSpec {
+        node_ids,
+        transport,
+    })
+}
+
+fn derive_gang_base_port(worker_id: &str) -> u16 {
+    let mut hasher = Sha256::new();
+    hasher.update(worker_id.as_bytes());
+    let digest = hasher.finalize();
+    let offset = u16::from_le_bytes([digest[0], digest[1]]) % 18_000;
+    32_000 + offset
+}
+
+fn resolve_peer_host_and_port(raw_peer: &str, base_port: u16, rank: u32) -> (String, u16) {
+    let trimmed = raw_peer.trim();
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && (!host.contains(':') || (host.starts_with('[') && host.ends_with(']')))
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return (host.to_string(), port);
+    }
+    (trimmed.to_string(), base_port.saturating_add(rank as u16))
+}
+
 pub struct StandbyNodeRecord {
     pub node_id: String,
     pub hostname: String,
     pub vram_mb: u32,
+    pub peer_addr: Option<String>,
+    pub rdma_device: Option<String>,
     pub active_worker_id: Mutex<Option<String>>,
     pub session: Arc<TunnelSession>,
 }
@@ -156,6 +270,11 @@ pub struct StandbyNodeSnapshot {
     pub node_id: String,
     pub hostname: String,
     pub vram_mb: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdma_device: Option<String>,
+    pub rdma_capable: bool,
     pub busy: bool,
     pub active_worker_id: Option<String>,
 }
@@ -164,7 +283,8 @@ pub struct StandbyNodeSnapshot {
 pub struct TunnelRegistry {
     standby_nodes: DashMap<String, Arc<StandbyNodeRecord>>,
     worker_sessions: DashMap<String, Arc<TunnelSession>>,
-    standby_by_worker: DashMap<String, String>,
+    standby_members_by_worker: DashMap<String, Vec<String>>,
+    claim_lock: Mutex<()>,
 }
 
 impl TunnelRegistry {
@@ -185,6 +305,9 @@ impl TunnelRegistry {
                 node_id: rec.node_id.clone(),
                 hostname: rec.hostname.clone(),
                 vram_mb: rec.vram_mb,
+                peer_addr: rec.peer_addr.clone(),
+                rdma_device: rec.rdma_device.clone(),
+                rdma_capable: rec.rdma_device.is_some(),
                 busy: active.is_some(),
                 active_worker_id: active,
             });
@@ -192,30 +315,248 @@ impl TunnelRegistry {
         out
     }
 
-    pub async fn claim_and_spawn_standby(
+    async fn claim_and_spawn_gang(
         &self,
+        raw_gang_url: &str,
         vram_required_mb: u32,
         bootstrap: WorkerBootstrapPayload,
     ) -> Result<Option<(String, String)>> {
-        let candidates: Vec<Arc<StandbyNodeRecord>> = self
-            .standby_nodes
-            .iter()
-            .map(|e| e.value().clone())
-            .collect();
+        let spec = parse_gang_endpoint(raw_gang_url)?;
 
-        let mut chosen: Option<(Arc<StandbyNodeRecord>, String)> = None;
-        for node in candidates {
-            if node.vram_mb < vram_required_mb {
-                continue;
+        let (members, worker_id, negotiated_transport) = {
+            let _claim_guard = self.claim_lock.lock().await;
+
+            let mut resolved = Vec::with_capacity(spec.node_ids.len());
+            for id in &spec.node_ids {
+                let Some(node) = self.standby_nodes.get(id).map(|e| e.value().clone()) else {
+                    return Ok(None);
+                };
+                if node.peer_addr.is_none() {
+                    return Ok(None);
+                }
+                resolved.push(node);
             }
-            let mut active = node.active_worker_id.lock().await;
-            if active.is_none() {
-                let worker_id = format!("wrk-standby-{}", Uuid::new_v4());
-                *active = Some(worker_id.clone());
-                chosen = Some((Arc::clone(&node), worker_id));
+
+            let combined_vram: u64 = resolved.iter().map(|n| u64::from(n.vram_mb)).sum();
+            if combined_vram < u64::from(vram_required_mb) {
+                return Ok(None);
+            }
+
+            let all_rdma = resolved.iter().all(|n| n.rdma_device.is_some());
+            let transport = match spec.transport {
+                RequestedGangTransport::Jaccl => {
+                    if !all_rdma {
+                        return Ok(None);
+                    }
+                    GangTransport::Jaccl
+                }
+                RequestedGangTransport::Ring => GangTransport::Ring,
+                RequestedGangTransport::Auto => {
+                    if all_rdma {
+                        GangTransport::Jaccl
+                    } else {
+                        GangTransport::Ring
+                    }
+                }
+            };
+
+            for node in &resolved {
+                if node.active_worker_id.lock().await.is_some() {
+                    return Ok(None);
+                }
+            }
+
+            let worker_id = format!("wrk-gang-{}", Uuid::new_v4());
+            for node in &resolved {
+                *node.active_worker_id.lock().await = Some(worker_id.clone());
+            }
+            self.standby_members_by_worker
+                .insert(worker_id.clone(), spec.node_ids.clone());
+
+            (resolved, worker_id, transport)
+        };
+
+        let base_port = derive_gang_base_port(&worker_id);
+        let mut peers = Vec::with_capacity(members.len());
+        for (idx, node) in members.iter().enumerate() {
+            let rank = idx as u32;
+            let raw_peer = node.peer_addr.as_deref().unwrap_or("127.0.0.1");
+            let (host, port) = resolve_peer_host_and_port(raw_peer, base_port, rank);
+            peers.push(GangPeerSpec {
+                rank,
+                node_id: node.node_id.clone(),
+                peer_addr: host,
+                collective_port: port,
+                rdma_device: node.rdma_device.clone(),
+            });
+        }
+        let coordinator_addr = format!("{}:{}", peers[0].peer_addr, peers[0].collective_port);
+        let world_size = members.len() as u32;
+
+        let mut waiters = Vec::with_capacity(members.len());
+        let mut send_error: Option<anyhow::Error> = None;
+
+        for (idx, node) in members.iter().enumerate() {
+            let rank = idx as u32;
+            let request_id = Uuid::new_v4().to_string();
+            let (tx, rx) = oneshot::channel();
+            node.session.pending_control.insert(request_id.clone(), tx);
+
+            let mut rank_bootstrap = bootstrap.clone();
+            rank_bootstrap.gang = Some(GangBootstrapConfig {
+                gang_id: worker_id.clone(),
+                world_size,
+                rank,
+                transport: negotiated_transport,
+                coordinator_addr: coordinator_addr.clone(),
+                peers: peers.clone(),
+            });
+
+            if let Err(err) = node.session.send_frame(GatewayToNodeFrame::SpawnEngine {
+                request_id: request_id.clone(),
+                worker_id: worker_id.clone(),
+                bootstrap: Box::new(rank_bootstrap),
+            }) {
+                node.session.pending_control.remove(&request_id);
+                send_error = Some(err);
                 break;
             }
+            waiters.push((node.node_id.clone(), request_id, rx));
         }
+
+        if let Some(err) = send_error {
+            for (nid, req_id, _) in &waiters {
+                if let Some(n) = self.standby_nodes.get(nid) {
+                    n.session.pending_control.remove(req_id);
+                }
+            }
+            let _ = self.stop_standby_worker(&worker_id).await;
+            return Err(err);
+        }
+
+        let outcomes = join_all(waiters.into_iter().map(|(nid, req_id, rx)| async move {
+            let res = tokio::time::timeout(Duration::from_secs(120), rx).await;
+            (nid, req_id, res)
+        }))
+        .await;
+
+        let mut failure_msg: Option<String> = None;
+        for (nid, req_id, res) in outcomes {
+            match res {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(engine_err))) => {
+                    if failure_msg.is_none() {
+                        failure_msg = Some(format!(
+                            "gang member '{nid}' failed booting engine: {engine_err}"
+                        ));
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    if let Some(n) = self.standby_nodes.get(&nid) {
+                        n.session.pending_control.remove(&req_id);
+                    }
+                    if failure_msg.is_none() {
+                        failure_msg = Some(format!(
+                            "timed out waiting for gang member '{nid}' engine readiness"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(err_msg) = failure_msg {
+            let _ = self.stop_standby_worker(&worker_id).await;
+            return Err(anyhow!("{err_msg}"));
+        }
+
+        self.worker_sessions
+            .insert(worker_id.clone(), Arc::clone(&members[0].session));
+        Ok(Some((spec.node_ids.join(","), worker_id)))
+    }
+
+    pub async fn claim_and_spawn_standby(
+        &self,
+        candidate_provider: &ProviderRecord,
+        vram_required_mb: u32,
+        bootstrap: WorkerBootstrapPayload,
+    ) -> Result<Option<(String, String)>> {
+        if let Some(raw_url) = candidate_provider.endpoint_url.as_deref()
+            && raw_url.starts_with("gang://")
+        {
+            return self
+                .claim_and_spawn_gang(raw_url, vram_required_mb, bootstrap)
+                .await;
+        }
+
+        let explicit_node_id = candidate_provider
+            .endpoint_url
+            .as_deref()
+            .and_then(|u| u.strip_prefix("node://"))
+            .map(|s| s.trim_end_matches('/').trim())
+            .filter(|s| !s.is_empty());
+
+        let chosen = {
+            let _claim_guard = self.claim_lock.lock().await;
+            let candidates: Vec<Arc<StandbyNodeRecord>> = self
+                .standby_nodes
+                .iter()
+                .map(|e| e.value().clone())
+                .collect();
+
+            let mut selected: Option<(Arc<StandbyNodeRecord>, String)> = None;
+
+            if let Some(required_id) = explicit_node_id {
+                for node in candidates {
+                    if node.node_id != required_id || node.vram_mb < vram_required_mb {
+                        continue;
+                    }
+                    let mut active = node.active_worker_id.lock().await;
+                    if active.is_none() {
+                        let worker_id = format!("wrk-standby-{}", Uuid::new_v4());
+                        *active = Some(worker_id.clone());
+                        selected = Some((Arc::clone(&node), worker_id));
+                        break;
+                    }
+                }
+            } else {
+                // Pass 1: prefer an idle standby node whose `node_id` matches `candidate_provider.id`.
+                for node in &candidates {
+                    if node.node_id != candidate_provider.id || node.vram_mb < vram_required_mb {
+                        continue;
+                    }
+                    let mut active = node.active_worker_id.lock().await;
+                    if active.is_none() {
+                        let worker_id = format!("wrk-standby-{}", Uuid::new_v4());
+                        *active = Some(worker_id.clone());
+                        selected = Some((Arc::clone(node), worker_id));
+                        break;
+                    }
+                }
+
+                // Pass 2: fall back to any other idle standby node in the pool with sufficient VRAM.
+                if selected.is_none() {
+                    for node in candidates {
+                        if node.node_id == candidate_provider.id || node.vram_mb < vram_required_mb
+                        {
+                            continue;
+                        }
+                        let mut active = node.active_worker_id.lock().await;
+                        if active.is_none() {
+                            let worker_id = format!("wrk-standby-{}", Uuid::new_v4());
+                            *active = Some(worker_id.clone());
+                            selected = Some((Arc::clone(&node), worker_id));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some((ref node, ref worker_id)) = selected {
+                self.standby_members_by_worker
+                    .insert(worker_id.clone(), vec![node.node_id.clone()]);
+            }
+            selected
+        };
 
         let Some((node, worker_id)) = chosen else {
             return Ok(None);
@@ -231,6 +572,7 @@ impl TunnelRegistry {
             bootstrap: Box::new(bootstrap),
         }) {
             node.session.pending_control.remove(&request_id);
+            self.standby_members_by_worker.remove(&worker_id);
             *node.active_worker_id.lock().await = None;
             return Err(err);
         }
@@ -240,11 +582,10 @@ impl TunnelRegistry {
             Ok(Ok(Ok(()))) => {
                 self.worker_sessions
                     .insert(worker_id.clone(), Arc::clone(&node.session));
-                self.standby_by_worker
-                    .insert(worker_id.clone(), node.node_id.clone());
                 Ok(Some((node.node_id.clone(), worker_id)))
             }
             Ok(Ok(Err(engine_err))) => {
+                self.standby_members_by_worker.remove(&worker_id);
                 *node.active_worker_id.lock().await = None;
                 Err(anyhow!(
                     "standby node '{}' failed booting engine: {engine_err}",
@@ -253,6 +594,7 @@ impl TunnelRegistry {
             }
             Ok(Err(_)) | Err(_) => {
                 node.session.pending_control.remove(&request_id);
+                self.standby_members_by_worker.remove(&worker_id);
                 *node.active_worker_id.lock().await = None;
                 Err(anyhow!(
                     "timed out waiting for standby node '{}' engine readiness",
@@ -264,34 +606,42 @@ impl TunnelRegistry {
 
     pub async fn stop_standby_worker(&self, worker_id: &str) -> Result<()> {
         self.worker_sessions.remove(worker_id);
-        let Some((_, node_id)) = self.standby_by_worker.remove(worker_id) else {
-            return Ok(());
-        };
-        let Some(node) = self.standby_nodes.get(&node_id).map(|e| e.value().clone()) else {
+        let Some((_, member_ids)) = self.standby_members_by_worker.remove(worker_id) else {
             return Ok(());
         };
 
-        let request_id = Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        node.session.pending_control.insert(request_id.clone(), tx);
+        let mut stop_futs = Vec::with_capacity(member_ids.len());
+        for node_id in member_ids {
+            let Some(node) = self.standby_nodes.get(&node_id).map(|e| e.value().clone()) else {
+                continue;
+            };
+            let wrk_owned = worker_id.to_string();
+            stop_futs.push(async move {
+                let request_id = Uuid::new_v4().to_string();
+                let (tx, rx) = oneshot::channel();
+                node.session.pending_control.insert(request_id.clone(), tx);
 
-        if node
-            .session
-            .send_frame(GatewayToNodeFrame::StopEngine {
-                request_id: request_id.clone(),
-                worker_id: worker_id.to_string(),
-            })
-            .is_ok()
-        {
-            let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
-        } else {
-            node.session.pending_control.remove(&request_id);
+                if node
+                    .session
+                    .send_frame(GatewayToNodeFrame::StopEngine {
+                        request_id: request_id.clone(),
+                        worker_id: wrk_owned.clone(),
+                    })
+                    .is_ok()
+                {
+                    let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+                } else {
+                    node.session.pending_control.remove(&request_id);
+                }
+
+                let mut active = node.active_worker_id.lock().await;
+                if active.as_deref() == Some(wrk_owned.as_str()) {
+                    *active = None;
+                }
+            });
         }
 
-        let mut active = node.active_worker_id.lock().await;
-        if active.as_deref() == Some(worker_id) {
-            *active = None;
-        }
+        join_all(stop_futs).await;
         Ok(())
     }
 
@@ -386,7 +736,7 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
         }
     };
 
-    let mut registered_standby_node_id: Option<String> = None;
+    let mut registered_standby_record: Option<Arc<StandbyNodeRecord>> = None;
     let mut registered_ephemeral_worker_id: Option<String> = None;
 
     match hello_frame {
@@ -394,22 +744,37 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
             node_id,
             hostname,
             vram_mb,
+            peer_addr,
+            rdma_device,
         } => {
+            let normalized_peer = peer_addr
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let normalized_rdma = rdma_device
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             info!(
                 node_id = %node_id,
                 hostname = %hostname,
                 vram_mb = vram_mb,
+                peer_addr = ?normalized_peer,
+                rdma_device = ?normalized_rdma,
                 "standby GPU node connected via outbound WebSocket tunnel"
             );
             let record = Arc::new(StandbyNodeRecord {
                 node_id: node_id.clone(),
                 hostname,
                 vram_mb,
+                peer_addr: normalized_peer,
+                rdma_device: normalized_rdma,
                 active_worker_id: Mutex::new(None),
                 session: Arc::clone(&session),
             });
-            coord.tunnels.standby_nodes.insert(node_id.clone(), record);
-            registered_standby_node_id = Some(node_id);
+            coord
+                .tunnels
+                .standby_nodes
+                .insert(node_id, Arc::clone(&record));
+            registered_standby_record = Some(record);
         }
         NodeToGatewayFrame::EphemeralHello { mut registration } => {
             let worker_id = registration.worker_id.clone();
@@ -477,12 +842,19 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
 
     session.disconnect_all().await;
 
-    if let Some(node_id) = registered_standby_node_id {
-        if let Some((_, rec)) = coord.tunnels.standby_nodes.remove(&node_id)
-            && let Some(active_wrk) = rec.active_worker_id.lock().await.take()
-        {
-            coord.tunnels.worker_sessions.remove(&active_wrk);
-            coord.tunnels.standby_by_worker.remove(&active_wrk);
+    if let Some(rec) = registered_standby_record {
+        let node_id = rec.node_id.clone();
+        coord
+            .tunnels
+            .standby_nodes
+            .remove_if(&node_id, |_, current| Arc::ptr_eq(current, &rec));
+
+        if let Some(active_wrk) = rec.active_worker_id.lock().await.take() {
+            if let Some((_, head_sess)) = coord.tunnels.worker_sessions.remove(&active_wrk) {
+                head_sess.disconnect_all().await;
+            }
+            // Fence any surviving gang siblings so follower/head ranks release VRAM and RDMA state immediately.
+            let _ = coord.tunnels.stop_standby_worker(&active_wrk).await;
             coord.evict_worker_by_id(&active_wrk).await;
         }
         info!(node_id = %node_id, "standby GPU node WebSocket tunnel disconnected");
@@ -492,5 +864,51 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
         coord.tunnels.worker_sessions.remove(&wrk_id);
         coord.evict_worker_by_id(&wrk_id).await;
         info!(worker_id = %wrk_id, "ephemeral tunnel worker disconnected");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_gang_endpoint_accepts_valid_member_lists_and_transports() {
+        let auto_spec = parse_gang_endpoint("gang://mac-studio-0,mac-studio-1").unwrap();
+        assert_eq!(auto_spec.node_ids, vec!["mac-studio-0", "mac-studio-1"]);
+        assert_eq!(auto_spec.transport, RequestedGangTransport::Auto);
+
+        let jaccl_spec = parse_gang_endpoint("gang://mac-0,mac-1,mac-2/?transport=jaccl").unwrap();
+        assert_eq!(jaccl_spec.node_ids, vec!["mac-0", "mac-1", "mac-2"]);
+        assert_eq!(jaccl_spec.transport, RequestedGangTransport::Jaccl);
+
+        let ring_spec = parse_gang_endpoint("gang://tb-a,tb-b?transport=ring").unwrap();
+        assert_eq!(ring_spec.node_ids, vec!["tb-a", "tb-b"]);
+        assert_eq!(ring_spec.transport, RequestedGangTransport::Ring);
+    }
+
+    #[test]
+    fn parse_gang_endpoint_rejects_invalid_member_lists_and_query_params() {
+        assert!(parse_gang_endpoint("node://mac-0").is_err());
+        assert!(parse_gang_endpoint("gang://mac-only-one").is_err());
+        assert!(parse_gang_endpoint("gang://mac-0,mac-0").is_err());
+        assert!(parse_gang_endpoint("gang://mac-0,").is_err());
+        assert!(parse_gang_endpoint("gang://mac-0,mac-1?transport=nccl").is_err());
+        assert!(parse_gang_endpoint("gang://mac-0,mac-1?foo=bar").is_err());
+    }
+
+    #[test]
+    fn resolve_peer_host_and_port_assigns_per_rank_offsets_unless_explicit() {
+        assert_eq!(
+            resolve_peer_host_and_port("169.254.10.1", 34_100, 0),
+            ("169.254.10.1".to_string(), 34_100)
+        );
+        assert_eq!(
+            resolve_peer_host_and_port("127.0.0.1", 34_100, 1),
+            ("127.0.0.1".to_string(), 34_101)
+        );
+        assert_eq!(
+            resolve_peer_host_and_port("169.254.10.2:41005", 34_100, 1),
+            ("169.254.10.2".to_string(), 41_005)
+        );
     }
 }

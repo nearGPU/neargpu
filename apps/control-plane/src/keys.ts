@@ -5,6 +5,7 @@ export interface CreateInferenceKeyInput {
   name: string;
   allowedModels?: string[];
   organizationId?: string;
+  providerId?: string | null;
 }
 
 export interface VerifiedKeyResult {
@@ -13,6 +14,7 @@ export interface VerifiedKeyResult {
   userId?: string;
   organizationId?: string;
   allowedModels?: string[];
+  providerId?: string | null;
 }
 
 export async function sha256Hex(raw: string): Promise<string> {
@@ -45,6 +47,7 @@ export async function issueInferenceApiKey(
   const metadata = JSON.stringify({
     organizationId: input.organizationId ?? null,
     allowedModels: input.allowedModels ?? ["*"],
+    providerId: input.providerId ?? null,
   });
 
   await db.insert(apikey).values({
@@ -62,6 +65,7 @@ export async function issueInferenceApiKey(
     id,
     name: input.name,
     prefix: rawKey.slice(0, 12),
+    providerId: input.providerId ?? null,
     rawKey,
   };
 }
@@ -88,7 +92,11 @@ export async function verifyInferenceApiKey(
     return { valid: false };
   }
 
-  let parsedMeta: { organizationId?: string; allowedModels?: string[] } = {};
+  let parsedMeta: {
+    organizationId?: string | null;
+    allowedModels?: string[];
+    providerId?: string | null;
+  } = {};
   if (record.metadata) {
     try {
       parsedMeta = JSON.parse(record.metadata);
@@ -111,6 +119,7 @@ export async function verifyInferenceApiKey(
     userId: record.userId,
     organizationId: parsedMeta.organizationId ?? undefined,
     allowedModels: parsedMeta.allowedModels ?? ["*"],
+    providerId: parsedMeta.providerId ?? null,
   };
 }
 
@@ -125,6 +134,7 @@ export async function listInferenceApiKeys(db: AppDatabase, userId: string) {
     let parsedMeta: {
       organizationId?: string | null;
       allowedModels?: string[];
+      providerId?: string | null;
     } = {};
     if (row.metadata) {
       try {
@@ -144,6 +154,7 @@ export async function listInferenceApiKeys(db: AppDatabase, userId: string) {
       createdAt: row.createdAt,
       organizationId: parsedMeta.organizationId ?? null,
       allowedModels: parsedMeta.allowedModels ?? ["*"],
+      providerId: parsedMeta.providerId ?? null,
     };
   });
 }

@@ -84,6 +84,7 @@ export interface BenchmarkScorecard {
   suite: SuiteKind;
   harness: HarnessKind;
   modelId: string;
+  providerId?: string;
   gatewayUrl: string;
   startedAt: string;
   completedAt: string;

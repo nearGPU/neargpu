@@ -30,6 +30,7 @@ export async function provisionScopedBenchmarkKey(
   controlPlaneUrl: string,
   modelId: string,
   runId: string,
+  providerId?: string,
 ): Promise<ProvisionedBenchKey> {
   const baseUrl = controlPlaneUrl.replace(/\/+$/, "");
   const email = `bench-${runId}@local.inference`;
@@ -69,6 +70,7 @@ export async function provisionScopedBenchmarkKey(
     body: JSON.stringify({
       name: `bench-${runId}`,
       allowedModels: [modelId],
+      ...(providerId ? { providerId } : {}),
     }),
   });
 
@@ -140,6 +142,7 @@ export function buildBenchmarkScorecard(params: {
   suite: SuiteKind;
   harness: HarnessKind;
   modelId: string;
+  providerId?: string;
   gatewayUrl: string;
   startedAt: string;
   completedAt: string;
@@ -174,6 +177,7 @@ export function buildBenchmarkScorecard(params: {
     suite: params.suite,
     harness: params.harness,
     modelId: params.modelId,
+    ...(params.providerId ? { providerId: params.providerId } : {}),
     gatewayUrl: params.gatewayUrl,
     startedAt: params.startedAt,
     completedAt: params.completedAt,
@@ -192,6 +196,9 @@ export function renderScorecardMarkdown(scorecard: BenchmarkScorecard): string {
     "",
     `- **Run ID:** \`${scorecard.runId}\``,
     `- **Harness:** \`${scorecard.harness}\``,
+    ...(scorecard.providerId
+      ? [`- **Provider:** \`${scorecard.providerId}\``]
+      : []),
     `- **Gateway:** \`${scorecard.gatewayUrl}\``,
     `- **Window:** \`${scorecard.startedAt}\` → \`${scorecard.completedAt}\``,
     "",

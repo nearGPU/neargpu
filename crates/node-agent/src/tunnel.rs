@@ -31,6 +31,7 @@ type BoxedStream = Pin<Box<dyn AsyncReadWrite>>;
 pub struct SpawnedLocalEngine {
     pub base_url: String,
     pub child: Option<Child>,
+    pub companion_child: Option<Child>,
 }
 
 impl SpawnedLocalEngine {
@@ -40,6 +41,11 @@ impl SpawnedLocalEngine {
             let _ = child.wait().await;
         }
         self.child = None;
+        if let Some(ref mut comp) = self.companion_child {
+            let _ = comp.kill().await;
+            let _ = comp.wait().await;
+        }
+        self.companion_child = None;
     }
 }
 
@@ -60,6 +66,7 @@ impl LocalEngineSpawner for RealS3EngineSpawner {
         Ok(SpawnedLocalEngine {
             base_url: running.base_url,
             child: Some(running.child),
+            companion_child: running.companion_child,
         })
     }
 }
@@ -239,12 +246,15 @@ enum StandbyExit {
     Shutdown,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StandbyTunnelConfig {
     pub gateway_url: String,
     pub cluster_token: Option<String>,
     pub node_id: String,
     pub hostname: String,
     pub vram_mb: u32,
+    pub peer_addr: Option<String>,
+    pub rdma_device: Option<String>,
     pub connect_once: bool,
 }
 
@@ -316,6 +326,8 @@ async fn run_single_standby_session(
         node_id: cfg.node_id.clone(),
         hostname: cfg.hostname.clone(),
         vram_mb: cfg.vram_mb,
+        peer_addr: cfg.peer_addr.clone(),
+        rdma_device: cfg.rdma_device.clone(),
     })?;
     sink.send(Message::Text(hello.into())).await?;
 

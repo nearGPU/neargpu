@@ -40,3 +40,17 @@ The `ngpu` CLI SHALL expose `ngpu adapt quantize`, `ngpu adapt finetune`, `ngpu 
 #### Scenario: Running an offline imatrix quantization and benchmark gate from the CLI
 - **WHEN** an operator runs `ngpu adapt quantize` followed by `ngpu adapt gate --job-id <id> --baseline <scorecard.json> --candidate <scorecard.json>`
 - **THEN** the CLI SHALL execute `neargpu-node-agent run-job`, evaluate non-regression on `% Resolved`, and update the job status to `promoted` or `rejected` via `PATCH /api/v1/jobs/:id`
+
+### Requirement: CLI Provider-Pinned Key Issuance and Inspection
+The `ngpu` CLI SHALL accept an optional `--provider <providerId>` flag on `ngpu keys create` to pin issued harness API keys to a target compute provider, and SHALL display any pinned provider binding in `ngpu keys list` output.
+
+#### Scenario: Issuing and listing a provider-pinned harness API key from the CLI
+- **WHEN** an authenticated operator runs `ngpu keys create --name opencode-mac --models qwen-coder --provider mac-studio` followed by `ngpu keys list`
+- **THEN** the CLI SHALL pass `providerId: "mac-studio"` to `POST /api/v1/keys` and display the `mac-studio` provider binding in `ngpu keys list`
+
+### Requirement: CLI Thunderbolt Gang Join Flags and Fleet Interconnect Inspection
+The `ngpu` CLI SHALL accept optional `--peer-addr <ip>` and `--rdma-device <iface>` flags on `ngpu node join` (forwarding them to `neargpu-node-agent standby`), accept `--engine mlx` on `ngpu models push`, and display standby `peerAddr` and RDMA capability in `ngpu fleet` output.
+
+#### Scenario: Joining a Thunderbolt-bridged Mac and inspecting fleet interconnect status
+- **WHEN** an operator runs `ngpu node join --node-id mac-studio-0 --vram-mb 65536 --peer-addr 169.254.10.1 --rdma-device rdma_en2` and inspects `ngpu fleet`
+- **THEN** `ngpu node join` SHALL pass `--peer-addr 169.254.10.1 --rdma-device rdma_en2` to `neargpu-node-agent standby` and `ngpu fleet` SHALL report the node's peer address and RDMA status

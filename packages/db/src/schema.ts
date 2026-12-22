@@ -150,7 +150,7 @@ export type ProviderKind =
   | "runpod"
   | "remote-node";
 
-export type EngineKind = "llama-server" | "mistral-rs";
+export type EngineKind = "llama-server" | "mistral-rs" | "mlx";
 
 export type SpeculativeDecodingMode =
   | "ngram-mod"

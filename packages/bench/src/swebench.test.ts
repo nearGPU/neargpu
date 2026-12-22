@@ -339,4 +339,121 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       await rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test("runBenchmark --provider pins scoped API key, qualifies model@provider for manual keys, and attributes providerId in scorecard", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "neargpu-bench-prov-"));
+    const outScoped = join(tmp, "out-scoped");
+    const outManual = join(tmp, "out-manual");
+
+    const keyBodiesSeen: Array<Record<string, unknown>> = [];
+    const gwModelsSeen: string[] = [];
+
+    const cpServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/auth/sign-up/email") {
+          return Response.json(
+            { token: "sess-prov" },
+            { headers: { "set-auth-token": "sess-prov" } },
+          );
+        }
+        if (url.pathname === "/api/v1/keys") {
+          const parsed = (await req.json()) as Record<string, unknown>;
+          keyBodiesSeen.push(parsed);
+          return Response.json(
+            {
+              id: "key-prov-uuid-1",
+              providerId: parsed.providerId ?? null,
+              rawKey: "ngpu_sk_bench_pinned_1",
+            },
+            { status: 201 },
+          );
+        }
+        if (url.pathname === "/api/v1/usage") {
+          return Response.json({
+            usage: [
+              {
+                apiKeyId: "key-prov-uuid-1",
+                modelId: "qwen-coder",
+                promptTokens: 120,
+                completionTokens: 30,
+                ttftMs: 55,
+                coldStartMs: 0,
+                totalLatencyMs: 140,
+              },
+            ],
+          });
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const gwServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const body = (await req.json()) as { model?: string };
+        gwModelsSeen.push(String(body.model ?? ""));
+        const sse = [
+          `data: ${JSON.stringify({ choices: [{ delta: { content: "No patch." } }] })}\n\n`,
+          "data: [DONE]\n\n",
+        ].join("");
+        return new Response(sse, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      },
+    });
+
+    try {
+      // 1. Auto-provisioned scoped key pins `providerId` on POST /api/v1/keys and sends bare `qwen-coder`
+      const scopedOut = await runBenchmark({
+        suite: "local-polyglot",
+        harness: "agent-loop",
+        modelId: "qwen-coder",
+        providerId: "mac-studio",
+        gatewayUrl: `http://127.0.0.1:${gwServer.port}`,
+        controlPlaneUrl: `http://127.0.0.1:${cpServer.port}`,
+        limit: 1,
+        outputDir: outScoped,
+        usageFlushDelayMs: 5,
+      });
+
+      expect(keyBodiesSeen.length).toBe(1);
+      expect(keyBodiesSeen[0]?.allowedModels).toEqual(["qwen-coder"]);
+      expect(keyBodiesSeen[0]?.providerId).toBe("mac-studio");
+      expect(gwModelsSeen[0]).toBe("qwen-coder");
+      expect(scopedOut.scorecard.modelId).toBe("qwen-coder");
+      expect(scopedOut.scorecard.providerId).toBe("mac-studio");
+      expect(scopedOut.predictions[0]?.model_name_or_path).toBe(
+        "agent-loop/qwen-coder@mac-studio",
+      );
+      const scopedMd = await readFile(scopedOut.scorecardMdPath, "utf8");
+      expect(scopedMd).toContain("- **Provider:** `mac-studio`");
+
+      // 2. Manual `--api-key` + `--provider` qualifies `qwen-coder@local-aws-emulator` on wire
+      const manualOut = await runBenchmark({
+        suite: "local-polyglot",
+        harness: "agent-loop",
+        modelId: "qwen-coder",
+        providerId: "local-aws-emulator",
+        apiKey: "ngpu_sk_manual_existing",
+        gatewayUrl: `http://127.0.0.1:${gwServer.port}`,
+        controlPlaneUrl: `http://127.0.0.1:${cpServer.port}`,
+        limit: 1,
+        outputDir: outManual,
+        usageFlushDelayMs: 5,
+      });
+
+      expect(keyBodiesSeen.length).toBe(1); // no new key created
+      expect(gwModelsSeen[1]).toBe("qwen-coder@local-aws-emulator");
+      expect(manualOut.scorecard.modelId).toBe("qwen-coder");
+      expect(manualOut.scorecard.providerId).toBe("local-aws-emulator");
+    } finally {
+      gwServer.stop(true);
+      cpServer.stop(true);
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

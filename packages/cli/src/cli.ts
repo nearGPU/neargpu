@@ -109,7 +109,7 @@ function usageText(): string {
     "  ngpu providers list [--json]",
     "  ngpu providers add --id <id> --name <name> --kind <aws-ec2|akash|openstack|prime-intellect|runpod|remote-node> [options]",
     "  ngpu models list [--json]",
-    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--file <local.gguf> | --skip-seed] [--spec-type <mode>] [options]",
+    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--engine <llama-server|mistral-rs|mlx>] [--file <local.gguf> | --skip-seed] [--spec-type <mode>] [options]",
     "  ngpu adapters list [--base-model <modelId>] [--json]",
     "  ngpu adapters push --id <id> --s3-uri <s3://bucket/key> [--base-model <modelId>] [--file <lora.gguf> | --skip-seed] [options]",
     "  ngpu adapters delete <adapterId> [--json]",
@@ -120,9 +120,9 @@ function usageText(): string {
     "  ngpu adapt jobs [--status <status>] [--base-model <modelId>] [--json]",
     "  ngpu adapt gate --baseline <scorecard.json> --candidate <scorecard.json> [--job-id <id>] [--max-regression-pct <n>] [--json]",
     "  ngpu keys list [--json]",
-    "  ngpu keys create [--name <label>] [--models <id1,id2>] [--json]",
+    "  ngpu keys create [--name <label>] [--models <id1,id2>] [--provider <providerId>] [--json]",
     "  ngpu keys revoke <keyId> [--json]",
-    "  ngpu node join [--gateway-url <url>] [--cluster-token <token>] [--node-id <id>] [--vram-mb <mb>] [--once]",
+    "  ngpu node join [--gateway-url <url>] [--cluster-token <token>] [--node-id <id>] [--vram-mb <mb>] [--peer-addr <ip>] [--rdma-device <iface>] [--once]",
     "  ngpu fleet [--json]",
     "  ngpu usage [--model <modelId>] [--key-id <apiKeyId>] [--limit <n>] [--json]",
     "",
@@ -351,6 +351,8 @@ export async function runNgpuCli(
       limit: { type: "string" },
       // node join
       "node-id": { type: "string" },
+      "peer-addr": { type: "string" },
+      "rdma-device": { type: "string" },
       "cache-dir": { type: "string" },
       once: { type: "boolean" },
     },
@@ -801,8 +803,9 @@ export async function runNgpuCli(
         const displayName =
           asString(opts.name) ?? (localFile ? basename(localFile) : id);
         const hfRepo = asString(opts["hf-repo"]) ?? `local/${id}`;
-        const format = asString(opts.format) ?? "gguf";
         const engine = asString(opts.engine) ?? "llama-server";
+        const format =
+          asString(opts.format) ?? (engine === "mlx" ? "safetensors" : "gguf");
         const vramRequiredMb = asInt(opts["vram-mb"], "vram-mb") ?? 8192;
         const contextLength =
           asInt(opts["context-length"], "context-length") ?? 32768;
@@ -1463,12 +1466,17 @@ export async function runNgpuCli(
           deps.stdout("No API keys found.");
         } else {
           for (const k of keys) {
-            const status = k.revokedAt ? "revoked" : "active";
+            const status =
+              k.revokedAt || k.enabled === false ? "revoked" : "active";
             const allowed = Array.isArray(k.allowedModels)
               ? (k.allowedModels as string[]).join(",")
               : "*";
+            const pinnedProv =
+              typeof k.providerId === "string" && k.providerId.length > 0
+                ? k.providerId
+                : "default";
             deps.stdout(
-              `${String(k.id)}\t${String(k.prefix)}...\t${status}\tmodels=${allowed}\t${String(k.name)}`,
+              `${String(k.id)}\t${String(k.prefix)}...\t${status}\tmodels=${allowed}\tprovider=${pinnedProv}\t${String(k.name)}`,
             );
           }
         }
@@ -1478,6 +1486,8 @@ export async function runNgpuCli(
       if (action === "create") {
         const name = asString(opts.name) ?? "harness-key";
         const allowedModels = splitCsv(opts.models);
+        const providerId =
+          asString(opts.provider) ?? asString(opts["provider-id"]);
         const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/keys`, {
           method: "POST",
           headers: {
@@ -1487,6 +1497,7 @@ export async function runNgpuCli(
           body: JSON.stringify({
             name,
             ...(allowedModels.length > 0 ? { allowedModels } : {}),
+            ...(providerId ? { providerId } : {}),
             ...(asString(opts.org)
               ? { organizationId: asString(opts.org) }
               : {}),
@@ -1501,8 +1512,12 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
+          const pinNote =
+            typeof body.providerId === "string" && body.providerId.length > 0
+              ? ` [provider=${body.providerId}]`
+              : "";
           deps.stdout(
-            `Created API key (${String(body.id)}):\n${String(body.rawKey)}`,
+            `Created API key (${String(body.id)})${pinNote}:\n${String(body.rawKey)}`,
           );
         }
         return 0;
@@ -1562,6 +1577,14 @@ export async function runNgpuCli(
       if (vramMb !== undefined) {
         args.push("--vram-mb", String(vramMb));
       }
+      const peerAddr = asString(opts["peer-addr"]);
+      if (peerAddr) {
+        args.push("--peer-addr", peerAddr);
+      }
+      const rdmaDevice = asString(opts["rdma-device"]);
+      if (rdmaDevice) {
+        args.push("--rdma-device", rdmaDevice);
+      }
       if (opts.once) {
         args.push("--once");
       }
@@ -1611,8 +1634,22 @@ export async function runNgpuCli(
           );
         }
         for (const n of standbyNodes) {
+          const peer =
+            typeof n.peerAddr === "string" && n.peerAddr.length > 0
+              ? ` peer=${n.peerAddr}`
+              : "";
+          const rdma =
+            typeof n.rdmaDevice === "string" && n.rdmaDevice.length > 0
+              ? ` rdma=${n.rdmaDevice}`
+              : n.rdmaCapable === true
+                ? " rdma=capable"
+                : " rdma=none";
+          const workerTag =
+            typeof n.activeWorkerId === "string" && n.activeWorkerId.length > 0
+              ? ` worker=${n.activeWorkerId}`
+              : "";
           deps.stdout(
-            `  [standby] ${String(n.nodeId)} host=${String(n.hostname)} vram=${String(n.vramMb)}MiB busy=${Boolean(n.busy)}`,
+            `  [standby] ${String(n.nodeId)} host=${String(n.hostname)} vram=${String(n.vramMb)}MiB busy=${Boolean(n.busy)}${peer}${rdma}${workerTag}`,
           );
         }
       }

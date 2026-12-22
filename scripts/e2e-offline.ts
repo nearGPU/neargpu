@@ -109,7 +109,7 @@ async function main() {
   });
 
   try {
-    console.log("==> [1/12] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
+    console.log("==> [1/14] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
     const seedProc = spawn({
       cmd: [
         "./target/debug/neargpu-node-agent",
@@ -129,7 +129,7 @@ async function main() {
     assert(seedExit === 0, `seed-s3 exited with code ${seedExit}`);
 
     console.log(
-      "==> [2/12] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...",
+      "==> [2/14] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...",
     );
     const cpProc = spawn({
       cmd: ["bun", "apps/control-plane/src/server.ts"],
@@ -149,7 +149,7 @@ async function main() {
     await waitForHttpOk(`${CONTROL_PLANE_URL}/health`);
 
     console.log(
-      "==> [3/12] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...",
+      "==> [3/14] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...",
     );
     const gwProc = spawn({
       cmd: ["./target/debug/neargpu-gateway"],
@@ -183,7 +183,7 @@ async function main() {
     children.push(recProc);
 
     console.log(
-      "==> [4/12] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first & speculative topologies...",
+      "==> [4/14] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first, Thunderbolt gang, & speculative topologies...",
     );
     const unauthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`);
     assert(
@@ -222,7 +222,7 @@ async function main() {
       "--name",
       "e2e-opencode-key",
       "--models",
-      "qwen-coder,qwen-hybrid,qwen-ngram",
+      "qwen-coder,qwen-hybrid,qwen-ngram,qwen-gang-mlx",
     ]);
     console.log(
       `    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`,
@@ -330,6 +330,54 @@ async function main() {
       String(IDLE_TIMEOUT_SEC),
     ]);
 
+    // Register multi-Mac Thunderbolt gang provider (`gang://e2e-gang-mac-0,e2e-gang-mac-1?transport=auto`),
+    // a 48 GiB (`49152` MiB) `--engine mlx` model (larger than any single 32 GiB node!), and EC2 cloud failover
+    await execNgpuJson([
+      "providers",
+      "add",
+      "--id",
+      "gang-tb-e2e",
+      "--name",
+      "E2E Two-Mac Thunderbolt Gang",
+      "--kind",
+      "remote-node",
+      "--endpoint-url",
+      "gang://e2e-gang-mac-0,e2e-gang-mac-1?transport=auto",
+    ]);
+    await execNgpuJson([
+      "models",
+      "push",
+      "--id",
+      "qwen-gang-mlx",
+      "--name",
+      "Qwen3 Distributed MLX Gang (48 GiB Pooled VRAM)",
+      "--s3-uri",
+      MODEL_S3_URI,
+      "--engine",
+      "mlx",
+      "--vram-mb",
+      "49152",
+      "--skip-seed",
+    ]);
+    await execNgpuJson([
+      "deployments",
+      "create",
+      "--id",
+      "dep-qwen-gang-mlx",
+      "--model",
+      "qwen-gang-mlx",
+      "--provider",
+      "gang-tb-e2e",
+      "--fallback-providers",
+      "local-aws-emulator",
+      "--max-replicas",
+      "1",
+      "--max-concurrent",
+      "2",
+      "--idle-timeout",
+      String(IDLE_TIMEOUT_SEC),
+    ]);
+
     const unauthFleetRes = await fetch(`${GATEWAY_PUBLIC_URL}/internal/fleet`);
     assert(
       unauthFleetRes.status === 401,
@@ -354,7 +402,7 @@ async function main() {
     console.log("    Verified initial scale = 0 (zero active GPU workers).");
 
     console.log(
-      "==> [5/12] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...",
+      "==> [5/14] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...",
     );
     const t0 = performance.now();
     const streamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
@@ -459,7 +507,7 @@ async function main() {
     );
 
     console.log(
-      "==> [6/12] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...",
+      "==> [6/14] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...",
     );
     const tWarm = performance.now();
     const warmRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
@@ -490,7 +538,7 @@ async function main() {
     );
 
     console.log(
-      "==> [7/12] Running real `opencode` CLI harness against private gateway...",
+      "==> [7/14] Running real `opencode` CLI harness against private gateway...",
     );
     const ocTmpHome = "/tmp/neargpu-opencode-home";
     const ocWorkdir = "/tmp/neargpu-opencode-work";
@@ -540,7 +588,7 @@ async function main() {
     );
 
     console.log(
-      "==> [8/12] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
+      "==> [8/14] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
     );
     const baselineScorecardPath = join(cliTmpDir, "baseline-scorecard.json");
     const benchOutDir = await mkdtemp(join(tmpdir(), "neargpu-e2e-bench-"));
@@ -591,7 +639,7 @@ async function main() {
     }
 
     console.log(
-      `==> [9/12] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
+      `==> [9/14] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
 
@@ -602,7 +650,7 @@ async function main() {
     );
 
     console.log(
-      "==> [10/12] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel), streaming Metal inference & N-gram speculative decoding...",
+      "==> [10/14] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel), streaming Metal inference & N-gram speculative decoding...",
     );
     const standbyProc = spawn({
       cmd: [
@@ -793,7 +841,216 @@ async function main() {
     );
 
     console.log(
-      "==> [11/12] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
+      "==> [11/14] Verifying explicit multi-provider targeting (`GET /v1/models`, `model@provider`, `x-ngpu-provider`, and provider-pinned `ngpu_sk_...` key)...",
+    );
+    const modelsListRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    assert(
+      modelsListRes.ok,
+      `GET /v1/models failed with ${modelsListRes.status}`,
+    );
+    const modelsListBody = (await modelsListRes.json()) as {
+      data: Array<{ id: string }>;
+    };
+    const advertisedModelIds = modelsListBody.data.map((m) => m.id);
+    assert(
+      advertisedModelIds.includes("qwen-hybrid") &&
+        advertisedModelIds.includes("qwen-hybrid@mac-standby-e2e") &&
+        advertisedModelIds.includes("qwen-hybrid@local-aws-emulator"),
+      `Expected qwen-hybrid and provider-qualified targets in GET /v1/models, got ${JSON.stringify(advertisedModelIds)}`,
+    );
+
+    const pinnedEc2Key = await execNgpuJson<{
+      id: string;
+      providerId: string | null;
+      rawKey: string;
+    }>([
+      "keys",
+      "create",
+      "--name",
+      "e2e-pinned-ec2-harness-key",
+      "--models",
+      "qwen-hybrid",
+      "--provider",
+      "local-aws-emulator",
+    ]);
+    assert(
+      pinnedEc2Key.providerId === "local-aws-emulator",
+      `Expected providerId=local-aws-emulator on pinned key, got ${JSON.stringify(pinnedEc2Key)}`,
+    );
+
+    // 1. Wake `qwen-hybrid@mac-standby-e2e` over `/internal/tunnel`
+    const explicitMacRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid@mac-standby-e2e",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content:
+                "Reply with the exact word TARGET_MAC_OK and nothing else.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      explicitMacRes.ok,
+      `Explicit qwen-hybrid@mac-standby-e2e failed: ${explicitMacRes.status}`,
+    );
+    const explicitMacJson = (await explicitMacRes.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    const explicitMacReply =
+      explicitMacJson.choices[0]?.message.content.trim() ?? "";
+    console.log(
+      `    qwen-hybrid@mac-standby-e2e response: "${explicitMacReply}"`,
+    );
+    assert(
+      explicitMacReply.toUpperCase().includes("TARGET_MAC_OK"),
+      `Expected TARGET_MAC_OK from mac-standby-e2e, got "${explicitMacReply}"`,
+    );
+
+    // 2. While `mac-standby-e2e` is warm, send bare `qwen-hybrid` using the EC2-pinned key ->
+    //    must isolate worker pools and wake a second concurrent worker on `local-aws-emulator`!
+    const pinnedEc2Res = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${pinnedEc2Key.rawKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content:
+                "Reply with the exact word PINNED_EC2_OK and nothing else.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      pinnedEc2Res.ok,
+      `Pinned EC2 key completion failed: ${pinnedEc2Res.status}`,
+    );
+    const pinnedEc2Json = (await pinnedEc2Res.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    const pinnedEc2Reply =
+      pinnedEc2Json.choices[0]?.message.content.trim() ?? "";
+    console.log(
+      `    Pinned EC2 key (bare qwen-hybrid) response: "${pinnedEc2Reply}"`,
+    );
+    assert(
+      pinnedEc2Reply.toUpperCase().includes("PINNED_EC2_OK"),
+      `Expected PINNED_EC2_OK from pinned EC2 key, got "${pinnedEc2Reply}"`,
+    );
+
+    const dualProviderFleet = await execNgpuJson<{
+      workers: Array<{
+        workerId: string;
+        modelId: string;
+        providerId: string;
+        inferenceBaseUrl: string;
+      }>;
+    }>(["fleet"]);
+    const activeProviderIds = dualProviderFleet.workers
+      .filter((w) => w.modelId === "qwen-hybrid")
+      .map((w) => w.providerId)
+      .sort();
+    assert(
+      activeProviderIds.length === 2 &&
+        activeProviderIds[0] === "local-aws-emulator" &&
+        activeProviderIds[1] === "mac-standby-e2e",
+      `Expected concurrent warm workers on both local-aws-emulator and mac-standby-e2e, got ${JSON.stringify(dualProviderFleet.workers)}`,
+    );
+    console.log(
+      `    Verified 2 isolated concurrent workers for qwen-hybrid: ${activeProviderIds.join(" + ")}`,
+    );
+
+    // 3. Verify `x-ngpu-provider` overrides key pin and `qwen-hybrid@local-aws-emulator` hits warm EC2 worker
+    const headerOverrideRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${pinnedEc2Key.rawKey}`,
+          "x-ngpu-provider": "mac-standby-e2e",
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content: "Reply with the exact word HEADER_MAC_OK.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      headerOverrideRes.ok,
+      `x-ngpu-provider override failed: ${headerOverrideRes.status}`,
+    );
+
+    const explicitEc2Res = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-hybrid@local-aws-emulator",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content: "Reply with the exact word INLINE_EC2_OK.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      explicitEc2Res.ok,
+      `qwen-hybrid@local-aws-emulator warm hit failed: ${explicitEc2Res.status}`,
+    );
+
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 4}s for both targeted workers (standby tunnel + EC2) to scale down to zero...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
+    const afterDualTargetIdle = await execNgpuJson<{ workers: unknown[] }>([
+      "fleet",
+    ]);
+    assert(
+      afterDualTargetIdle.workers.length === 0,
+      `Expected 0 active workers after dual-provider idle unload, got ${afterDualTargetIdle.workers.length}`,
+    );
+
+    console.log(
+      "==> [12/14] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
     );
     standbyProc.kill("SIGTERM");
     await standbyProc.exited;
@@ -896,11 +1153,11 @@ async function main() {
       avgTtftMs: number | null;
     }>(["usage", "--model", "qwen-hybrid"]);
     assert(
-      hybridUsage.events === 2 &&
+      hybridUsage.events === 6 &&
         hybridUsage.promptTokens > 0 &&
         hybridUsage.completionTokens > 0 &&
         (hybridUsage.avgTtftMs ?? 0) > 0,
-      `Expected 2 streamed usage events for qwen-hybrid (tunnel + failover), got ${JSON.stringify(hybridUsage)}`,
+      `Expected 6 usage events for qwen-hybrid (tunnel + 4 explicit multi-provider requests + failover), got ${JSON.stringify(hybridUsage)}`,
     );
 
     const keyUsageData = (await (
@@ -929,7 +1186,337 @@ async function main() {
     );
 
     console.log(
-      "==> [12/12] Executing offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) into `aws/aws-emulator` S3 & `ngpu adapt gate` promotion...",
+      "==> [13/14] Verifying two-node Thunderbolt gang clustering (`32 GB + 32 GB = 64 GB >= 48 GB` `mlx` `gang://`), live TCP ring barrier, atomic idle unload, follower disconnect fencing & EC2 cloud failover...",
+    );
+    const gangMac0Proc = spawn({
+      cmd: [
+        "bun",
+        "packages/cli/src/cli.ts",
+        "--config",
+        cliConfigPath,
+        "node",
+        "join",
+        "--node-id",
+        "e2e-gang-mac-0",
+        "--vram-mb",
+        "32768",
+        "--peer-addr",
+        "127.0.0.1",
+        "--once",
+      ],
+      env: {
+        ...process.env,
+        AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+      },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    children.push(gangMac0Proc);
+
+    const gangMac1Proc = spawn({
+      cmd: [
+        "bun",
+        "packages/cli/src/cli.ts",
+        "--config",
+        cliConfigPath,
+        "node",
+        "join",
+        "--node-id",
+        "e2e-gang-mac-1",
+        "--vram-mb",
+        "32768",
+        "--peer-addr",
+        "127.0.0.1",
+        "--once",
+      ],
+      env: {
+        ...process.env,
+        AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+      },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    children.push(gangMac1Proc);
+
+    for (let i = 0; i < 40; i += 1) {
+      const snap = await execNgpuJson<{
+        standbyNodes: Array<{
+          nodeId: string;
+          peerAddr?: string;
+          busy: boolean;
+        }>;
+      }>(["fleet"]);
+      const ids = snap.standbyNodes.map((n) => n.nodeId);
+      if (ids.includes("e2e-gang-mac-0") && ids.includes("e2e-gang-mac-1")) {
+        break;
+      }
+      await Bun.sleep(200);
+    }
+
+    const gangIdleBefore = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: Array<{
+        nodeId: string;
+        vramMb: number;
+        peerAddr?: string;
+        rdmaCapable: boolean;
+        busy: boolean;
+      }>;
+    }>(["fleet"]);
+    assert(
+      gangIdleBefore.standbyNodes.length === 2 &&
+        gangIdleBefore.standbyNodes.every(
+          (n) =>
+            n.vramMb === 32768 &&
+            n.peerAddr === "127.0.0.1" &&
+            !n.rdmaCapable &&
+            !n.busy,
+        ),
+      `Expected 2 idle 32 GiB standby gang nodes on 127.0.0.1, got ${JSON.stringify(gangIdleBefore)}`,
+    );
+
+    // 1. Wake 48 GiB `qwen-gang-mlx` across Rank 0 (`e2e-gang-mac-0`) and Rank 1 (`e2e-gang-mac-1`)
+    const gangStreamRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-gang-mlx",
+          stream: true,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content:
+                "Reply with the exact word GANG_CLUSTER_READY and nothing else.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      gangStreamRes.ok,
+      `Two-node gang streaming completion failed: ${gangStreamRes.status}`,
+    );
+    const gangStreamText = collectSseTextContent(await gangStreamRes.text());
+    console.log(
+      `    Two-node MLX gang Rank 0 streamed response: "${gangStreamText.trim()}"`,
+    );
+    assert(
+      gangStreamText.toUpperCase().includes("GANG_CLUSTER_READY"),
+      `Expected GANG_CLUSTER_READY from Rank 0 gang worker, got "${gangStreamText}"`,
+    );
+
+    const gangActiveSnap = await execNgpuJson<{
+      workers: Array<{
+        workerId: string;
+        providerId: string;
+        inferenceBaseUrl: string;
+      }>;
+      standbyNodes: Array<{
+        nodeId: string;
+        busy: boolean;
+        activeWorkerId: string | null;
+      }>;
+    }>(["fleet"]);
+    assert(
+      gangActiveSnap.workers.length === 1 &&
+        gangActiveSnap.workers[0]!.providerId === "gang-tb-e2e" &&
+        gangActiveSnap.workers[0]!.workerId.startsWith("wrk-gang-") &&
+        gangActiveSnap.workers[0]!.inferenceBaseUrl.startsWith(
+          "tunnel://wrk-gang-",
+        ),
+      `Expected 1 logical wrk-gang-* worker on gang-tb-e2e, got ${JSON.stringify(gangActiveSnap)}`,
+    );
+    const activeGangWorkerId = gangActiveSnap.workers[0]!.workerId;
+    assert(
+      gangActiveSnap.standbyNodes.length === 2 &&
+        gangActiveSnap.standbyNodes.every(
+          (n) => n.busy && n.activeWorkerId === activeGangWorkerId,
+        ),
+      `Expected both Rank 0 and Rank 1 standby nodes busy under ${activeGangWorkerId}, got ${JSON.stringify(gangActiveSnap.standbyNodes)}`,
+    );
+
+    // Verify materialized MLX distributed ring hostfiles for Rank 0 and Rank 1
+    const safeGangId = activeGangWorkerId.replace(/[^A-Za-z0-9_-]/g, "_");
+    const rank0Hostfile = `.data/worker-cache/gang/${safeGangId}-mlx-rank-0.json`;
+    const rank1Hostfile = `.data/worker-cache/gang/${safeGangId}-mlx-rank-1.json`;
+    assert(
+      (await Bun.file(rank0Hostfile).exists()) &&
+        (await Bun.file(rank1Hostfile).exists()),
+      `Expected MLX distributed ring hostfiles at ${rank0Hostfile} and ${rank1Hostfile}`,
+    );
+    const rank0Endpoints = (await Bun.file(rank0Hostfile).json()) as string[];
+    assert(
+      Array.isArray(rank0Endpoints) &&
+        rank0Endpoints.length === 2 &&
+        rank0Endpoints[0]!.startsWith("127.0.0.1:") &&
+        rank0Endpoints[1]!.startsWith("127.0.0.1:") &&
+        rank0Endpoints[0] !== rank0Endpoints[1],
+      `Expected 2 distinct 127.0.0.1:<port> ring endpoints in MLX hostfile, got ${JSON.stringify(rank0Endpoints)}`,
+    );
+
+    // 2. Wait for atomic two-rank idle StopEngine unload
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 3}s for atomic two-rank gang StopEngine idle unload...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 3) * 1000);
+
+    const gangAfterIdleSnap = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: Array<{
+        nodeId: string;
+        busy: boolean;
+        activeWorkerId: string | null;
+      }>;
+    }>(["fleet"]);
+    assert(
+      gangAfterIdleSnap.workers.length === 0 &&
+        gangAfterIdleSnap.standbyNodes.length === 2 &&
+        gangAfterIdleSnap.standbyNodes.every(
+          (n) => !n.busy && n.activeWorkerId === null,
+        ),
+      `Expected both gang ranks unloaded (workers=0, busy=false), got ${JSON.stringify(gangAfterIdleSnap)}`,
+    );
+
+    // 3. Re-wake gang via explicit `qwen-gang-mlx@gang-tb-e2e`, then kill follower Rank 1 ->
+    //    verify surviving Rank 0 is immediately fenced back to idle (`busy: false`, `workers: 0`)!
+    const gangRewakeRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-gang-mlx@gang-tb-e2e",
+          stream: false,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content: "Reply with the exact word GANG_REWAKE_OK.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      gangRewakeRes.ok,
+      `Explicit qwen-gang-mlx@gang-tb-e2e re-wake failed: ${gangRewakeRes.status}`,
+    );
+
+    console.log(
+      "    Disconnecting follower Rank 1 (`e2e-gang-mac-1`) mid-session to verify immediate Rank 0 fencing & cloud failover...",
+    );
+    gangMac1Proc.kill("SIGTERM");
+    await gangMac1Proc.exited;
+
+    for (let i = 0; i < 40; i += 1) {
+      const snap = await execNgpuJson<{
+        workers: unknown[];
+        standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+      }>(["fleet"]);
+      if (
+        snap.standbyNodes.length === 1 &&
+        !snap.standbyNodes[0]!.busy &&
+        snap.workers.length === 0
+      ) {
+        break;
+      }
+      await Bun.sleep(150);
+    }
+    const fencedSnap = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+    }>(["fleet"]);
+    assert(
+      fencedSnap.workers.length === 0 &&
+        fencedSnap.standbyNodes.length === 1 &&
+        fencedSnap.standbyNodes[0]!.nodeId === "e2e-gang-mac-0" &&
+        !fencedSnap.standbyNodes[0]!.busy,
+      `Expected surviving Rank 0 fenced to idle after Rank 1 disconnect, got ${JSON.stringify(fencedSnap)}`,
+    );
+
+    // 4. With Rank 1 offline and Rank 0 connected (32 GiB < 48 GiB), bare `qwen-gang-mlx`
+    //    must leave Rank 0 idle and fail over automatically to `local-aws-emulator`!
+    const gangFailoverRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: "qwen-gang-mlx",
+          stream: true,
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content:
+                "Reply with the exact word GANG_FAILOVER_OK and nothing else.",
+            },
+          ],
+        }),
+      },
+    );
+    assert(
+      gangFailoverRes.ok,
+      `Partial-gang failover completion failed: ${gangFailoverRes.status}`,
+    );
+    const gangFailoverText = collectSseTextContent(
+      await gangFailoverRes.text(),
+    );
+    console.log(
+      `    Partial-gang EC2 failover streamed response: "${gangFailoverText.trim()}"`,
+    );
+    assert(
+      gangFailoverText.toUpperCase().includes("GANG_FAILOVER_OK"),
+      `Expected GANG_FAILOVER_OK after partial-gang cloud failover, got "${gangFailoverText}"`,
+    );
+
+    const gangFailoverFleet = await execNgpuJson<{
+      workers: Array<{
+        workerId: string;
+        providerId: string;
+        inferenceBaseUrl: string;
+      }>;
+      standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+    }>(["fleet"]);
+    assert(
+      gangFailoverFleet.workers.length === 1 &&
+        gangFailoverFleet.workers[0]!.providerId === "local-aws-emulator" &&
+        gangFailoverFleet.standbyNodes.length === 1 &&
+        !gangFailoverFleet.standbyNodes[0]!.busy,
+      `Expected fallback worker on local-aws-emulator while surviving Rank 0 remains busy=false, got ${JSON.stringify(gangFailoverFleet)}`,
+    );
+
+    gangMac0Proc.kill("SIGTERM");
+    await gangMac0Proc.exited;
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 4}s for gang cloud-failover EC2 worker to scale back to zero...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
+
+    const afterGangFailoverIdle = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: unknown[];
+    }>(["fleet"]);
+    assert(
+      afterGangFailoverIdle.workers.length === 0 &&
+        afterGangFailoverIdle.standbyNodes.length === 0,
+      `Expected 0 workers and 0 standby nodes after gang failover cleanup, got ${JSON.stringify(afterGangFailoverIdle)}`,
+    );
+
+    console.log(
+      "==> [14/14] Executing offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) into `aws/aws-emulator` S3 & `ngpu adapt gate` promotion...",
     );
     const calibrationCorpusPath = join(cliTmpDir, "repo-calibration.txt");
     const calibrationText = [
@@ -1029,7 +1616,7 @@ async function main() {
     ).json()) as { usage: unknown[] };
 
     console.log(
-      `\n✅ ALL 12 OFFLINE END-TO-END, STANDBY TUNNEL, FAILOVER, SPECULATIVE & ADAPTATION STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
+      `\n✅ ALL 14 OFFLINE END-TO-END, STANDBY TUNNEL, THUNDERBOLT GANG CLUSTERING, EXPLICIT PROVIDER TARGETING, FAILOVER, SPECULATIVE & ADAPTATION STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
     );
   } finally {
     await cleanup();
