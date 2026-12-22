@@ -178,7 +178,7 @@ Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentia
 Lists (`GET`) or registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) an Open-Weights model backed by S3/R2 sharded weights.
 
 - `format`: `"gguf"` (default) or `"safetensors"`
-- `engine`: `"llama-server"` (default), `"mistral-rs"`, or `"mlx"`
+- `engine`: `"llama-server"` (default), `"mistral-rs"`, or `"mlx"` (runs `llama-server` unless the worker sets `MLX_DISTRIBUTED_BIN`)
 
 **`POST /api/v1/models` Request:**
 
@@ -472,18 +472,19 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 
 ### Worker Sidecar & Local Reconciler (`crates/node-agent`, `crates/local-reconciler`)
 
-| Variable                | Default                                                     | Description                                                                                     |
-| :---------------------- | :---------------------------------------------------------- | :---------------------------------------------------------------------------------------------- |
-| `WORKER_BOOTSTRAP_JSON` | _(required in daemon mode)_                                 | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`.               |
-| `WORKER_CACHE_DIR`      | `.data/worker-cache`                                        | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`.                 |
-| `LLAMA_SERVER_BIN`      | `/opt/homebrew/bin/llama-server` or `llama-server`          | Path to the `llama.cpp` server binary.                                                          |
-| `LLAMA_IMATRIX_BIN`     | `/opt/homebrew/bin/llama-imatrix` or `/app/llama-imatrix`   | Path to `llama-imatrix` used by `neargpu-node-agent run-job` (`imatrix-quantize`).              |
-| `LLAMA_QUANTIZE_BIN`    | `/opt/homebrew/bin/llama-quantize` or `/app/llama-quantize` | Path to `llama-quantize` used by `neargpu-node-agent run-job` (`imatrix-quantize`).             |
-| `LLAMA_FINETUNE_BIN`    | `/opt/homebrew/bin/llama-finetune` or `/app/llama-finetune` | Path to `llama-finetune` used by `neargpu-node-agent run-job` (`finetune`).                     |
-| `MISTRALRS_BIN`         | `mistralrs`                                                 | Path to the `mistral.rs` binary when `engine = "mistral-rs"`.                                   |
-| `NODE_AGENT_BIN`        | `./target/debug/neargpu-node-agent`                         | Node agent binary used by the reconciler, `ngpu node join` and `ngpu models push`.              |
-| `GATEWAY_CONTROL_URL`   | `http://127.0.0.1:8080`                                     | Gateway URL that `neargpu-node-agent standby` dials (same as `--gateway-url`).                  |
-| `NODE_ID`               | `standby-<random>`                                          | Node id reported by `neargpu-node-agent standby` (same as `--node-id`).                         |
-| `NODE_VRAM_MB`          | `32768`                                                     | GPU memory in MiB advertised by `neargpu-node-agent standby` (same as `--vram-mb`).             |
-| `STANDBY_CONNECT_ONCE`  | unset                                                       | Set to `"1"` to exit instead of reconnecting when the standby tunnel closes (same as `--once`). |
-| `NGPU_CONFIG_PATH`      | `~/.config/neargpu/config.json`                             | Credentials file read and written by the `ngpu` CLI.                                            |
+| Variable                | Default                                                     | Description                                                                                                                                                          |
+| :---------------------- | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WORKER_BOOTSTRAP_JSON` | _(required in daemon mode)_                                 | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`.                                                                                    |
+| `WORKER_CACHE_DIR`      | `.data/worker-cache`                                        | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`.                                                                                      |
+| `LLAMA_SERVER_BIN`      | `/opt/homebrew/bin/llama-server` or `llama-server`          | Path to the `llama.cpp` server binary.                                                                                                                               |
+| `LLAMA_IMATRIX_BIN`     | `/opt/homebrew/bin/llama-imatrix` or `/app/llama-imatrix`   | Path to `llama-imatrix` used by `neargpu-node-agent run-job` (`imatrix-quantize`).                                                                                   |
+| `LLAMA_QUANTIZE_BIN`    | `/opt/homebrew/bin/llama-quantize` or `/app/llama-quantize` | Path to `llama-quantize` used by `neargpu-node-agent run-job` (`imatrix-quantize`).                                                                                  |
+| `LLAMA_FINETUNE_BIN`    | `/opt/homebrew/bin/llama-finetune` or `/app/llama-finetune` | Path to `llama-finetune` used by `neargpu-node-agent run-job` (`finetune`).                                                                                          |
+| `MISTRALRS_BIN`         | `mistralrs`                                                 | Path to the `mistral.rs` binary when `engine = "mistral-rs"`.                                                                                                        |
+| `MLX_DISTRIBUTED_BIN`   | unset                                                       | Path to the program that splits an `engine = "mlx"` model across a gang. When unset, `mlx` models run in `llama-server`, and rank 0 of a gang loads the whole model. |
+| `NODE_AGENT_BIN`        | `./target/debug/neargpu-node-agent`                         | Node agent binary used by the reconciler, `ngpu node join` and `ngpu models push`.                                                                                   |
+| `GATEWAY_CONTROL_URL`   | `http://127.0.0.1:8080`                                     | Gateway URL that `neargpu-node-agent standby` dials (same as `--gateway-url`).                                                                                       |
+| `NODE_ID`               | `standby-<random>`                                          | Node id reported by `neargpu-node-agent standby` (same as `--node-id`).                                                                                              |
+| `NODE_VRAM_MB`          | `32768`                                                     | GPU memory in MiB advertised by `neargpu-node-agent standby` (same as `--vram-mb`).                                                                                  |
+| `STANDBY_CONNECT_ONCE`  | unset                                                       | Set to `"1"` to exit instead of reconnecting when the standby tunnel closes (same as `--once`).                                                                      |
+| `NGPU_CONFIG_PATH`      | `~/.config/neargpu/config.json`                             | Credentials file read and written by the `ngpu` CLI.                                                                                                                 |

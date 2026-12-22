@@ -216,6 +216,10 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
 
 When a model's memory footprint exceeds any single Mac's unified memory (for example, running a 70B–120B checkpoint across two `64 GB` Macs for `128 GB` combined capacity), cable the Macs directly over Thunderbolt and register a `gang://` provider. `nearGPU` supports both Thunderbolt 3/4 IP Bridge TCP collectives (`ring`, `169.254.x.x`) and macOS 26.2+ Thunderbolt 5 RDMA (`jaccl`, `--rdma-device`) while keeping HTTP/SSE ingress routed solely through Rank `0`'s outbound WebSocket tunnel.
 
+<!-- prettier-ignore -->
+> [!IMPORTANT]
+> **You supply the program that splits the model.** nearGPU reserves the Macs, connects them, and starts and stops them as one worker, but this repository has no program that loads part of a model on each Mac. Until `MLX_DISTRIBUTED_BIN` names one, a gang still answers requests, but Mac 0 loads the whole model in `llama-server` and the other Macs only hold a connection. The Gateway checks the gang's combined memory, so it accepts a model that Mac 0 cannot load. [Supply the MLX runner](#supply-the-mlx-runner) lists what the program has to do. If the model fits on one Mac, join each Mac as its own standby node instead, so that two requests can run on two GPUs.
+
 1. Assign static link-local Thunderbolt Bridge addresses on each Mac (for example, `169.254.10.1` on Mac 0 and `169.254.10.2` on Mac 1), then register a `gang://` provider and an `--engine mlx` (or `--engine mistral-rs`) deployment:
 
    ```bash
@@ -263,6 +267,28 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
    ```
 
 3. Run `bun run ngpu fleet` to confirm both Macs report their Thunderbolt `peer=` address and `rdma=` status. When idle timeout elapses—or if any gang member disconnects mid-session—the Gateway fences and unloads every rank atomically so surviving Macs never leak unified memory.
+
+#### Supply the MLX runner
+
+Set `MLX_DISTRIBUTED_BIN` to the runner's path on every Mac, in the shell that runs `ngpu node join`. When a request wakes the gang, the worker on each Mac starts the runner with `--model <weights file> --alias <model id>`, then the model's `extraArgs`, then:
+
+| Mac        | Last arguments                   |
+| :--------- | :------------------------------- |
+| Mac 0      | `--host 127.0.0.1 --port <port>` |
+| Other Macs | `--headless-worker`              |
+
+The worker also sets `MLX_RANK`, `MLX_WORLD_SIZE`, `MLX_DISTRIBUTED_BACKEND` (`ring` or `jaccl`), `MLX_HOSTFILE` and `JACCL_COORDINATOR`. The runner on Mac 0 must answer `GET /health` within `120` seconds. It then receives every request for the gang.
+
+`mlx_lm.server`, from the open-source `mlx-lm` package, serves `/health` and `/v1/chat/completions`, and splits the model types that `mlx-lm` can shard. It needs a wrapper to bridge these differences, and that combination has not been tested with nearGPU yet:
+
+- **Arguments.** `mlx_lm.server` has no `--alias` or `--headless-worker` option.
+- **Model name.** Requests carry the `--alias` value as their model. `mlx_lm.server` treats a name it does not know as a model to load, so map that name to the local folder.
+- **Weights.** Workers download the one file that `--s3-uri` names, and an MLX model is a folder. Push the folder as a single archive and unpack it in the wrapper.
+- **RDMA.** MLX reads `MLX_JACCL_COORDINATOR` and `MLX_IBV_DEVICES`. Copy the first from `JACCL_COORDINATOR`, and write the `devices` array from `MLX_HOSTFILE` to a file for the second. TCP `ring` needs neither.
+
+RDMA also has to be turned on once on each Mac: start up in Recovery, run `rdma_ctl enable` in Terminal, and restart. `ibv_devices` then lists the names to pass as `--rdma-device`.
+
+`--engine mistral-rs` cannot form a gang yet. `mistral.rs` requires `port` and `right_port` in its ring file, and nearGPU does not write them.
 
 ### Speculative decoding, LoRA mounting & `imatrix` adaptation (`ngpu adapt`)
 
