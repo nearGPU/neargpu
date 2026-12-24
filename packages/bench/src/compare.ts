@@ -27,9 +27,7 @@ export interface ScorecardComparison {
   totalTokensDelta: number;
 }
 
-export async function loadScorecardFile(
-  path: string,
-): Promise<BenchmarkScorecard> {
+export async function loadScorecardFile(path: string): Promise<BenchmarkScorecard> {
   const raw = await readFile(path, "utf8");
   const parsed = JSON.parse(raw) as Partial<BenchmarkScorecard>;
   if (
@@ -55,9 +53,7 @@ export function compareScorecards(
     throw new Error("maxRegressionPct must be a non-negative finite number");
   }
 
-  const candidateById = new Map(
-    candidate.results.map((r) => [r.instanceId, r] as const),
-  );
+  const candidateById = new Map(candidate.results.map((r) => [r.instanceId, r] as const));
 
   const newlyResolved: string[] = [];
   const regressedInstances: string[] = [];
@@ -65,9 +61,7 @@ export function compareScorecards(
   for (const baseRes of baseline.results) {
     const candRes = candidateById.get(baseRes.instanceId);
     const baseOk = baseRes.resolved || baseRes.status === "resolved";
-    const candOk = Boolean(
-      candRes && (candRes.resolved || candRes.status === "resolved"),
-    );
+    const candOk = Boolean(candRes && (candRes.resolved || candRes.status === "resolved"));
 
     if (baseOk && !candOk) {
       regressedInstances.push(baseRes.instanceId);
@@ -76,9 +70,7 @@ export function compareScorecards(
     }
   }
 
-  const passRateDeltaPct = Number(
-    (candidate.passRatePct - baseline.passRatePct).toFixed(2),
-  );
+  const passRateDeltaPct = Number((candidate.passRatePct - baseline.passRatePct).toFixed(2));
   const minAllowedPassRate = baseline.passRatePct - maxRegressionPct;
   const passed = candidate.passRatePct + 1e-9 >= minAllowedPassRate;
 
@@ -94,24 +86,18 @@ export function compareScorecards(
     passRateDeltaPct,
     newlyResolved,
     regressedInstances,
-    ttftDeltaMs:
-      (candidate.telemetry.avgTtftMs ?? 0) -
-      (baseline.telemetry.avgTtftMs ?? 0),
+    ttftDeltaMs: (candidate.telemetry.avgTtftMs ?? 0) - (baseline.telemetry.avgTtftMs ?? 0),
     coldStartDeltaMs:
-      (candidate.telemetry.maxColdStartMs ?? 0) -
-      (baseline.telemetry.maxColdStartMs ?? 0),
+      (candidate.telemetry.maxColdStartMs ?? 0) - (baseline.telemetry.maxColdStartMs ?? 0),
     totalGatewayLatencyDeltaMs:
       (candidate.telemetry.totalGatewayLatencyMs ?? 0) -
       (baseline.telemetry.totalGatewayLatencyMs ?? 0),
     promptTokensDelta:
-      (candidate.telemetry.promptTokens ?? 0) -
-      (baseline.telemetry.promptTokens ?? 0),
+      (candidate.telemetry.promptTokens ?? 0) - (baseline.telemetry.promptTokens ?? 0),
     completionTokensDelta:
-      (candidate.telemetry.completionTokens ?? 0) -
-      (baseline.telemetry.completionTokens ?? 0),
+      (candidate.telemetry.completionTokens ?? 0) - (baseline.telemetry.completionTokens ?? 0),
     totalTokensDelta:
-      (candidate.telemetry.totalTokens ?? 0) -
-      (baseline.telemetry.totalTokens ?? 0),
+      (candidate.telemetry.totalTokens ?? 0) - (baseline.telemetry.totalTokens ?? 0),
   };
 }
 
@@ -162,15 +148,7 @@ export async function writeComparisonArtifacts(
   await mkdir(outputDir, { recursive: true });
   const comparisonJsonPath = join(outputDir, "comparison.json");
   const comparisonMdPath = join(outputDir, "comparison.md");
-  await writeFile(
-    comparisonJsonPath,
-    `${JSON.stringify(comparison, null, 2)}\n`,
-    "utf8",
-  );
-  await writeFile(
-    comparisonMdPath,
-    renderComparisonMarkdown(comparison),
-    "utf8",
-  );
+  await writeFile(comparisonJsonPath, `${JSON.stringify(comparison, null, 2)}\n`, "utf8");
+  await writeFile(comparisonMdPath, renderComparisonMarkdown(comparison), "utf8");
   return { comparisonJsonPath, comparisonMdPath };
 }

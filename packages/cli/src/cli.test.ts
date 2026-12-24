@@ -87,8 +87,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
       let capturedUserCode = "";
 
       const deviceFetchImpl: typeof fetch = (async (input, init) => {
-        const req =
-          input instanceof Request ? input : new Request(String(input), init);
+        const req = input instanceof Request ? input : new Request(String(input), init);
         const url = new URL(req.url);
         if (url.pathname === "/api/auth/device/token") {
           tokenAttempt += 1;
@@ -122,17 +121,14 @@ describe("@neargpu/cli (`ngpu`)", () => {
           );
           expect(claimRes.status).toBe(200);
 
-          const approveRes = await fetchImpl(
-            "http://cp.local/api/auth/device/approve",
-            {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${operatorBearer}`,
-              },
-              body: JSON.stringify({ userCode: capturedUserCode }),
+          const approveRes = await fetchImpl("http://cp.local/api/auth/device/approve", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${operatorBearer}`,
             },
-          );
+            body: JSON.stringify({ userCode: capturedUserCode }),
+          });
           expect(approveRes.status).toBe(200);
         }
         return await fetchImpl(req);
@@ -214,8 +210,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
 
       const fleetHeadersSeen: Array<string | null> = [];
       const fetchImpl: typeof fetch = (async (input, init) => {
-        const req =
-          input instanceof Request ? input : new Request(String(input), init);
+        const req = input instanceof Request ? input : new Request(String(input), init);
         const url = new URL(req.url);
         if (url.host === "gw.local" && url.pathname === "/internal/fleet") {
           fleetHeadersSeen.push(req.headers.get("x-cluster-token"));
@@ -384,9 +379,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
 
       const depList = await run(["deployments", "list", "--json"]);
       expect(depList.code).toBe(0);
-      const deployments = JSON.parse(depList.out[0]!).deployments as Array<
-        Record<string, unknown>
-      >;
+      const deployments = JSON.parse(depList.out[0]!).deployments as Array<Record<string, unknown>>;
       expect(deployments.length).toBe(1);
       expect(deployments[0]!.fallbackProviderIds).toEqual(["aws-burst"]);
       expect(deployments[0]!.maxConcurrentPerWorker).toBe(2);
@@ -441,16 +434,12 @@ describe("@neargpu/cli (`ngpu`)", () => {
       expect(humanKeysList.code).toBe(0);
       expect(
         humanKeysList.out.some(
-          (line) =>
-            line.includes("provider=aws-burst") &&
-            line.includes("pi-aws-burst"),
+          (line) => line.includes("provider=aws-burst") && line.includes("pi-aws-burst"),
         ),
       ).toBe(true);
       expect(
         humanKeysList.out.some(
-          (line) =>
-            line.includes("provider=default") &&
-            line.includes("opencode-macbook"),
+          (line) => line.includes("provider=default") && line.includes("opencode-macbook"),
         ),
       ).toBe(true);
 
@@ -656,13 +645,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
         "s3://inference-weights/adapters/repo-lora.gguf",
       ]);
 
-      const adaptersList = await run([
-        "adapters",
-        "list",
-        "--base-model",
-        "qwen-spec",
-        "--json",
-      ]);
+      const adaptersList = await run(["adapters", "list", "--base-model", "qwen-spec", "--json"]);
       expect(adaptersList.code).toBe(0);
       expect(JSON.parse(adaptersList.out[0]!).adapters.length).toBe(1);
 
@@ -681,10 +664,9 @@ describe("@neargpu/cli (`ngpu`)", () => {
       ]);
       expect(depCreate.code).toBe(0);
 
-      const resolvedRes = await fetchImpl(
-        "http://cp.local/internal/deployments/qwen-spec",
-        { headers: { "x-internal-secret": internalSecret } },
-      );
+      const resolvedRes = await fetchImpl("http://cp.local/internal/deployments/qwen-spec", {
+        headers: { "x-internal-secret": internalSecret },
+      });
       expect(resolvedRes.status).toBe(200);
       const resolvedJson = (await resolvedRes.json()) as {
         model: {
@@ -694,9 +676,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
         };
         loraAdapters: Array<{ id: string; s3Uri: string; scale: number }>;
       };
-      expect(resolvedJson.model.engineConfig.speculativeDecoding?.mode).toBe(
-        "ngram-mod",
-      );
+      expect(resolvedJson.model.engineConfig.speculativeDecoding?.mode).toBe("ngram-mod");
       expect(resolvedJson.loraAdapters).toEqual([
         {
           id: "repo-lora",
@@ -742,9 +722,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
       };
       expect(runJobPayload.id).toBe("job-quant-cli");
       expect(runJobPayload.kind).toBe("imatrix-quantize");
-      expect(runJobPayload.baseS3Uri).toBe(
-        "s3://inference-weights/qwen-4b.gguf",
-      );
+      expect(runJobPayload.baseS3Uri).toBe("s3://inference-weights/qwen-4b.gguf");
       expect(runJobPayload.targetQuant).toBe("Q4_K_M");
       expect(runJobPayload.params).toEqual({
         chunks: 8,
@@ -821,11 +799,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
 
       await writeFile(baseScPath, JSON.stringify(makeSc("base", true)), "utf8");
       await writeFile(passScPath, JSON.stringify(makeSc("pass", true)), "utf8");
-      await writeFile(
-        failScPath,
-        JSON.stringify(makeSc("fail", false)),
-        "utf8",
-      );
+      await writeFile(failScPath, JSON.stringify(makeSc("fail", false)), "utf8");
 
       const gatePass = await run([
         "adapt",
@@ -855,13 +829,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
       expect(gateFail.code).toBe(1);
       expect(JSON.parse(gateFail.out[0]!).status).toBe("rejected");
 
-      const promotedJobs = await run([
-        "adapt",
-        "jobs",
-        "--status",
-        "promoted",
-        "--json",
-      ]);
+      const promotedJobs = await run(["adapt", "jobs", "--status", "promoted", "--json"]);
       expect(promotedJobs.code).toBe(0);
       const jobsArr = JSON.parse(promotedJobs.out[0]!).jobs as Array<{
         id: string;
@@ -895,8 +863,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
       });
 
       const fetchImpl: typeof fetch = (async (input, init) => {
-        const req =
-          input instanceof Request ? input : new Request(String(input), init);
+        const req = input instanceof Request ? input : new Request(String(input), init);
         const url = new URL(req.url);
         if (url.host === "gw.local" && url.pathname === "/internal/fleet") {
           return Response.json({

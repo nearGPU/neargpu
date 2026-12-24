@@ -63,19 +63,12 @@ export async function execCommand(
   return { exitCode, stdout, stderr, timedOut };
 }
 
-export function resolveSafeWorkspacePath(
-  workdir: string,
-  relPath: string,
-): string {
+export function resolveSafeWorkspacePath(workdir: string, relPath: string): string {
   const root = resolve(workdir);
   const cleaned = normalize(relPath).replace(/^[/\\]+/, "");
   const full = resolve(root, cleaned);
   const rel = relative(root, full);
-  if (
-    rel.startsWith("..") ||
-    rel.includes(`..${"/"}`) ||
-    rel.includes(`..${"\\"}`)
-  ) {
+  if (rel.startsWith("..") || rel.includes(`..${"/"}`) || rel.includes(`..${"\\"}`)) {
     throw new Error(`Path escapes workspace root: ${relPath}`);
   }
   return full;
@@ -96,9 +89,7 @@ export async function materializeGitWorkspace(
   task: BenchTask,
   parentTmpDir = tmpdir(),
 ): Promise<MaterializedWorkspace> {
-  const workdir = await mkdtemp(
-    join(parentTmpDir, `neargpu-bench-${task.instanceId}-`),
-  );
+  const workdir = await mkdtemp(join(parentTmpDir, `neargpu-bench-${task.instanceId}-`));
   const cleanup = async () => {
     await rm(workdir, { recursive: true, force: true });
   };
@@ -113,14 +104,12 @@ export async function materializeGitWorkspace(
         throw new Error(`git clone failed: ${cloneRes.stderr}`);
       }
       if (task.baseCommit) {
-        const coRes = await execCommand(
-          ["git", "checkout", "--quiet", task.baseCommit],
-          { cwd: workdir, timeoutMs: 30_000 },
-        );
+        const coRes = await execCommand(["git", "checkout", "--quiet", task.baseCommit], {
+          cwd: workdir,
+          timeoutMs: 30_000,
+        });
         if (coRes.exitCode !== 0) {
-          throw new Error(
-            `git checkout ${task.baseCommit} failed: ${coRes.stderr}`,
-          );
+          throw new Error(`git checkout ${task.baseCommit} failed: ${coRes.stderr}`);
         }
       }
     } else if (task.workspaceFiles) {
@@ -152,9 +141,7 @@ export async function materializeGitWorkspace(
         throw new Error(`git commit failed: ${commitRes.stderr}`);
       }
     } else {
-      throw new Error(
-        `Task '${task.instanceId}' must provide workspaceFiles or repoSourcePath`,
-      );
+      throw new Error(`Task '${task.instanceId}' must provide workspaceFiles or repoSourcePath`);
     }
 
     const revRes = await execCommand(["git", "rev-parse", "HEAD"], {
@@ -175,10 +162,7 @@ export async function materializeGitWorkspace(
   }
 }
 
-export async function captureUnifiedGitDiff(
-  workdir: string,
-  baseCommit: string,
-): Promise<string> {
+export async function captureUnifiedGitDiff(workdir: string, baseCommit: string): Promise<string> {
   // Intent-to-add untracked files so newly created files appear in `git diff`
   await execCommand(["git", "add", "-N", "."], { cwd: workdir });
   const diffRes = await execCommand(["git", "diff", "--binary", baseCommit], {

@@ -6,12 +6,9 @@ import { runBenchmark } from "../packages/bench/src/index.ts";
 import { runNgpuCli } from "../packages/cli/src/index.ts";
 
 const MODEL_LOCAL_PATH = ".data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
-const MODEL_S3_URI =
-  "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
-const ADAPTED_MODEL_S3_URI =
-  "s3://inference-weights/adapted/e2e-qwen-imatrix-q4_0.gguf";
-const AWS_EMULATOR_URL =
-  process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297";
+const MODEL_S3_URI = "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
+const ADAPTED_MODEL_S3_URI = "s3://inference-weights/adapted/e2e-qwen-imatrix-q4_0.gguf";
+const AWS_EMULATOR_URL = process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297";
 const CONTROL_PLANE_URL = "http://127.0.0.1:3001";
 const GATEWAY_PUBLIC_URL = "http://127.0.0.1:8080";
 const GATEWAY_CLUSTER_TOKEN = "e2e-cluster-token-secret-2026";
@@ -73,10 +70,7 @@ async function main() {
         HOME: process.env.HOME,
       },
     });
-    assert(
-      code === 0,
-      `ngpu ${args.join(" ")} failed (exit=${code}): ${err.join("\n")}`,
-    );
+    assert(code === 0, `ngpu ${args.join(" ")} failed (exit=${code}): ${err.join("\n")}`);
     return JSON.parse(out.join("\n")) as T;
   };
 
@@ -111,12 +105,7 @@ async function main() {
   try {
     console.log("==> [1/14] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
     const seedProc = spawn({
-      cmd: [
-        "./target/debug/neargpu-node-agent",
-        "seed-s3",
-        MODEL_LOCAL_PATH,
-        MODEL_S3_URI,
-      ],
+      cmd: ["./target/debug/neargpu-node-agent", "seed-s3", MODEL_LOCAL_PATH, MODEL_S3_URI],
       env: {
         ...process.env,
         AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
@@ -148,9 +137,7 @@ async function main() {
     children.push(cpProc);
     await waitForHttpOk(`${CONTROL_PLANE_URL}/health`);
 
-    console.log(
-      "==> [3/14] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...",
-    );
+    console.log("==> [3/14] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
     const gwProc = spawn({
       cmd: ["./target/debug/neargpu-gateway"],
       env: {
@@ -186,10 +173,7 @@ async function main() {
       "==> [4/14] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first, Thunderbolt gang, & speculative topologies...",
     );
     const unauthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`);
-    assert(
-      unauthRes.status === 401,
-      `Expected 401 without key, got ${unauthRes.status}`,
-    );
+    assert(unauthRes.status === 401, `Expected 401 without key, got ${unauthRes.status}`);
 
     await execNgpuJson([
       "login",
@@ -224,9 +208,7 @@ async function main() {
       "--models",
       "qwen-coder,qwen-hybrid,qwen-ngram,qwen-gang-mlx",
     ]);
-    console.log(
-      `    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`,
-    );
+    console.log(`    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`);
 
     // Verify `ngpu keys create -> revoke` immediately blocks gateway authentication
     const tempKey = await execNgpuJson<{ id: string; rawKey: string }>([
@@ -383,9 +365,7 @@ async function main() {
       unauthFleetRes.status === 401,
       `Expected 401 on /internal/fleet without x-cluster-token, got ${unauthFleetRes.status}`,
     );
-    const unauthTunnelRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/internal/tunnel`,
-    );
+    const unauthTunnelRes = await fetch(`${GATEWAY_PUBLIC_URL}/internal/tunnel`);
     assert(
       unauthTunnelRes.status === 401,
       `Expected 401 on /internal/tunnel without x-cluster-token, got ${unauthTunnelRes.status}`,
@@ -418,8 +398,7 @@ async function main() {
         messages: [
           {
             role: "system",
-            content:
-              "You are a coding assistant. Always call tools when asked to inspect files.",
+            content: "You are a coding assistant. Always call tools when asked to inspect files.",
           },
           {
             role: "user",
@@ -445,10 +424,7 @@ async function main() {
         tool_choice: "auto",
       }),
     });
-    assert(
-      streamRes.ok,
-      `Cold-start chat completion failed: ${streamRes.status}`,
-    );
+    assert(streamRes.ok, `Cold-start chat completion failed: ${streamRes.status}`);
     const rawSse = await streamRes.text();
     const coldTotalMs = Math.round(performance.now() - t0);
 
@@ -481,15 +457,11 @@ async function main() {
     }
 
     const sawToolCall =
-      assembledToolName === "read_file" &&
-      assembledToolArgs.includes("Cargo.toml");
+      assembledToolName === "read_file" && assembledToolArgs.includes("Cargo.toml");
     console.log(
       `    Cold-start stream completed in ${coldTotalMs}ms (keepalive=${sawKeepalive}, tool=${assembledToolName}(${assembledToolArgs}))`,
     );
-    assert(
-      sawKeepalive,
-      "Expected SSE `: keepalive` comment during cold start",
-    );
+    assert(sawKeepalive, "Expected SSE `: keepalive` comment during cold start");
     assert(
       sawToolCall,
       `Expected structured tool call read_file(Cargo.toml), got tool=${assembledToolName} args=${assembledToolArgs} content=${assembledContent}`,
@@ -498,17 +470,12 @@ async function main() {
     const fleetWarm = await execNgpuJson<{
       workers: Array<{ workerId: string; providerInstanceId: string }>;
     }>(["fleet"]);
-    assert(
-      fleetWarm.workers.length === 1,
-      "Expected 1 warm worker after cold start",
-    );
+    assert(fleetWarm.workers.length === 1, "Expected 1 warm worker after cold start");
     console.log(
       `    Active Worker: ${fleetWarm.workers[0]!.workerId} (EC2 ${fleetWarm.workers[0]!.providerInstanceId})`,
     );
 
-    console.log(
-      "==> [6/14] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...",
-    );
+    console.log("==> [6/14] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
     const tWarm = performance.now();
     const warmRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -537,16 +504,11 @@ async function main() {
       `    Warm response in ${warmMs}ms: "${warmJson.choices[0]?.message.content.trim()}"`,
     );
 
-    console.log(
-      "==> [7/14] Running real `opencode` CLI harness against private gateway...",
-    );
+    console.log("==> [7/14] Running real `opencode` CLI harness against private gateway...");
     const ocTmpHome = "/tmp/neargpu-opencode-home";
     const ocWorkdir = "/tmp/neargpu-opencode-work";
     await Bun.$`mkdir -p ${ocTmpHome} ${ocWorkdir}`.quiet();
-    await Bun.write(
-      `${ocWorkdir}/opencode.json`,
-      await Bun.file("opencode.json").text(),
-    );
+    await Bun.write(`${ocWorkdir}/opencode.json`, await Bun.file("opencode.json").text());
     const ocProc = spawn({
       cmd: [
         "/opt/homebrew/bin/opencode",
@@ -582,10 +544,7 @@ async function main() {
     if (ocExit !== 0) {
       console.warn(`    OpenCode stderr: ${ocStderr}`);
     }
-    assert(
-      ocExit === 0 && ocStdout.toUpperCase().includes("PONG"),
-      "OpenCode CLI run failed",
-    );
+    assert(ocExit === 0 && ocStdout.toUpperCase().includes("PONG"), "OpenCode CLI run failed");
 
     console.log(
       "==> [8/14] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
@@ -629,10 +588,7 @@ async function main() {
         await Bun.file(benchRes.predictionsPath).exists(),
         "Expected predictions.jsonl to exist",
       );
-      assert(
-        await Bun.file(benchRes.scorecardMdPath).exists(),
-        "Expected scorecard.md to exist",
-      );
+      assert(await Bun.file(benchRes.scorecardMdPath).exists(), "Expected scorecard.md to exist");
       await copyFile(benchRes.scorecardJsonPath, baselineScorecardPath);
     } finally {
       await rm(benchOutDir, { recursive: true, force: true });
@@ -695,37 +651,31 @@ async function main() {
       `Expected 1 idle standby node and 0 active workers before request, got ${JSON.stringify(standbyIdleSnap)}`,
     );
 
-    const tunnelStreamRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-hybrid",
-          stream: true,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content:
-                "Reply with the exact word TUNNEL_READY and nothing else.",
-            },
-          ],
-        }),
+    const tunnelStreamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
+      body: JSON.stringify({
+        model: "qwen-hybrid",
+        stream: true,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word TUNNEL_READY and nothing else.",
+          },
+        ],
+      }),
+    });
     assert(
       tunnelStreamRes.ok,
       `Standby tunnel streaming completion failed: ${tunnelStreamRes.status}`,
     );
     const tunnelRawSse = await tunnelStreamRes.text();
     const tunnelText = collectSseTextContent(tunnelRawSse);
-    console.log(
-      `    Standby WebSocket tunnel streamed response: "${tunnelText.trim()}"`,
-    );
+    console.log(`    Standby WebSocket tunnel streamed response: "${tunnelText.trim()}"`);
     assert(
       tunnelText.toUpperCase().includes("TUNNEL_READY"),
       `Expected TUNNEL_READY over WebSocket tunnel, got "${tunnelText}"`,
@@ -770,45 +720,37 @@ async function main() {
     console.log(
       "    Waking `qwen-ngram` (`--spec-type ngram-mod`) on Metal standby worker & capturing candidate benchmark scorecard...",
     );
-    const ngramStreamRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-ngram",
-          stream: true,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content:
-                "Repeat this exact line verbatim: SPECULATIVE_NGRAM_METAL_READY",
-            },
-          ],
-        }),
+    const ngramStreamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
+      body: JSON.stringify({
+        model: "qwen-ngram",
+        stream: true,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Repeat this exact line verbatim: SPECULATIVE_NGRAM_METAL_READY",
+          },
+        ],
+      }),
+    });
     assert(
       ngramStreamRes.ok,
       `N-gram speculative streaming completion failed: ${ngramStreamRes.status}`,
     );
     const ngramText = collectSseTextContent(await ngramStreamRes.text());
-    console.log(
-      `    Speculative ngram-mod Metal streamed response: "${ngramText.trim()}"`,
-    );
+    console.log(`    Speculative ngram-mod Metal streamed response: "${ngramText.trim()}"`);
     assert(
       ngramText.toUpperCase().includes("SPECULATIVE_NGRAM_METAL_READY"),
       `Expected SPECULATIVE_NGRAM_METAL_READY from ngram-mod Metal worker, got "${ngramText}"`,
     );
 
     const candidateScorecardPath = join(cliTmpDir, "candidate-scorecard.json");
-    const candBenchDir = await mkdtemp(
-      join(tmpdir(), "neargpu-e2e-bench-cand-"),
-    );
+    const candBenchDir = await mkdtemp(join(tmpdir(), "neargpu-e2e-bench-cand-"));
     try {
       const candBenchRes = await runBenchmark({
         suite: "local-polyglot",
@@ -832,9 +774,7 @@ async function main() {
       `    Waiting ${IDLE_TIMEOUT_SEC + 3}s for speculative standby StopEngine idle unload...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 3) * 1000);
-    const afterNgramIdle = await execNgpuJson<{ workers: unknown[] }>([
-      "fleet",
-    ]);
+    const afterNgramIdle = await execNgpuJson<{ workers: unknown[] }>(["fleet"]);
     assert(
       afterNgramIdle.workers.length === 0,
       `Expected 0 active workers after ngram idle unload, got ${afterNgramIdle.workers.length}`,
@@ -846,10 +786,7 @@ async function main() {
     const modelsListRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`, {
       headers: { Authorization: `Bearer ${apiKey}` },
     });
-    assert(
-      modelsListRes.ok,
-      `GET /v1/models failed with ${modelsListRes.status}`,
-    );
+    assert(modelsListRes.ok, `GET /v1/models failed with ${modelsListRes.status}`);
     const modelsListBody = (await modelsListRes.json()) as {
       data: Array<{ id: string }>;
     };
@@ -881,28 +818,24 @@ async function main() {
     );
 
     // 1. Wake `qwen-hybrid@mac-standby-e2e` over `/internal/tunnel`
-    const explicitMacRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-hybrid@mac-standby-e2e",
-          stream: false,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content:
-                "Reply with the exact word TARGET_MAC_OK and nothing else.",
-            },
-          ],
-        }),
+    const explicitMacRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
+      body: JSON.stringify({
+        model: "qwen-hybrid@mac-standby-e2e",
+        stream: false,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word TARGET_MAC_OK and nothing else.",
+          },
+        ],
+      }),
+    });
     assert(
       explicitMacRes.ok,
       `Explicit qwen-hybrid@mac-standby-e2e failed: ${explicitMacRes.status}`,
@@ -910,11 +843,8 @@ async function main() {
     const explicitMacJson = (await explicitMacRes.json()) as {
       choices: Array<{ message: { content: string } }>;
     };
-    const explicitMacReply =
-      explicitMacJson.choices[0]?.message.content.trim() ?? "";
-    console.log(
-      `    qwen-hybrid@mac-standby-e2e response: "${explicitMacReply}"`,
-    );
+    const explicitMacReply = explicitMacJson.choices[0]?.message.content.trim() ?? "";
+    console.log(`    qwen-hybrid@mac-standby-e2e response: "${explicitMacReply}"`);
     assert(
       explicitMacReply.toUpperCase().includes("TARGET_MAC_OK"),
       `Expected TARGET_MAC_OK from mac-standby-e2e, got "${explicitMacReply}"`,
@@ -922,40 +852,30 @@ async function main() {
 
     // 2. While `mac-standby-e2e` is warm, send bare `qwen-hybrid` using the EC2-pinned key ->
     //    must isolate worker pools and wake a second concurrent worker on `local-aws-emulator`!
-    const pinnedEc2Res = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${pinnedEc2Key.rawKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-hybrid",
-          stream: false,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content:
-                "Reply with the exact word PINNED_EC2_OK and nothing else.",
-            },
-          ],
-        }),
+    const pinnedEc2Res = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${pinnedEc2Key.rawKey}`,
       },
-    );
-    assert(
-      pinnedEc2Res.ok,
-      `Pinned EC2 key completion failed: ${pinnedEc2Res.status}`,
-    );
+      body: JSON.stringify({
+        model: "qwen-hybrid",
+        stream: false,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word PINNED_EC2_OK and nothing else.",
+          },
+        ],
+      }),
+    });
+    assert(pinnedEc2Res.ok, `Pinned EC2 key completion failed: ${pinnedEc2Res.status}`);
     const pinnedEc2Json = (await pinnedEc2Res.json()) as {
       choices: Array<{ message: { content: string } }>;
     };
-    const pinnedEc2Reply =
-      pinnedEc2Json.choices[0]?.message.content.trim() ?? "";
-    console.log(
-      `    Pinned EC2 key (bare qwen-hybrid) response: "${pinnedEc2Reply}"`,
-    );
+    const pinnedEc2Reply = pinnedEc2Json.choices[0]?.message.content.trim() ?? "";
+    console.log(`    Pinned EC2 key (bare qwen-hybrid) response: "${pinnedEc2Reply}"`);
     assert(
       pinnedEc2Reply.toUpperCase().includes("PINNED_EC2_OK"),
       `Expected PINNED_EC2_OK from pinned EC2 key, got "${pinnedEc2Reply}"`,
@@ -984,54 +904,45 @@ async function main() {
     );
 
     // 3. Verify `x-ngpu-provider` overrides key pin and `qwen-hybrid@local-aws-emulator` hits warm EC2 worker
-    const headerOverrideRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${pinnedEc2Key.rawKey}`,
-          "x-ngpu-provider": "mac-standby-e2e",
-        },
-        body: JSON.stringify({
-          model: "qwen-hybrid",
-          stream: false,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content: "Reply with the exact word HEADER_MAC_OK.",
-            },
-          ],
-        }),
+    const headerOverrideRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${pinnedEc2Key.rawKey}`,
+        "x-ngpu-provider": "mac-standby-e2e",
       },
-    );
-    assert(
-      headerOverrideRes.ok,
-      `x-ngpu-provider override failed: ${headerOverrideRes.status}`,
-    );
+      body: JSON.stringify({
+        model: "qwen-hybrid",
+        stream: false,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word HEADER_MAC_OK.",
+          },
+        ],
+      }),
+    });
+    assert(headerOverrideRes.ok, `x-ngpu-provider override failed: ${headerOverrideRes.status}`);
 
-    const explicitEc2Res = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-hybrid@local-aws-emulator",
-          stream: false,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content: "Reply with the exact word INLINE_EC2_OK.",
-            },
-          ],
-        }),
+    const explicitEc2Res = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
+      body: JSON.stringify({
+        model: "qwen-hybrid@local-aws-emulator",
+        stream: false,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word INLINE_EC2_OK.",
+          },
+        ],
+      }),
+    });
     assert(
       explicitEc2Res.ok,
       `qwen-hybrid@local-aws-emulator warm hit failed: ${explicitEc2Res.status}`,
@@ -1041,9 +952,7 @@ async function main() {
       `    Waiting ${IDLE_TIMEOUT_SEC + 4}s for both targeted workers (standby tunnel + EC2) to scale down to zero...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
-    const afterDualTargetIdle = await execNgpuJson<{ workers: unknown[] }>([
-      "fleet",
-    ]);
+    const afterDualTargetIdle = await execNgpuJson<{ workers: unknown[] }>(["fleet"]);
     assert(
       afterDualTargetIdle.workers.length === 0,
       `Expected 0 active workers after dual-provider idle unload, got ${afterDualTargetIdle.workers.length}`,
@@ -1059,40 +968,31 @@ async function main() {
       if (snap.standbyNodes.length === 0) break;
       await Bun.sleep(150);
     }
-    const disconnectedSnap = await execNgpuJson<{ standbyNodes: unknown[] }>([
-      "fleet",
-    ]);
+    const disconnectedSnap = await execNgpuJson<{ standbyNodes: unknown[] }>(["fleet"]);
     assert(
       disconnectedSnap.standbyNodes.length === 0,
       "Expected 0 standby nodes after disconnecting standby daemon",
     );
 
-    const failoverRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-hybrid",
-          stream: true,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content:
-                "Reply with the exact word FAILOVER_READY and nothing else.",
-            },
-          ],
-        }),
+    const failoverRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
-    assert(
-      failoverRes.ok,
-      `Failover streaming completion failed: ${failoverRes.status}`,
-    );
+      body: JSON.stringify({
+        model: "qwen-hybrid",
+        stream: true,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word FAILOVER_READY and nothing else.",
+          },
+        ],
+      }),
+    });
+    assert(failoverRes.ok, `Failover streaming completion failed: ${failoverRes.status}`);
     const failoverText = collectSseTextContent(await failoverRes.text());
     console.log(`    Failover EC2 streamed response: "${failoverText.trim()}"`);
     assert(
@@ -1266,46 +1166,33 @@ async function main() {
     assert(
       gangIdleBefore.standbyNodes.length === 2 &&
         gangIdleBefore.standbyNodes.every(
-          (n) =>
-            n.vramMb === 32768 &&
-            n.peerAddr === "127.0.0.1" &&
-            !n.rdmaCapable &&
-            !n.busy,
+          (n) => n.vramMb === 32768 && n.peerAddr === "127.0.0.1" && !n.rdmaCapable && !n.busy,
         ),
       `Expected 2 idle 32 GiB standby gang nodes on 127.0.0.1, got ${JSON.stringify(gangIdleBefore)}`,
     );
 
     // 1. Wake 48 GiB `qwen-gang-mlx` across Rank 0 (`e2e-gang-mac-0`) and Rank 1 (`e2e-gang-mac-1`)
-    const gangStreamRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-gang-mlx",
-          stream: true,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content:
-                "Reply with the exact word GANG_CLUSTER_READY and nothing else.",
-            },
-          ],
-        }),
+    const gangStreamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
-    assert(
-      gangStreamRes.ok,
-      `Two-node gang streaming completion failed: ${gangStreamRes.status}`,
-    );
+      body: JSON.stringify({
+        model: "qwen-gang-mlx",
+        stream: true,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word GANG_CLUSTER_READY and nothing else.",
+          },
+        ],
+      }),
+    });
+    assert(gangStreamRes.ok, `Two-node gang streaming completion failed: ${gangStreamRes.status}`);
     const gangStreamText = collectSseTextContent(await gangStreamRes.text());
-    console.log(
-      `    Two-node MLX gang Rank 0 streamed response: "${gangStreamText.trim()}"`,
-    );
+    console.log(`    Two-node MLX gang Rank 0 streamed response: "${gangStreamText.trim()}"`);
     assert(
       gangStreamText.toUpperCase().includes("GANG_CLUSTER_READY"),
       `Expected GANG_CLUSTER_READY from Rank 0 gang worker, got "${gangStreamText}"`,
@@ -1327,17 +1214,13 @@ async function main() {
       gangActiveSnap.workers.length === 1 &&
         gangActiveSnap.workers[0]!.providerId === "gang-tb-e2e" &&
         gangActiveSnap.workers[0]!.workerId.startsWith("wrk-gang-") &&
-        gangActiveSnap.workers[0]!.inferenceBaseUrl.startsWith(
-          "tunnel://wrk-gang-",
-        ),
+        gangActiveSnap.workers[0]!.inferenceBaseUrl.startsWith("tunnel://wrk-gang-"),
       `Expected 1 logical wrk-gang-* worker on gang-tb-e2e, got ${JSON.stringify(gangActiveSnap)}`,
     );
     const activeGangWorkerId = gangActiveSnap.workers[0]!.workerId;
     assert(
       gangActiveSnap.standbyNodes.length === 2 &&
-        gangActiveSnap.standbyNodes.every(
-          (n) => n.busy && n.activeWorkerId === activeGangWorkerId,
-        ),
+        gangActiveSnap.standbyNodes.every((n) => n.busy && n.activeWorkerId === activeGangWorkerId),
       `Expected both Rank 0 and Rank 1 standby nodes busy under ${activeGangWorkerId}, got ${JSON.stringify(gangActiveSnap.standbyNodes)}`,
     );
 
@@ -1346,8 +1229,7 @@ async function main() {
     const rank0Hostfile = `.data/worker-cache/gang/${safeGangId}-mlx-rank-0.json`;
     const rank1Hostfile = `.data/worker-cache/gang/${safeGangId}-mlx-rank-1.json`;
     assert(
-      (await Bun.file(rank0Hostfile).exists()) &&
-        (await Bun.file(rank1Hostfile).exists()),
+      (await Bun.file(rank0Hostfile).exists()) && (await Bun.file(rank1Hostfile).exists()),
       `Expected MLX distributed ring hostfiles at ${rank0Hostfile} and ${rank1Hostfile}`,
     );
     const rank0Endpoints = (await Bun.file(rank0Hostfile).json()) as string[];
@@ -1377,35 +1259,30 @@ async function main() {
     assert(
       gangAfterIdleSnap.workers.length === 0 &&
         gangAfterIdleSnap.standbyNodes.length === 2 &&
-        gangAfterIdleSnap.standbyNodes.every(
-          (n) => !n.busy && n.activeWorkerId === null,
-        ),
+        gangAfterIdleSnap.standbyNodes.every((n) => !n.busy && n.activeWorkerId === null),
       `Expected both gang ranks unloaded (workers=0, busy=false), got ${JSON.stringify(gangAfterIdleSnap)}`,
     );
 
     // 3. Re-wake gang via explicit `qwen-gang-mlx@gang-tb-e2e`, then kill follower Rank 1 ->
     //    verify surviving Rank 0 is immediately fenced back to idle (`busy: false`, `workers: 0`)!
-    const gangRewakeRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-gang-mlx@gang-tb-e2e",
-          stream: false,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content: "Reply with the exact word GANG_REWAKE_OK.",
-            },
-          ],
-        }),
+    const gangRewakeRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
+      body: JSON.stringify({
+        model: "qwen-gang-mlx@gang-tb-e2e",
+        stream: false,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word GANG_REWAKE_OK.",
+          },
+        ],
+      }),
+    });
     assert(
       gangRewakeRes.ok,
       `Explicit qwen-gang-mlx@gang-tb-e2e re-wake failed: ${gangRewakeRes.status}`,
@@ -1445,38 +1322,30 @@ async function main() {
 
     // 4. With Rank 1 offline and Rank 0 connected (32 GiB < 48 GiB), bare `qwen-gang-mlx`
     //    must leave Rank 0 idle and fail over automatically to `local-aws-emulator`!
-    const gangFailoverRes = await fetch(
-      `${GATEWAY_PUBLIC_URL}/v1/chat/completions`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "qwen-gang-mlx",
-          stream: true,
-          temperature: 0,
-          messages: [
-            {
-              role: "user",
-              content:
-                "Reply with the exact word GANG_FAILOVER_OK and nothing else.",
-            },
-          ],
-        }),
+    const gangFailoverRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
       },
-    );
+      body: JSON.stringify({
+        model: "qwen-gang-mlx",
+        stream: true,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word GANG_FAILOVER_OK and nothing else.",
+          },
+        ],
+      }),
+    });
     assert(
       gangFailoverRes.ok,
       `Partial-gang failover completion failed: ${gangFailoverRes.status}`,
     );
-    const gangFailoverText = collectSseTextContent(
-      await gangFailoverRes.text(),
-    );
-    console.log(
-      `    Partial-gang EC2 failover streamed response: "${gangFailoverText.trim()}"`,
-    );
+    const gangFailoverText = collectSseTextContent(await gangFailoverRes.text());
+    console.log(`    Partial-gang EC2 failover streamed response: "${gangFailoverText.trim()}"`);
     assert(
       gangFailoverText.toUpperCase().includes("GANG_FAILOVER_OK"),
       `Expected GANG_FAILOVER_OK after partial-gang cloud failover, got "${gangFailoverText}"`,
@@ -1510,8 +1379,7 @@ async function main() {
       standbyNodes: unknown[];
     }>(["fleet"]);
     assert(
-      afterGangFailoverIdle.workers.length === 0 &&
-        afterGangFailoverIdle.standbyNodes.length === 0,
+      afterGangFailoverIdle.workers.length === 0 && afterGangFailoverIdle.standbyNodes.length === 0,
       `Expected 0 workers and 0 standby nodes after gang failover cleanup, got ${JSON.stringify(afterGangFailoverIdle)}`,
     );
 
@@ -1566,8 +1434,7 @@ async function main() {
     }>(["models", "list"]);
     assert(
       catalogAfterAdapt.models.some(
-        (m) =>
-          m.id === "qwen-coder-imatrix" && m.s3Uri === ADAPTED_MODEL_S3_URI,
+        (m) => m.id === "qwen-coder-imatrix" && m.s3Uri === ADAPTED_MODEL_S3_URI,
       ),
       "Expected qwen-coder-imatrix in Control Plane model catalog",
     );
@@ -1605,9 +1472,7 @@ async function main() {
       jobs: Array<{ id: string; status: string; candidateScorePct: number }>;
     }>(["adapt", "jobs", "--status", "promoted"]);
     assert(
-      promotedJobs.jobs.some(
-        (j) => j.id === "e2e-imatrix-job" && j.status === "promoted",
-      ),
+      promotedJobs.jobs.some((j) => j.id === "e2e-imatrix-job" && j.status === "promoted"),
       `Expected e2e-imatrix-job in promoted jobs list, got ${JSON.stringify(promotedJobs)}`,
     );
 

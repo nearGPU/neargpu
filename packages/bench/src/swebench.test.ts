@@ -99,9 +99,7 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       expect(okRes.resolved).toBe(true);
       const loggedArgs = await readFile(argsLog, "utf8");
       expect(loggedArgs).toContain("--network\nnone");
-      expect(loggedArgs).toContain(
-        "sweb.eval.arm64.tokio-rs__tokio-101:latest",
-      );
+      expect(loggedArgs).toContain("sweb.eval.arm64.tokio-rs__tokio-101:latest");
 
       // 2. Patch application failure (exit 42)
       process.env.MOCK_DOCKER_MODE = "apply_fail";
@@ -171,9 +169,7 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       ],
       { cwd: repoDir },
     );
-    const rev = (
-      await execCommand(["git", "rev-parse", "HEAD"], { cwd: repoDir })
-    ).stdout.trim();
+    const rev = (await execCommand(["git", "rev-parse", "HEAD"], { cwd: repoDir })).stdout.trim();
 
     await writeFile(
       datasetPath,
@@ -250,9 +246,7 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       port: 0,
       hostname: "127.0.0.1",
       async fetch(req) {
-        expect(req.headers.get("authorization")).toBe(
-          "Bearer ngpu_sk_bench_scoped_99",
-        );
+        expect(req.headers.get("authorization")).toBe("Bearer ngpu_sk_bench_scoped_99");
         gwTurn += 1;
         if (gwTurn === 1) {
           const args = JSON.stringify({
@@ -315,9 +309,7 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       expect(output.scorecard.telemetry.avgTtftMs).toBe(90);
       expect(output.scorecard.telemetry.maxColdStartMs).toBe(950);
 
-      const predLines = (await readFile(output.predictionsPath, "utf8"))
-        .trim()
-        .split("\n");
+      const predLines = (await readFile(output.predictionsPath, "utf8")).trim().split("\n");
       expect(predLines.length).toBe(1);
       const pred = JSON.parse(predLines[0]!) as {
         instance_id: string;
@@ -326,9 +318,7 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       };
       expect(pred.instance_id).toBe("sample__math-001");
       expect(pred.model_name_or_path).toBe("agent-loop/qwen-coder");
-      expect(pred.model_patch).toContain(
-        "+export const add = (a: number, b: number) => a + b;",
-      );
+      expect(pred.model_patch).toContain("+export const add = (a: number, b: number) => a + b;");
 
       const md = await readFile(output.scorecardMdPath, "utf8");
       expect(md).toContain("100.00%");
@@ -426,9 +416,7 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
       expect(gwModelsSeen[0]).toBe("qwen-coder");
       expect(scopedOut.scorecard.modelId).toBe("qwen-coder");
       expect(scopedOut.scorecard.providerId).toBe("mac-studio");
-      expect(scopedOut.predictions[0]?.model_name_or_path).toBe(
-        "agent-loop/qwen-coder@mac-studio",
-      );
+      expect(scopedOut.predictions[0]?.model_name_or_path).toBe("agent-loop/qwen-coder@mac-studio");
       const scopedMd = await readFile(scopedOut.scorecardMdPath, "utf8");
       expect(scopedMd).toContain("- **Provider:** `mac-studio`");
 

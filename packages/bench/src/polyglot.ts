@@ -194,14 +194,11 @@ export async function gradePolyglotPatch(
 
   const clean = await materializeGitWorkspace(task);
   try {
-    const applyRes = await execCommand(
-      ["git", "apply", "--whitespace=nowarn", "-"],
-      {
-        cwd: clean.workdir,
-        stdinText: modelPatch.endsWith("\n") ? modelPatch : `${modelPatch}\n`,
-        timeoutMs: 10_000,
-      },
-    );
+    const applyRes = await execCommand(["git", "apply", "--whitespace=nowarn", "-"], {
+      cwd: clean.workdir,
+      stdinText: modelPatch.endsWith("\n") ? modelPatch : `${modelPatch}\n`,
+      timeoutMs: 10_000,
+    });
     if (applyRes.exitCode !== 0) {
       return {
         instanceId: task.instanceId,
@@ -293,8 +290,7 @@ export async function evaluatePolyglotTask(
         modelPatch: "",
         durationMs,
         turns: runRes.turns,
-        graderOutput:
-          `${runRes.error ?? "Harness failed"}\n${runRes.logs}`.trim(),
+        graderOutput: `${runRes.error ?? "Harness failed"}\n${runRes.logs}`.trim(),
       };
     }
 

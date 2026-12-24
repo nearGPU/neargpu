@@ -26,10 +26,7 @@ describe("Cloudflare Containers Durable-Object Gateway Wrapper", () => {
         expect(port).toBe(GATEWAY_CONTAINER_PORT);
         return {
           async fetch(input, init) {
-            const req =
-              input instanceof Request
-                ? input
-                : new Request(String(input), init);
+            const req = input instanceof Request ? input : new Request(String(input), init);
             const url = new URL(req.url);
             if (url.pathname === "/health") {
               return Response.json({ status: "ok" });
@@ -68,10 +65,7 @@ describe("Cloudflare Containers Durable-Object Gateway Wrapper", () => {
         },
         get(_id) {
           if (!singletonDoInstance) {
-            singletonDoInstance = new InferenceGatewayContainer(
-              { container: fakeContainer },
-              env,
-            );
+            singletonDoInstance = new InferenceGatewayContainer({ container: fakeContainer }, env);
           }
           return singletonDoInstance;
         },
@@ -114,19 +108,13 @@ describe("Cloudflare Containers Durable-Object Gateway Wrapper", () => {
       SINGLETON_GATEWAY_INSTANCE_NAME,
     ]);
     expect(startedEnv?.CONTROL_PLANE_URL).toBe("https://cp.example.com");
-    expect(startedEnv?.GATEWAY_PUBLIC_CONTROL_URL).toBe(
-      "https://gw.example.com",
-    );
+    expect(startedEnv?.GATEWAY_PUBLIC_CONTROL_URL).toBe("https://gw.example.com");
     expect(startedEnv?.GATEWAY_CLUSTER_TOKEN).toBe("cluster-token-secret-123");
 
     // Verify critical headers survived verbatim on both requests
     expect(forwardedRequests.length).toBe(2);
     expect(forwardedRequests[0]!.headers.get("upgrade")).toBe("websocket");
-    expect(forwardedRequests[0]!.headers.get("x-cluster-token")).toBe(
-      "cluster-token-secret-123",
-    );
-    expect(forwardedRequests[1]!.headers.get("authorization")).toBe(
-      "Bearer ngpu_sk_live_test_999",
-    );
+    expect(forwardedRequests[0]!.headers.get("x-cluster-token")).toBe("cluster-token-secret-123");
+    expect(forwardedRequests[1]!.headers.get("authorization")).toBe("Bearer ngpu_sk_live_test_999");
   });
 });

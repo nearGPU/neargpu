@@ -16,12 +16,8 @@ describe("@neargpu/bench offline local-polyglot & harness adapters", () => {
   test(
     "baseline unpatched fixtures fail verification and valid patches resolve both TypeScript and Rust tasks",
     async () => {
-      const tsTask = LOCAL_POLYGLOT_TASKS.find(
-        (t) => t.instanceId === "polyglot-ts-ttl-lru",
-      )!;
-      const rsTask = LOCAL_POLYGLOT_TASKS.find(
-        (t) => t.instanceId === "polyglot-rs-semver-cmp",
-      )!;
+      const tsTask = LOCAL_POLYGLOT_TASKS.find((t) => t.instanceId === "polyglot-ts-ttl-lru")!;
+      const rsTask = LOCAL_POLYGLOT_TASKS.find((t) => t.instanceId === "polyglot-rs-semver-cmp")!;
 
       // 1. Empty patch -> empty_patch
       const emptyRes = await gradePolyglotPatch(tsTask, "", 10, 1);
@@ -77,10 +73,7 @@ describe("@neargpu/bench offline local-polyglot & harness adapters", () => {
           ].join("\n"),
           "utf8",
         );
-        const tsPatch = await captureUnifiedGitDiff(
-          tsWs.workdir,
-          tsWs.baseCommit,
-        );
+        const tsPatch = await captureUnifiedGitDiff(tsWs.workdir, tsWs.baseCommit);
         const tsGrade = await gradePolyglotPatch(tsTask, tsPatch, 25, 2);
         expect(tsGrade.status).toBe("resolved");
         expect(tsGrade.resolved).toBe(true);
@@ -125,10 +118,7 @@ describe("@neargpu/bench offline local-polyglot & harness adapters", () => {
           ].join("\n"),
           "utf8",
         );
-        const rsPatch = await captureUnifiedGitDiff(
-          rsWs.workdir,
-          rsWs.baseCommit,
-        );
+        const rsPatch = await captureUnifiedGitDiff(rsWs.workdir, rsWs.baseCommit);
         const rsGrade = await gradePolyglotPatch(rsTask, rsPatch, 40, 2);
         expect(rsGrade.status).toBe("resolved");
         expect(rsGrade.resolved).toBe(true);

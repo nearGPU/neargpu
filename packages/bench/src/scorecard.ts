@@ -48,17 +48,13 @@ export async function provisionScopedBenchmarkKey(
 
   if (!signUpRes.ok) {
     const txt = await signUpRes.text().catch(() => "");
-    throw new Error(
-      `Failed creating benchmark auth session (${signUpRes.status}): ${txt}`,
-    );
+    throw new Error(`Failed creating benchmark auth session (${signUpRes.status}): ${txt}`);
   }
 
   const signUpJson = (await signUpRes.json()) as { token?: string };
   const bearer = signUpRes.headers.get("set-auth-token") ?? signUpJson.token;
   if (!bearer) {
-    throw new Error(
-      "Control plane sign-up did not return a session Bearer token",
-    );
+    throw new Error("Control plane sign-up did not return a session Bearer token");
   }
 
   const keyRes = await fetch(`${baseUrl}/api/v1/keys`, {
@@ -76,9 +72,7 @@ export async function provisionScopedBenchmarkKey(
 
   if (!keyRes.ok) {
     const txt = await keyRes.text().catch(() => "");
-    throw new Error(
-      `Failed issuing scoped benchmark API key (${keyRes.status}): ${txt}`,
-    );
+    throw new Error(`Failed issuing scoped benchmark API key (${keyRes.status}): ${txt}`);
   }
 
   const keyData = (await keyRes.json()) as { id: string; rawKey: string };
@@ -167,10 +161,7 @@ export function buildBenchmarkScorecard(params: {
   }
 
   const totalTasks = params.results.length;
-  const passRatePct =
-    totalTasks > 0
-      ? Number(((resolvedTasks / totalTasks) * 100).toFixed(2))
-      : 0;
+  const passRatePct = totalTasks > 0 ? Number(((resolvedTasks / totalTasks) * 100).toFixed(2)) : 0;
 
   return {
     runId: params.runId,
@@ -196,9 +187,7 @@ export function renderScorecardMarkdown(scorecard: BenchmarkScorecard): string {
     "",
     `- **Run ID:** \`${scorecard.runId}\``,
     `- **Harness:** \`${scorecard.harness}\``,
-    ...(scorecard.providerId
-      ? [`- **Provider:** \`${scorecard.providerId}\``]
-      : []),
+    ...(scorecard.providerId ? [`- **Provider:** \`${scorecard.providerId}\``] : []),
     `- **Gateway:** \`${scorecard.gatewayUrl}\``,
     `- **Window:** \`${scorecard.startedAt}\` → \`${scorecard.completedAt}\``,
     "",
@@ -255,11 +244,7 @@ export async function writeBenchmarkArtifacts(
   const scorecardMdPath = join(outputDir, "scorecard.md");
 
   await writePredictionsJsonl(predictionsPath, predictions);
-  await writeFile(
-    scorecardJsonPath,
-    `${JSON.stringify(scorecard, null, 2)}\n`,
-    "utf8",
-  );
+  await writeFile(scorecardJsonPath, `${JSON.stringify(scorecard, null, 2)}\n`, "utf8");
   await writeFile(scorecardMdPath, renderScorecardMarkdown(scorecard), "utf8");
 
   return { predictionsPath, scorecardJsonPath, scorecardMdPath };

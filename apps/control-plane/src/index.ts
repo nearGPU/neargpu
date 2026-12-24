@@ -7,14 +7,12 @@ let initializedAppPromise: Promise<Hono> | null = null;
 
 async function initFluidComputeApp(): Promise<Hono> {
   const databaseUrl =
-    (typeof process !== "undefined" ? process.env.DATABASE_URL : undefined) ??
-    "memory://";
+    (typeof process !== "undefined" ? process.env.DATABASE_URL : undefined) ?? "memory://";
   const { db, pglite } = createDatabase({ databaseUrl });
 
   if (
     pglite !== null ||
-    (typeof process !== "undefined" &&
-      process.env.AUTO_BOOTSTRAP_SCHEMA === "1")
+    (typeof process !== "undefined" && process.env.AUTO_BOOTSTRAP_SCHEMA === "1")
   ) {
     await bootstrapSchema(db, pglite);
   }

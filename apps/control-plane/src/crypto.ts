@@ -32,13 +32,7 @@ async function deriveAesGcmKey(
 ): Promise<CryptoKey> {
   const raw = new TextEncoder().encode(secret);
   const hash = await crypto.subtle.digest("SHA-256", raw);
-  return crypto.subtle.importKey(
-    "raw",
-    hash,
-    { name: "AES-GCM" },
-    false,
-    usage,
-  );
+  return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, usage);
 }
 
 /**
@@ -52,11 +46,7 @@ export async function encryptProviderCredentials(
   const key = await deriveAesGcmKey(secret, ["encrypt"]);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plaintext = new TextEncoder().encode(JSON.stringify(credentials));
-  const encrypted = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    key,
-    plaintext,
-  );
+  const encrypted = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plaintext);
   return `v1:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(encrypted))}`;
 }
 
@@ -71,11 +61,7 @@ export async function decryptProviderCredentials(
   const iv = base64ToBytes(parts[1]!);
   const ciphertext = base64ToBytes(parts[2]!);
   const key = await deriveAesGcmKey(secret, ["decrypt"]);
-  const decrypted = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv },
-    key,
-    ciphertext,
-  );
+  const decrypted = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ciphertext);
   const json = new TextDecoder().decode(decrypted);
   return JSON.parse(json) as ProviderRuntimeCredentials;
 }

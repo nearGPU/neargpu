@@ -18,9 +18,7 @@ interface CachedLocalStore {
 
 const localPgliteStores = new Map<string, Promise<CachedLocalStore>>();
 
-async function resolveWorkerDatabase(
-  env: ControlPlaneWorkerEnv,
-): Promise<{ db: AppDatabase }> {
+async function resolveWorkerDatabase(env: ControlPlaneWorkerEnv): Promise<{ db: AppDatabase }> {
   const url = env.DATABASE_URL;
   if (url.startsWith("postgres://") || url.startsWith("postgresql://")) {
     // Neon HTTP driver is stateless and safe to instantiate per Cloudflare Worker request
@@ -60,8 +58,7 @@ export default {
       db,
       auth,
       internalSharedSecret: env.INTERNAL_CONTROL_SECRET,
-      credentialsEncryptionSecret:
-        env.PROVIDER_CREDENTIALS_KEY ?? env.BETTER_AUTH_SECRET,
+      credentialsEncryptionSecret: env.PROVIDER_CREDENTIALS_KEY ?? env.BETTER_AUTH_SECRET,
     });
     return app.fetch(request);
   },

@@ -143,9 +143,10 @@ describe("@neargpu/bench scorecard comparison & promotion gate", () => {
       ]);
       expect(failCode).toBe(1);
 
-      const writtenComp = JSON.parse(
-        await readFile(join(outDir, "comparison.json"), "utf8"),
-      ) as { passed: boolean; regressedInstances: string[] };
+      const writtenComp = JSON.parse(await readFile(join(outDir, "comparison.json"), "utf8")) as {
+        passed: boolean;
+        regressedInstances: string[];
+      };
       expect(writtenComp.passed).toBe(false);
       expect(writtenComp.regressedInstances).toEqual(["ts-task-1"]);
 

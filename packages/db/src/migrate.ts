@@ -214,10 +214,7 @@ CREATE TABLE IF NOT EXISTS "usage_events" (
 ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "ttft_ms" integer NOT NULL DEFAULT 0;
 `;
 
-export async function bootstrapSchema(
-  db: AppDatabase,
-  pglite: PGlite | null = null,
-) {
+export async function bootstrapSchema(db: AppDatabase, pglite: PGlite | null = null) {
   if (pglite) {
     await pglite.exec(BOOTSTRAP_DDL);
     return;

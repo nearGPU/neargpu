@@ -1,16 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import {
-  bootstrapSchema,
-  computeProviders,
-  createDatabase,
-  eq,
-} from "@neargpu/db";
+import { bootstrapSchema, computeProviders, createDatabase, eq } from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
-import {
-  decryptProviderCredentials,
-  encryptProviderCredentials,
-} from "./crypto.ts";
+import { decryptProviderCredentials, encryptProviderCredentials } from "./crypto.ts";
 import { seedDefaultLocalCatalog } from "./server.ts";
 
 describe("AES-256-GCM Provider Credential Cipher", () => {
@@ -38,9 +30,7 @@ describe("AES-256-GCM Provider Credential Cipher", () => {
     ).rejects.toThrow();
 
     const tampered = `${ct1.slice(0, -4)}AAAA`;
-    await expect(
-      decryptProviderCredentials(tampered, secret),
-    ).rejects.toThrow();
+    await expect(decryptProviderCredentials(tampered, secret)).rejects.toThrow();
   });
 });
 
@@ -66,58 +56,48 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(healthRes.status).toBe(200);
 
       // 2. Better Auth Sign-Up (returns Bearer token via bearer() plugin)
-      const signUpRes = await app.request(
-        "http://localhost:3001/api/auth/sign-up/email",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: "Gianluca",
-            email: "gianluca@inference.local",
-            password: "strong-offline-password-123!",
-          }),
-        },
-      );
+      const signUpRes = await app.request("http://localhost:3001/api/auth/sign-up/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Gianluca",
+          email: "gianluca@inference.local",
+          password: "strong-offline-password-123!",
+        }),
+      });
       expect(signUpRes.status).toBe(200);
       const signUpBody = (await signUpRes.json()) as {
         token: string;
         user: { id: string };
       };
-      const bearerToken =
-        signUpRes.headers.get("set-auth-token") ?? signUpBody.token;
+      const bearerToken = signUpRes.headers.get("set-auth-token") ?? signUpBody.token;
       expect(bearerToken).toBeTruthy();
 
       // 3. Issue scoped `ngpu_sk_...` API key using Better Auth session Bearer token
-      const createKeyRes = await app.request(
-        "http://localhost:3001/api/v1/keys",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            name: "opencode-macbook",
-            allowedModels: ["qwen-coder"],
-          }),
+      const createKeyRes = await app.request("http://localhost:3001/api/v1/keys", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          name: "opencode-macbook",
+          allowedModels: ["qwen-coder"],
+        }),
+      });
       expect(createKeyRes.status).toBe(201);
       const keyData = (await createKeyRes.json()) as { rawKey: string };
       expect(keyData.rawKey.startsWith("ngpu_sk_")).toBe(true);
 
       // 4. Gateway verifies the issued `ngpu_sk_...` key via internal route
-      const verifyRes = await app.request(
-        "http://localhost:3001/internal/verify-key",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-internal-secret": "test-gateway-secret",
-          },
-          body: JSON.stringify({ token: keyData.rawKey }),
+      const verifyRes = await app.request("http://localhost:3001/internal/verify-key", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-internal-secret": "test-gateway-secret",
         },
-      );
+        body: JSON.stringify({ token: keyData.rawKey }),
+      });
       expect(verifyRes.status).toBe(200);
       const verifyBody = (await verifyRes.json()) as {
         valid: boolean;
@@ -127,12 +107,9 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(verifyBody.allowedModels).toEqual(["qwen-coder"]);
 
       // 5. Gateway resolves deployment topology for `qwen-coder`
-      const depRes = await app.request(
-        "http://localhost:3001/internal/deployments/qwen-coder",
-        {
-          headers: { "x-internal-secret": "test-gateway-secret" },
-        },
-      );
+      const depRes = await app.request("http://localhost:3001/internal/deployments/qwen-coder", {
+        headers: { "x-internal-secret": "test-gateway-secret" },
+      });
       expect(depRes.status).toBe(200);
       const depBody = (await depRes.json()) as {
         deployment: { id: string; minReplicas: number };
@@ -145,30 +122,27 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(depBody.provider.endpointUrl).toBe("https://127.0.0.1:9297");
 
       // 6. Register a RunPod cloud provider with encrypted API key + Cloudflare R2 storage override
-      const createProvRes = await app.request(
-        "http://localhost:3001/api/v1/providers",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "runpod-eu-r2",
-            name: "RunPod EU + Cloudflare R2",
-            kind: "runpod",
-            endpointUrl: "https://rest.runpod.io/v1",
-            region: "eu-ro-1",
-            credentials: {
-              apiKey: "rpa_super_secret_cloud_key",
-              s3EndpointUrl: "https://demo-acct.r2.cloudflarestorage.com",
-              s3Region: "auto",
-              s3AccessKeyId: "r2-key-id",
-              s3SecretAccessKey: "r2-secret",
-            },
-          }),
+      const createProvRes = await app.request("http://localhost:3001/api/v1/providers", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "runpod-eu-r2",
+          name: "RunPod EU + Cloudflare R2",
+          kind: "runpod",
+          endpointUrl: "https://rest.runpod.io/v1",
+          region: "eu-ro-1",
+          credentials: {
+            apiKey: "rpa_super_secret_cloud_key",
+            s3EndpointUrl: "https://demo-acct.r2.cloudflarestorage.com",
+            s3Region: "auto",
+            s3AccessKeyId: "r2-key-id",
+            s3SecretAccessKey: "r2-secret",
+          },
+        }),
+      });
       expect(createProvRes.status).toBe(201);
 
       // Verify DB stores AES-256-GCM ciphertext at rest and never raw secret
@@ -177,14 +151,10 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         .from(computeProviders)
         .where(eq(computeProviders.id, "runpod-eu-r2"));
       expect(rawDbRow?.encryptedCredentials?.startsWith("v1:")).toBe(true);
-      expect(
-        rawDbRow?.encryptedCredentials?.includes("rpa_super_secret_cloud_key"),
-      ).toBe(false);
+      expect(rawDbRow?.encryptedCredentials?.includes("rpa_super_secret_cloud_key")).toBe(false);
 
       // Verify public GET /api/v1/providers redacts ciphertext & raw secrets
-      const listProvRes = await app.request(
-        "http://localhost:3001/api/v1/providers",
-      );
+      const listProvRes = await app.request("http://localhost:3001/api/v1/providers");
       expect(listProvRes.status).toBe(200);
       const listProvText = await listProvRes.text();
       expect(listProvText.includes("rpa_super_secret_cloud_key")).toBe(false);
@@ -192,52 +162,44 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       const listProvJson = JSON.parse(listProvText) as {
         providers: Array<{ id: string; hasCredentials: boolean }>;
       };
-      const foundRedacted = listProvJson.providers.find(
-        (p) => p.id === "runpod-eu-r2",
-      );
+      const foundRedacted = listProvJson.providers.find((p) => p.id === "runpod-eu-r2");
       expect(foundRedacted?.hasCredentials).toBe(true);
 
       // Register a cloud model + deployment targeting `runpod-eu-r2` and verify decrypted internal resolution
-      const createModelRes = await app.request(
-        "http://localhost:3001/api/v1/models",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "qwen3-coder-30b",
-            displayName: "Qwen3 Coder 30B A3B",
-            hfRepo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
-            s3Uri: "s3://r2-weights/Qwen3-Coder-30B-A3B-Q4_K_M.gguf",
-            format: "gguf",
-            engine: "llama-server",
-            vramRequiredMb: 24576,
-          }),
+      const createModelRes = await app.request("http://localhost:3001/api/v1/models", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "qwen3-coder-30b",
+          displayName: "Qwen3 Coder 30B A3B",
+          hfRepo: "unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF",
+          s3Uri: "s3://r2-weights/Qwen3-Coder-30B-A3B-Q4_K_M.gguf",
+          format: "gguf",
+          engine: "llama-server",
+          vramRequiredMb: 24576,
+        }),
+      });
       expect(createModelRes.status).toBe(201);
 
-      const createDepRes = await app.request(
-        "http://localhost:3001/api/v1/deployments",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "dep-qwen3-30b-runpod",
-            modelId: "qwen3-coder-30b",
-            providerId: "runpod-eu-r2",
-            instanceType: "NVIDIA RTX A6000",
-            minReplicas: 0,
-            maxReplicas: 4,
-            idleTimeoutSec: 900,
-          }),
+      const createDepRes = await app.request("http://localhost:3001/api/v1/deployments", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "dep-qwen3-30b-runpod",
+          modelId: "qwen3-coder-30b",
+          providerId: "runpod-eu-r2",
+          instanceType: "NVIDIA RTX A6000",
+          minReplicas: 0,
+          maxReplicas: 4,
+          idleTimeoutSec: 900,
+        }),
+      });
       expect(createDepRes.status).toBe(201);
 
       const internalCloudDepRes = await app.request(
@@ -258,58 +220,48 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(internalCloudDep.provider.s3EndpointUrl).toBe(
         "https://demo-acct.r2.cloudflarestorage.com",
       );
-      expect(internalCloudDep.provider.credentials?.apiKey).toBe(
-        "rpa_super_secret_cloud_key",
-      );
-      expect(internalCloudDep.provider.credentials?.s3AccessKeyId).toBe(
-        "r2-key-id",
-      );
+      expect(internalCloudDep.provider.credentials?.apiKey).toBe("rpa_super_secret_cloud_key");
+      expect(internalCloudDep.provider.credentials?.s3AccessKeyId).toBe("r2-key-id");
 
       // 7. Gateway records usage events (with ttftMs and apiKeyId) and queries filtered usage
       const keyDataWithId = keyData as { id?: string; rawKey: string };
       expect(keyDataWithId.id).toBeTruthy();
 
-      const usageRes1 = await app.request(
-        "http://localhost:3001/internal/usage",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-internal-secret": "test-gateway-secret",
-          },
-          body: JSON.stringify({
-            apiKeyId: keyDataWithId.id,
-            modelId: "qwen-coder",
-            deploymentId: depBody.deployment.id,
-            promptTokens: 512,
-            completionTokens: 128,
-            ttftMs: 185,
-            coldStartMs: 1420,
-            totalLatencyMs: 2150,
-          }),
+      const usageRes1 = await app.request("http://localhost:3001/internal/usage", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-internal-secret": "test-gateway-secret",
         },
-      );
+        body: JSON.stringify({
+          apiKeyId: keyDataWithId.id,
+          modelId: "qwen-coder",
+          deploymentId: depBody.deployment.id,
+          promptTokens: 512,
+          completionTokens: 128,
+          ttftMs: 185,
+          coldStartMs: 1420,
+          totalLatencyMs: 2150,
+        }),
+      });
       expect(usageRes1.status).toBe(201);
 
-      const usageRes2 = await app.request(
-        "http://localhost:3001/internal/usage",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-internal-secret": "test-gateway-secret",
-          },
-          body: JSON.stringify({
-            apiKeyId: "other-key-id",
-            modelId: "qwen3-coder-30b",
-            promptTokens: 1024,
-            completionTokens: 256,
-            ttftMs: 92,
-            coldStartMs: 0,
-            totalLatencyMs: 640,
-          }),
+      const usageRes2 = await app.request("http://localhost:3001/internal/usage", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-internal-secret": "test-gateway-secret",
         },
-      );
+        body: JSON.stringify({
+          apiKeyId: "other-key-id",
+          modelId: "qwen3-coder-30b",
+          promptTokens: 1024,
+          completionTokens: 256,
+          ttftMs: 92,
+          coldStartMs: 0,
+          totalLatencyMs: 640,
+        }),
+      });
       expect(usageRes2.status).toBe(201);
 
       const filteredByKeyRes = await app.request(
@@ -344,69 +296,58 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(filteredByModel.usage[0]?.modelId).toBe("qwen3-coder-30b");
       expect(filteredByModel.usage[0]?.ttftMs).toBe(92);
 
-      const badLimitRes = await app.request(
-        "http://localhost:3001/api/v1/usage?limit=0",
-      );
+      const badLimitRes = await app.request("http://localhost:3001/api/v1/usage?limit=0");
       expect(badLimitRes.status).toBe(400);
 
       // 8. Remote-node primary provider + ordered fallbackProviders + worker_leases CRUD
-      const remoteProvRes = await app.request(
-        "http://localhost:3001/api/v1/providers",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "mac-studio-m2-ultra",
-            name: "Home Mac Studio Standby Metal",
-            kind: "remote-node",
-            region: "lan",
-          }),
+      const remoteProvRes = await app.request("http://localhost:3001/api/v1/providers", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "mac-studio-m2-ultra",
+          name: "Home Mac Studio Standby Metal",
+          kind: "remote-node",
+          region: "lan",
+        }),
+      });
       expect(remoteProvRes.status).toBe(201);
 
-      const hybridModelRes = await app.request(
-        "http://localhost:3001/api/v1/models",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "qwen3-hybrid",
-            displayName: "Qwen3 Hybrid Standby -> Cloud Burst",
-            hfRepo: "unsloth/Qwen3-8B-GGUF",
-            s3Uri: "s3://r2-weights/Qwen3-8B-Q4_K_M.gguf",
-          }),
+      const hybridModelRes = await app.request("http://localhost:3001/api/v1/models", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "qwen3-hybrid",
+          displayName: "Qwen3 Hybrid Standby -> Cloud Burst",
+          hfRepo: "unsloth/Qwen3-8B-GGUF",
+          s3Uri: "s3://r2-weights/Qwen3-8B-Q4_K_M.gguf",
+        }),
+      });
       expect(hybridModelRes.status).toBe(201);
 
-      const hybridDepRes = await app.request(
-        "http://localhost:3001/api/v1/deployments",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "dep-qwen3-hybrid",
-            modelId: "qwen3-hybrid",
-            providerId: "mac-studio-m2-ultra",
-            fallbackProviderIds: ["runpod-eu-r2", "local-aws-emulator"],
-            instanceType: "NVIDIA L40S",
-            minReplicas: 0,
-            maxReplicas: 3,
-            maxConcurrentPerWorker: 2,
-            idleTimeoutSec: 300,
-          }),
+      const hybridDepRes = await app.request("http://localhost:3001/api/v1/deployments", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "dep-qwen3-hybrid",
+          modelId: "qwen3-hybrid",
+          providerId: "mac-studio-m2-ultra",
+          fallbackProviderIds: ["runpod-eu-r2", "local-aws-emulator"],
+          instanceType: "NVIDIA L40S",
+          minReplicas: 0,
+          maxReplicas: 3,
+          maxConcurrentPerWorker: 2,
+          idleTimeoutSec: 300,
+        }),
+      });
       expect(hybridDepRes.status).toBe(201);
 
       const resolvedHybridRes = await app.request(
@@ -438,31 +379,27 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       );
 
       // Persist, list, and delete a cloud worker lease
-      const putLeaseRes = await app.request(
-        "http://localhost:3001/internal/leases",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-internal-secret": "test-gateway-secret",
-          },
-          body: JSON.stringify({
-            workerId: "wrk-lease-1",
-            deploymentId: "dep-qwen3-hybrid",
-            modelId: "qwen3-hybrid",
-            providerId: "runpod-eu-r2",
-            providerInstanceId: "pod-xyz-99",
-            inferenceBaseUrl: "http://10.20.0.4:8080",
-            idleTimeoutSec: 300,
-          }),
+      const putLeaseRes = await app.request("http://localhost:3001/internal/leases", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-internal-secret": "test-gateway-secret",
         },
-      );
+        body: JSON.stringify({
+          workerId: "wrk-lease-1",
+          deploymentId: "dep-qwen3-hybrid",
+          modelId: "qwen3-hybrid",
+          providerId: "runpod-eu-r2",
+          providerInstanceId: "pod-xyz-99",
+          inferenceBaseUrl: "http://10.20.0.4:8080",
+          idleTimeoutSec: 300,
+        }),
+      });
       expect(putLeaseRes.status).toBe(201);
 
-      const getLeasesRes = await app.request(
-        "http://localhost:3001/internal/leases",
-        { headers: { "x-internal-secret": "test-gateway-secret" } },
-      );
+      const getLeasesRes = await app.request("http://localhost:3001/internal/leases", {
+        headers: { "x-internal-secret": "test-gateway-secret" },
+      });
       expect(getLeasesRes.status).toBe(200);
       const getLeasesJson = (await getLeasesRes.json()) as {
         leases: Array<{
@@ -480,13 +417,10 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         "rpa_super_secret_cloud_key",
       );
 
-      const delLeaseRes = await app.request(
-        "http://localhost:3001/internal/leases/wrk-lease-1",
-        {
-          method: "DELETE",
-          headers: { "x-internal-secret": "test-gateway-secret" },
-        },
-      );
+      const delLeaseRes = await app.request("http://localhost:3001/internal/leases/wrk-lease-1", {
+        method: "DELETE",
+        headers: { "x-internal-secret": "test-gateway-secret" },
+      });
       expect(delLeaseRes.status).toBe(200);
 
       const afterDelLeases = (await (
@@ -497,10 +431,9 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(afterDelLeases.leases.length).toBe(0);
 
       // 9. List redacted API keys & revoke key
-      const listKeysRes = await app.request(
-        "http://localhost:3001/api/v1/keys",
-        { headers: { Authorization: `Bearer ${bearerToken}` } },
-      );
+      const listKeysRes = await app.request("http://localhost:3001/api/v1/keys", {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
       expect(listKeysRes.status).toBe(200);
       const listKeysText = await listKeysRes.text();
       expect(listKeysText.includes(keyData.rawKey)).toBe(false);
@@ -511,166 +444,141 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(listKeysJson.keys[0]?.id).toBe(keyDataWithId.id);
       expect(listKeysJson.keys[0]?.enabled).toBe(true);
 
-      const revokeRes = await app.request(
-        `http://localhost:3001/api/v1/keys/${keyDataWithId.id}`,
-        {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${bearerToken}` },
-        },
-      );
+      const revokeRes = await app.request(`http://localhost:3001/api/v1/keys/${keyDataWithId.id}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
       expect(revokeRes.status).toBe(200);
 
-      const verifyRevokedRes = await app.request(
-        "http://localhost:3001/internal/verify-key",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-internal-secret": "test-gateway-secret",
-          },
-          body: JSON.stringify({ token: keyData.rawKey }),
+      const verifyRevokedRes = await app.request("http://localhost:3001/internal/verify-key", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-internal-secret": "test-gateway-secret",
         },
-      );
+        body: JSON.stringify({ token: keyData.rawKey }),
+      });
       const verifyRevokedJson = (await verifyRevokedRes.json()) as {
         valid: boolean;
       };
       expect(verifyRevokedJson.valid).toBe(false);
 
       // 10. Speculative decoding validation, LoRA adapter lifecycle, and adaptation jobs ledger
-      const invalidDraftModelRes = await app.request(
-        "http://localhost:3001/api/v1/models",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "qwen3-bad-draft",
-            displayName: "Qwen3 Missing Draft URI",
-            hfRepo: "Qwen/Qwen3-30B",
-            s3Uri: "s3://inference-weights/qwen3-30b.gguf",
-            engineConfig: {
-              contextLength: 32768,
-              toolCallGrammar: true,
-              cacheReuseTokens: 256,
-              speculativeDecoding: {
-                mode: "draft-simple",
-              },
-            },
-          }),
+      const invalidDraftModelRes = await app.request("http://localhost:3001/api/v1/models", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "qwen3-bad-draft",
+          displayName: "Qwen3 Missing Draft URI",
+          hfRepo: "Qwen/Qwen3-30B",
+          s3Uri: "s3://inference-weights/qwen3-30b.gguf",
+          engineConfig: {
+            contextLength: 32768,
+            toolCallGrammar: true,
+            cacheReuseTokens: 256,
+            speculativeDecoding: {
+              mode: "draft-simple",
+            },
+          },
+        }),
+      });
       expect(invalidDraftModelRes.status).toBe(400);
 
-      const specModelRes = await app.request(
-        "http://localhost:3001/api/v1/models",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "qwen3-spec-lora",
-            displayName: "Qwen3 Ngram + LoRA",
-            hfRepo: "Qwen/Qwen3-8B",
-            s3Uri: "s3://inference-weights/qwen3-8b.gguf",
-            engineConfig: {
-              contextLength: 32768,
-              toolCallGrammar: true,
-              cacheReuseTokens: 256,
-              speculativeDecoding: {
-                mode: "ngram-mod",
-                nMin: 16,
-                nMax: 48,
-                nMatch: 12,
-              },
-            },
-          }),
+      const specModelRes = await app.request("http://localhost:3001/api/v1/models", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "qwen3-spec-lora",
+          displayName: "Qwen3 Ngram + LoRA",
+          hfRepo: "Qwen/Qwen3-8B",
+          s3Uri: "s3://inference-weights/qwen3-8b.gguf",
+          engineConfig: {
+            contextLength: 32768,
+            toolCallGrammar: true,
+            cacheReuseTokens: 256,
+            speculativeDecoding: {
+              mode: "ngram-mod",
+              nMin: 16,
+              nMax: 48,
+              nMatch: 12,
+            },
+          },
+        }),
+      });
       expect(specModelRes.status).toBe(201);
 
-      const addAdapterRes = await app.request(
-        "http://localhost:3001/api/v1/adapters",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "lora-repo-style",
-            name: "Repo Coding Style LoRA",
-            baseModelId: "qwen3-spec-lora",
-            s3Uri: "s3://inference-weights/adapters/lora-repo-style.gguf",
-            defaultScale: 0.9,
-          }),
+      const addAdapterRes = await app.request("http://localhost:3001/api/v1/adapters", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "lora-repo-style",
+          name: "Repo Coding Style LoRA",
+          baseModelId: "qwen3-spec-lora",
+          s3Uri: "s3://inference-weights/adapters/lora-repo-style.gguf",
+          defaultScale: 0.9,
+        }),
+      });
       expect(addAdapterRes.status).toBe(201);
 
-      const otherAdapterRes = await app.request(
-        "http://localhost:3001/api/v1/adapters",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "lora-wrong-base",
-            name: "Other Base LoRA",
-            baseModelId: "qwen3-hybrid",
-            s3Uri: "s3://inference-weights/adapters/other.gguf",
-          }),
+      const otherAdapterRes = await app.request("http://localhost:3001/api/v1/adapters", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "lora-wrong-base",
+          name: "Other Base LoRA",
+          baseModelId: "qwen3-hybrid",
+          s3Uri: "s3://inference-weights/adapters/other.gguf",
+        }),
+      });
       expect(otherAdapterRes.status).toBe(201);
 
       // Reject deployment binding an adapter targeting a different baseModelId
-      const mismatchDepRes = await app.request(
-        "http://localhost:3001/api/v1/deployments",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "dep-mismatch-lora",
-            modelId: "qwen3-spec-lora",
-            providerId: "mac-studio-m2-ultra",
-            loraAdapters: [{ id: "lora-wrong-base" }],
-          }),
+      const mismatchDepRes = await app.request("http://localhost:3001/api/v1/deployments", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "dep-mismatch-lora",
+          modelId: "qwen3-spec-lora",
+          providerId: "mac-studio-m2-ultra",
+          loraAdapters: [{ id: "lora-wrong-base" }],
+        }),
+      });
       expect(mismatchDepRes.status).toBe(400);
 
-      const validLoraDepRes = await app.request(
-        "http://localhost:3001/api/v1/deployments",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "dep-spec-lora",
-            modelId: "qwen3-spec-lora",
-            providerId: "mac-studio-m2-ultra",
-            loraAdapters: [{ id: "lora-repo-style", scale: 0.75 }],
-          }),
+      const validLoraDepRes = await app.request("http://localhost:3001/api/v1/deployments", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "dep-spec-lora",
+          modelId: "qwen3-spec-lora",
+          providerId: "mac-studio-m2-ultra",
+          loraAdapters: [{ id: "lora-repo-style", scale: 0.75 }],
+        }),
+      });
       expect(validLoraDepRes.status).toBe(201);
 
       const resolvedLoraTopo = (await (
-        await app.request(
-          "http://localhost:3001/internal/deployments/qwen3-spec-lora",
-          { headers: { "x-internal-secret": "test-gateway-secret" } },
-        )
+        await app.request("http://localhost:3001/internal/deployments/qwen3-spec-lora", {
+          headers: { "x-internal-secret": "test-gateway-secret" },
+        })
       ).json()) as {
         model: {
           engineConfig: {
@@ -679,12 +587,8 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         };
         loraAdapters: Array<{ id: string; s3Uri: string; scale: number }>;
       };
-      expect(
-        resolvedLoraTopo.model.engineConfig.speculativeDecoding?.mode,
-      ).toBe("ngram-mod");
-      expect(
-        resolvedLoraTopo.model.engineConfig.speculativeDecoding?.nMax,
-      ).toBe(48);
+      expect(resolvedLoraTopo.model.engineConfig.speculativeDecoding?.mode).toBe("ngram-mod");
+      expect(resolvedLoraTopo.model.engineConfig.speculativeDecoding?.nMax).toBe(48);
       expect(resolvedLoraTopo.loraAdapters).toEqual([
         {
           id: "lora-repo-style",
@@ -703,68 +607,57 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(delOtherAdapterRes.status).toBe(200);
 
       // Adaptation jobs lifecycle
-      const missingQuantJobRes = await app.request(
-        "http://localhost:3001/api/v1/jobs",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            kind: "imatrix-quantize",
-            baseModelId: "qwen3-spec-lora",
-            datasetS3Uri: "s3://inference-weights/corpora/calib.txt",
-            outputS3Uri: "s3://inference-weights/out/qwen-imatrix.gguf",
-          }),
+      const missingQuantJobRes = await app.request("http://localhost:3001/api/v1/jobs", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          kind: "imatrix-quantize",
+          baseModelId: "qwen3-spec-lora",
+          datasetS3Uri: "s3://inference-weights/corpora/calib.txt",
+          outputS3Uri: "s3://inference-weights/out/qwen-imatrix.gguf",
+        }),
+      });
       expect(missingQuantJobRes.status).toBe(400);
 
-      const createJobRes = await app.request(
-        "http://localhost:3001/api/v1/jobs",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "job-imatrix-1",
-            kind: "imatrix-quantize",
-            baseModelId: "qwen3-spec-lora",
-            datasetS3Uri: "s3://inference-weights/corpora/calib.txt",
-            outputS3Uri: "s3://inference-weights/out/qwen-imatrix.gguf",
-            targetQuant: "Q4_K_M",
-            params: { chunks: 16, allowRequantize: true },
-          }),
+      const createJobRes = await app.request("http://localhost:3001/api/v1/jobs", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "job-imatrix-1",
+          kind: "imatrix-quantize",
+          baseModelId: "qwen3-spec-lora",
+          datasetS3Uri: "s3://inference-weights/corpora/calib.txt",
+          outputS3Uri: "s3://inference-weights/out/qwen-imatrix.gguf",
+          targetQuant: "Q4_K_M",
+          params: { chunks: 16, allowRequantize: true },
+        }),
+      });
       expect(createJobRes.status).toBe(201);
       const createdJobBody = (await createJobRes.json()) as {
         id: string;
         job: { baseS3Uri: string; status: string };
       };
-      expect(createdJobBody.job.baseS3Uri).toBe(
-        "s3://inference-weights/qwen3-8b.gguf",
-      );
+      expect(createdJobBody.job.baseS3Uri).toBe("s3://inference-weights/qwen3-8b.gguf");
       expect(createdJobBody.job.status).toBe("pending");
 
-      const patchJobRes = await app.request(
-        "http://localhost:3001/api/v1/jobs/job-imatrix-1",
-        {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            status: "promoted",
-            baselineScorePct: 50,
-            candidateScorePct: 100,
-          }),
+      const patchJobRes = await app.request("http://localhost:3001/api/v1/jobs/job-imatrix-1", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          status: "promoted",
+          baselineScorePct: 50,
+          candidateScorePct: 100,
+        }),
+      });
       expect(patchJobRes.status).toBe(200);
 
       const promotedJobsRes = (await (
@@ -782,38 +675,32 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(promotedJobsRes.jobs[0]?.candidateScorePct).toBe(100);
 
       // 11. Explicit provider targeting: provider-pinned API keys & ?providerId= topology resolution
-      const unknownProvKeyRes = await app.request(
-        "http://localhost:3001/api/v1/keys",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            name: "invalid-provider-pin",
-            allowedModels: ["qwen-coder"],
-            providerId: "non-existent-provider",
-          }),
+      const unknownProvKeyRes = await app.request("http://localhost:3001/api/v1/keys", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          name: "invalid-provider-pin",
+          allowedModels: ["qwen-coder"],
+          providerId: "non-existent-provider",
+        }),
+      });
       expect(unknownProvKeyRes.status).toBe(400);
 
-      const pinnedKeyRes = await app.request(
-        "http://localhost:3001/api/v1/keys",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            name: "pi-mac-studio",
-            allowedModels: ["qwen-coder", "qwen3-hybrid"],
-            providerId: "mac-studio-m2-ultra",
-          }),
+      const pinnedKeyRes = await app.request("http://localhost:3001/api/v1/keys", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          name: "pi-mac-studio",
+          allowedModels: ["qwen-coder", "qwen3-hybrid"],
+          providerId: "mac-studio-m2-ultra",
+        }),
+      });
       expect(pinnedKeyRes.status).toBe(201);
       const pinnedKeyBody = (await pinnedKeyRes.json()) as {
         id: string;
@@ -822,17 +709,14 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       };
       expect(pinnedKeyBody.providerId).toBe("mac-studio-m2-ultra");
 
-      const verifyPinnedRes = await app.request(
-        "http://localhost:3001/internal/verify-key",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-internal-secret": "test-gateway-secret",
-          },
-          body: JSON.stringify({ token: pinnedKeyBody.rawKey }),
+      const verifyPinnedRes = await app.request("http://localhost:3001/internal/verify-key", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-internal-secret": "test-gateway-secret",
         },
-      );
+        body: JSON.stringify({ token: pinnedKeyBody.rawKey }),
+      });
       expect(verifyPinnedRes.status).toBe(200);
       const verifyPinnedJson = (await verifyPinnedRes.json()) as {
         valid: boolean;
@@ -840,10 +724,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         providerId: string | null;
       };
       expect(verifyPinnedJson.valid).toBe(true);
-      expect(verifyPinnedJson.allowedModels).toEqual([
-        "qwen-coder",
-        "qwen3-hybrid",
-      ]);
+      expect(verifyPinnedJson.allowedModels).toEqual(["qwen-coder", "qwen3-hybrid"]);
       expect(verifyPinnedJson.providerId).toBe("mac-studio-m2-ultra");
 
       const keysWithPins = (await (
@@ -853,12 +734,10 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       ).json()) as {
         keys: Array<{ id: string; providerId: string | null }>;
       };
-      expect(
-        keysWithPins.keys.find((k) => k.id === pinnedKeyBody.id)?.providerId,
-      ).toBe("mac-studio-m2-ultra");
-      expect(
-        keysWithPins.keys.find((k) => k.id === keyDataWithId.id)?.providerId,
-      ).toBeNull();
+      expect(keysWithPins.keys.find((k) => k.id === pinnedKeyBody.id)?.providerId).toBe(
+        "mac-studio-m2-ultra",
+      );
+      expect(keysWithPins.keys.find((k) => k.id === keyDataWithId.id)?.providerId).toBeNull();
 
       // Hybrid deployment ?providerId= promotes fallback provider with empty fallbackProviders
       const promotedFallbackRes = await app.request(
@@ -876,9 +755,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       };
       expect(promotedFallback.provider.id).toBe("runpod-eu-r2");
       expect(promotedFallback.provider.kind).toBe("runpod");
-      expect(promotedFallback.provider.credentials?.apiKey).toBe(
-        "rpa_super_secret_cloud_key",
-      );
+      expect(promotedFallback.provider.credentials?.apiKey).toBe("rpa_super_secret_cloud_key");
       expect(promotedFallback.fallbackProviders).toEqual([]);
 
       // Hybrid deployment ?providerId= targeting remote-node inherits sibling S3/R2 credentials
@@ -906,38 +783,32 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         "https://demo-acct.r2.cloudflarestorage.com",
       );
       expect(targetedHybridMac.provider.credentials?.s3Region).toBe("auto");
-      expect(targetedHybridMac.provider.credentials?.s3AccessKeyId).toBe(
-        "r2-key-id",
-      );
+      expect(targetedHybridMac.provider.credentials?.s3AccessKeyId).toBe("r2-key-id");
       expect(targetedHybridMac.fallbackProviders).toEqual([]);
 
       // Multiple dedicated deployments for the same catalog model (`qwen-coder`)
-      const secondQwenDepRes = await app.request(
-        "http://localhost:3001/api/v1/deployments",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "dep-qwen-coder-mac",
-            modelId: "qwen-coder",
-            providerId: "mac-studio-m2-ultra",
-            instanceType: "apple-m2-ultra",
-            minReplicas: 0,
-            maxReplicas: 1,
-            idleTimeoutSec: 300,
-          }),
+      const secondQwenDepRes = await app.request("http://localhost:3001/api/v1/deployments", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "dep-qwen-coder-mac",
+          modelId: "qwen-coder",
+          providerId: "mac-studio-m2-ultra",
+          instanceType: "apple-m2-ultra",
+          minReplicas: 0,
+          maxReplicas: 1,
+          idleTimeoutSec: 300,
+        }),
+      });
       expect(secondQwenDepRes.status).toBe(201);
 
       const defaultQwenDep = (await (
-        await app.request(
-          "http://localhost:3001/internal/deployments/qwen-coder",
-          { headers: { "x-internal-secret": "test-gateway-secret" } },
-        )
+        await app.request("http://localhost:3001/internal/deployments/qwen-coder", {
+          headers: { "x-internal-secret": "test-gateway-secret" },
+        })
       ).json()) as {
         deployment: { id: string };
         provider: { id: string };
@@ -992,87 +863,74 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
           endpointUrl: "gang://mac-0,mac-1",
         },
       ]) {
-        const badRes = await app.request(
-          "http://localhost:3001/api/v1/providers",
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${bearerToken}`,
-            },
-            body: JSON.stringify(invalidBody),
+        const badRes = await app.request("http://localhost:3001/api/v1/providers", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
           },
-        );
+          body: JSON.stringify(invalidBody),
+        });
         expect(badRes.status).toBe(400);
       }
 
-      const gangProvRes = await app.request(
-        "http://localhost:3001/api/v1/providers",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "office-tb5-gang",
-            name: "Two-Mac Studio Thunderbolt Gang",
-            kind: "remote-node",
-            endpointUrl: "gang://mac-studio-0,mac-studio-1?transport=auto",
-            region: "lan",
-          }),
+      const gangProvRes = await app.request("http://localhost:3001/api/v1/providers", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "office-tb5-gang",
+          name: "Two-Mac Studio Thunderbolt Gang",
+          kind: "remote-node",
+          endpointUrl: "gang://mac-studio-0,mac-studio-1?transport=auto",
+          region: "lan",
+        }),
+      });
       expect(gangProvRes.status).toBe(201);
 
-      const mlxModelRes = await app.request(
-        "http://localhost:3001/api/v1/models",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "qwen3-235b-mlx",
-            displayName: "Qwen3 235B A22B MLX 4-bit",
-            hfRepo: "mlx-community/Qwen3-235B-A22B-4bit",
-            s3Uri: "s3://r2-weights/qwen3-235b-mlx.safetensors",
-            format: "safetensors",
-            engine: "mlx",
-            vramRequiredMb: 114688,
-          }),
+      const mlxModelRes = await app.request("http://localhost:3001/api/v1/models", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "qwen3-235b-mlx",
+          displayName: "Qwen3 235B A22B MLX 4-bit",
+          hfRepo: "mlx-community/Qwen3-235B-A22B-4bit",
+          s3Uri: "s3://r2-weights/qwen3-235b-mlx.safetensors",
+          format: "safetensors",
+          engine: "mlx",
+          vramRequiredMb: 114688,
+        }),
+      });
       expect(mlxModelRes.status).toBe(201);
 
-      const gangDepRes = await app.request(
-        "http://localhost:3001/api/v1/deployments",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${bearerToken}`,
-          },
-          body: JSON.stringify({
-            id: "dep-qwen3-235b-gang",
-            modelId: "qwen3-235b-mlx",
-            providerId: "office-tb5-gang",
-            fallbackProviderIds: ["runpod-eu-r2"],
-            instanceType: "apple-tb-gang",
-            minReplicas: 0,
-            maxReplicas: 1,
-            idleTimeoutSec: 600,
-          }),
+      const gangDepRes = await app.request("http://localhost:3001/api/v1/deployments", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
         },
-      );
+        body: JSON.stringify({
+          id: "dep-qwen3-235b-gang",
+          modelId: "qwen3-235b-mlx",
+          providerId: "office-tb5-gang",
+          fallbackProviderIds: ["runpod-eu-r2"],
+          instanceType: "apple-tb-gang",
+          minReplicas: 0,
+          maxReplicas: 1,
+          idleTimeoutSec: 600,
+        }),
+      });
       expect(gangDepRes.status).toBe(201);
 
       const resolvedGangTopo = (await (
-        await app.request(
-          "http://localhost:3001/internal/deployments/qwen3-235b-mlx",
-          { headers: { "x-internal-secret": "test-gateway-secret" } },
-        )
+        await app.request("http://localhost:3001/internal/deployments/qwen3-235b-mlx", {
+          headers: { "x-internal-secret": "test-gateway-secret" },
+        })
       ).json()) as {
         model: { engine: string; format: string; vramRequiredMb: number };
         provider: { id: string; endpointUrl: string | null };
@@ -1116,9 +974,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       }>(
         `SELECT table_name, column_name FROM information_schema.columns WHERE table_name IN ('usage_events', 'deployments', 'worker_leases', 'lora_adapters', 'adaptation_jobs')`,
       );
-      const pairs = new Set(
-        cols.rows.map((r) => `${r.table_name}.${r.column_name}`),
-      );
+      const pairs = new Set(cols.rows.map((r) => `${r.table_name}.${r.column_name}`));
       expect(pairs.has("usage_events.ttft_ms")).toBe(true);
       expect(pairs.has("deployments.fallback_provider_ids")).toBe(true);
       expect(pairs.has("deployments.max_concurrent_per_worker")).toBe(true);

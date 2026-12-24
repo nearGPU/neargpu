@@ -66,20 +66,14 @@ export async function seedDefaultLocalCatalog(
     ]);
   }
 
-  const existingModel = await db
-    .select()
-    .from(models)
-    .where(eq(models.id, "qwen-coder"))
-    .limit(1);
+  const existingModel = await db.select().from(models).where(eq(models.id, "qwen-coder")).limit(1);
 
   if (existingModel.length === 0) {
     await db.insert(models).values({
       id: "qwen-coder",
       displayName: "Qwen3 4B Instruct (Scale-to-Zero Metal/CUDA)",
       hfRepo: "unsloth/Qwen3-4B-Instruct-2507-GGUF",
-      s3Uri:
-        opts.defaultS3Uri ??
-        "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+      s3Uri: opts.defaultS3Uri ?? "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
       format: "gguf",
       engine: "llama-server",
       vramRequiredMb: 3200,
@@ -105,9 +99,7 @@ export async function seedDefaultLocalCatalog(
       instanceType: "g6e.xlarge",
       minReplicas: 0,
       maxReplicas: 2,
-      idleTimeoutSec:
-        opts.idleTimeoutSec ??
-        Number(process.env.DEFAULT_IDLE_TIMEOUT_SEC ?? 600),
+      idleTimeoutSec: opts.idleTimeoutSec ?? Number(process.env.DEFAULT_IDLE_TIMEOUT_SEC ?? 600),
       status: "scaled_to_zero",
     });
   }
@@ -166,14 +158,11 @@ if (import.meta.main) {
 
   if (process.env.SEED_LOCAL_DEFAULTS !== "0") {
     await seedDefaultLocalCatalog(db, auth, {
-      awsEmulatorEndpoint:
-        process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297",
+      awsEmulatorEndpoint: process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297",
       defaultS3Uri:
         process.env.DEFAULT_MODEL_S3_URI ??
         "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-      bootstrapDevApiKey:
-        process.env.BOOTSTRAP_DEV_API_KEY ??
-        "ngpu_sk_local_dev_harness_key_0001",
+      bootstrapDevApiKey: process.env.BOOTSTRAP_DEV_API_KEY ?? "ngpu_sk_local_dev_harness_key_0001",
     });
   }
 
@@ -184,7 +173,5 @@ if (import.meta.main) {
     fetch: app.fetch,
   });
 
-  console.log(
-    `[control-plane] listening on http://${server.hostname}:${server.port} (db=${kind})`,
-  );
+  console.log(`[control-plane] listening on http://${server.hostname}:${server.port} (db=${kind})`);
 }

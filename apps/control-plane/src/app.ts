@@ -55,9 +55,7 @@ function validateGangEndpointUrl(rawUrl: string): string | null {
     return "Invalid gang:// endpointUrl";
   }
   const qIdx = withoutScheme.indexOf("?");
-  const rawMembers = (
-    qIdx >= 0 ? withoutScheme.slice(0, qIdx) : withoutScheme
-  ).replace(/\/+$/, "");
+  const rawMembers = (qIdx >= 0 ? withoutScheme.slice(0, qIdx) : withoutScheme).replace(/\/+$/, "");
   const rawQuery = qIdx >= 0 ? withoutScheme.slice(qIdx + 1) : undefined;
 
   if (!rawMembers || rawMembers.includes("/")) {
@@ -115,9 +113,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   const { db, auth } = deps;
   const internalSecret =
     deps.internalSharedSecret ??
-    (typeof process !== "undefined"
-      ? process.env.INTERNAL_CONTROL_SECRET
-      : undefined) ??
+    (typeof process !== "undefined" ? process.env.INTERNAL_CONTROL_SECRET : undefined) ??
     "dev-internal-gateway-secret";
   const credentialsSecret =
     deps.credentialsEncryptionSecret ??
@@ -138,9 +134,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     }),
   );
 
-  app.get("/health", (c) =>
-    c.json({ status: "ok", service: "neargpu-control-plane" }),
-  );
+  app.get("/health", (c) => c.json({ status: "ok", service: "neargpu-control-plane" }));
 
   // Mount Better Auth handler (supports Bun, Vercel Fluid Compute, Cloudflare Workers, AWS)
   app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
@@ -170,10 +164,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         .where(eq(computeProviders.id, parsed.data.providerId))
         .limit(1);
       if (!provRow) {
-        return c.json(
-          { error: `Unknown compute provider '${parsed.data.providerId}'` },
-          400,
-        );
+        return c.json({ error: `Unknown compute provider '${parsed.data.providerId}'` }, 400);
       }
     }
 
@@ -229,14 +220,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       .object({
         id: z.string().min(1),
         name: z.string().min(1),
-        kind: z.enum([
-          "aws-ec2",
-          "akash",
-          "openstack",
-          "prime-intellect",
-          "runpod",
-          "remote-node",
-        ]),
+        kind: z.enum(["aws-ec2", "akash", "openstack", "prime-intellect", "runpod", "remote-node"]),
         endpointUrl: z.string().min(1).optional(),
         region: z.string().min(1).default("us-east-1"),
         organizationId: z.string().min(1).optional(),
@@ -250,8 +234,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
             ctx.addIssue({
               code: z.ZodIssueCode.custom,
               path: ["endpointUrl"],
-              message:
-                "gang:// endpointUrl is only supported on remote-node providers",
+              message: "gang:// endpointUrl is only supported on remote-node providers",
             });
             return;
           }
@@ -281,10 +264,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     }
 
     const encryptedCredentials = parsed.data.credentials
-      ? await encryptProviderCredentials(
-          parsed.data.credentials,
-          credentialsSecret,
-        )
+      ? await encryptProviderCredentials(parsed.data.credentials, credentialsSecret)
       : null;
 
     await db.insert(computeProviders).values({
@@ -314,28 +294,18 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
 
   const speculativeDecodingSchema = z
     .object({
-      mode: z.enum([
-        "ngram-mod",
-        "ngram-simple",
-        "ngram-cache",
-        "draft-simple",
-        "draft-eagle3",
-      ]),
+      mode: z.enum(["ngram-mod", "ngram-simple", "ngram-cache", "draft-simple", "draft-eagle3"]),
       nMin: z.number().int().positive().optional(),
       nMax: z.number().int().positive().optional(),
       nMatch: z.number().int().positive().optional(),
       draftModelS3Uri: z.string().startsWith("s3://").optional(),
     })
     .superRefine((val, ctx) => {
-      if (
-        (val.mode === "draft-simple" || val.mode === "draft-eagle3") &&
-        !val.draftModelS3Uri
-      ) {
+      if ((val.mode === "draft-simple" || val.mode === "draft-eagle3") && !val.draftModelS3Uri) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["draftModelS3Uri"],
-          message:
-            "draftModelS3Uri is required when speculativeDecoding.mode uses a draft model",
+          message: "draftModelS3Uri is required when speculativeDecoding.mode uses a draft model",
         });
       }
     });
@@ -351,9 +321,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       hfRepo: z.string().min(1),
       s3Uri: z.string().startsWith("s3://"),
       format: z.enum(["gguf", "safetensors"]).default("gguf"),
-      engine: z
-        .enum(["llama-server", "mistral-rs", "mlx"])
-        .default("llama-server"),
+      engine: z.enum(["llama-server", "mistral-rs", "mlx"]).default("llama-server"),
       vramRequiredMb: z.number().int().positive().default(4096),
       engineConfig: z
         .object({
@@ -388,10 +356,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
           .from(loraAdapters)
           .where(eq(loraAdapters.baseModelId, baseModelId))
           .orderBy(desc(loraAdapters.createdAt))
-      : await db
-          .select()
-          .from(loraAdapters)
-          .orderBy(desc(loraAdapters.createdAt));
+      : await db.select().from(loraAdapters).orderBy(desc(loraAdapters.createdAt));
     return c.json({ adapters: rows });
   });
 
@@ -518,14 +483,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   app.get("/api/v1/jobs", async (c) => {
     const querySchema = z.object({
       status: z
-        .enum([
-          "pending",
-          "running",
-          "completed",
-          "failed",
-          "promoted",
-          "rejected",
-        ])
+        .enum(["pending", "running", "completed", "failed", "promoted", "rejected"])
         .optional(),
       baseModelId: z.string().min(1).optional(),
       limit: z.coerce.number().int().min(1).max(500).default(50),
@@ -548,8 +506,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     }
 
     const baseQuery = db.select().from(adaptationJobs);
-    const filteredQuery =
-      conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
+    const filteredQuery = conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
     const rows = await filteredQuery
       .orderBy(desc(adaptationJobs.createdAt))
       .limit(parsed.data.limit);
@@ -603,19 +560,13 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         .where(eq(models.id, parsed.data.baseModelId))
         .limit(1);
       if (!baseModel) {
-        return c.json(
-          { error: `Unknown baseModelId '${parsed.data.baseModelId}'` },
-          400,
-        );
+        return c.json({ error: `Unknown baseModelId '${parsed.data.baseModelId}'` }, 400);
       }
       resolvedBaseS3Uri = baseModel.s3Uri;
     }
 
     if (!resolvedBaseS3Uri) {
-      return c.json(
-        { error: "Provide either baseS3Uri or a valid registered baseModelId" },
-        400,
-      );
+      return c.json({ error: "Provide either baseS3Uri or a valid registered baseModelId" }, 400);
     }
 
     const jobId = parsed.data.id ?? crypto.randomUUID();
@@ -649,14 +600,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     const jobId = c.req.param("id");
     const schema = z.object({
       status: z
-        .enum([
-          "pending",
-          "running",
-          "completed",
-          "failed",
-          "promoted",
-          "rejected",
-        ])
+        .enum(["pending", "running", "completed", "failed", "promoted", "rejected"])
         .optional(),
       baselineScorePct: z.number().min(0).max(100).nullable().optional(),
       candidateScorePct: z.number().min(0).max(100).nullable().optional(),
@@ -679,9 +623,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     const [updated] = await db
       .update(adaptationJobs)
       .set({
-        ...(parsed.data.status !== undefined
-          ? { status: parsed.data.status }
-          : {}),
+        ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
         ...(parsed.data.baselineScorePct !== undefined
           ? { baselineScorePct: parsed.data.baselineScorePct }
           : {}),
@@ -723,11 +665,8 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     }
 
     const baseQuery = db.select().from(usageEvents);
-    const filteredQuery =
-      conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
-    const rows = await filteredQuery
-      .orderBy(desc(usageEvents.createdAt))
-      .limit(parsed.data.limit);
+    const filteredQuery = conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery;
+    const rows = await filteredQuery.orderBy(desc(usageEvents.createdAt)).limit(parsed.data.limit);
     return c.json({ usage: rows });
   });
 
@@ -766,9 +705,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     return c.json({ valid: false }, 200);
   });
 
-  async function decryptProviderRecord(
-    providerRow: typeof computeProviders.$inferSelect,
-  ) {
+  async function decryptProviderRecord(providerRow: typeof computeProviders.$inferSelect) {
     let decryptedCredentials: ProviderRuntimeCredentials | null = null;
     if (providerRow.encryptedCredentials) {
       decryptedCredentials = await decryptProviderCredentials(
@@ -784,9 +721,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     };
   }
 
-  type DecryptedProviderRecord = Awaited<
-    ReturnType<typeof decryptProviderRecord>
-  >;
+  type DecryptedProviderRecord = Awaited<ReturnType<typeof decryptProviderRecord>>;
 
   function mergeSiblingS3Credentials(
     target: DecryptedProviderRecord,
@@ -814,25 +749,19 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       null;
 
     const ownRegion =
-      target.credentials?.s3Region ??
-      (target.kind !== "remote-node" ? target.region : undefined);
+      target.credentials?.s3Region ?? (target.kind !== "remote-node" ? target.region : undefined);
     const donorRegion =
-      donor.credentials?.s3Region ??
-      (donor.kind !== "remote-node" ? donor.region : undefined);
+      donor.credentials?.s3Region ?? (donor.kind !== "remote-node" ? donor.region : undefined);
 
-    const mergedS3EndpointUrl =
-      target.s3EndpointUrl ?? (!ownEndpoint ? donorEndpoint : null);
+    const mergedS3EndpointUrl = target.s3EndpointUrl ?? (!ownEndpoint ? donorEndpoint : null);
     const mergedCreds: ProviderRuntimeCredentials = {
       ...target.credentials,
-      ...(!ownEndpoint && donorEndpoint
-        ? { s3EndpointUrl: donorEndpoint }
-        : {}),
+      ...(!ownEndpoint && donorEndpoint ? { s3EndpointUrl: donorEndpoint } : {}),
       ...(!ownRegion && donorRegion ? { s3Region: donorRegion } : {}),
       ...(!target.credentials?.s3AccessKeyId && donor.credentials?.s3AccessKeyId
         ? { s3AccessKeyId: donor.credentials.s3AccessKeyId }
         : {}),
-      ...(!target.credentials?.s3SecretAccessKey &&
-      donor.credentials?.s3SecretAccessKey
+      ...(!target.credentials?.s3SecretAccessKey && donor.credentials?.s3SecretAccessKey
         ? { s3SecretAccessKey: donor.credentials.s3SecretAccessKey }
         : {}),
     };
@@ -853,15 +782,9 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     const modelId = c.req.param("modelId");
     const targetProviderId = c.req.query("providerId")?.trim() || undefined;
 
-    const depRows = await db
-      .select()
-      .from(deployments)
-      .where(eq(deployments.modelId, modelId));
+    const depRows = await db.select().from(deployments).where(eq(deployments.modelId, modelId));
     if (depRows.length === 0) {
-      return c.json(
-        { error: `No deployment configured for model ${modelId}` },
-        404,
-      );
+      return c.json({ error: `No deployment configured for model ${modelId}` }, 404);
     }
     depRows.sort((a, b) => {
       const dt = a.createdAt.getTime() - b.createdAt.getTime();
@@ -870,9 +793,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
 
     const dep = targetProviderId
       ? (depRows.find((d) => d.providerId === targetProviderId) ??
-        depRows.find((d) =>
-          (d.fallbackProviderIds ?? []).includes(targetProviderId),
-        ))
+        depRows.find((d) => (d.fallbackProviderIds ?? []).includes(targetProviderId)))
       : depRows[0];
 
     if (!dep) {
@@ -884,11 +805,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       );
     }
 
-    const [model] = await db
-      .select()
-      .from(models)
-      .where(eq(models.id, dep.modelId))
-      .limit(1);
+    const [model] = await db.select().from(models).where(eq(models.id, dep.modelId)).limit(1);
     const allProviderRows = await db.select().from(computeProviders);
     const providerMap = new Map(allProviderRows.map((p) => [p.id, p]));
 
@@ -918,10 +835,9 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       const fallbackProviders: DecryptedProviderRecord[] = [];
 
       if (targetProviderId) {
-        const siblingIds = [
-          dep.providerId,
-          ...(dep.fallbackProviderIds ?? []),
-        ].filter((id) => id !== targetProviderId);
+        const siblingIds = [dep.providerId, ...(dep.fallbackProviderIds ?? [])].filter(
+          (id) => id !== targetProviderId,
+        );
         const decryptedSiblings: DecryptedProviderRecord[] = [];
         for (const sibId of siblingIds) {
           const sibRow = providerMap.get(sibId);
@@ -929,10 +845,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
             decryptedSiblings.push(await decryptProviderRecord(sibRow));
           }
         }
-        primaryProvider = mergeSiblingS3Credentials(
-          primaryProvider,
-          decryptedSiblings,
-        );
+        primaryProvider = mergeSiblingS3Credentials(primaryProvider, decryptedSiblings);
       } else {
         for (const fbId of dep.fallbackProviderIds ?? []) {
           const fbRow = providerMap.get(fbId);
@@ -979,10 +892,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     if (c.req.header("x-internal-secret") !== internalSecret) {
       return c.json({ error: "Forbidden" }, 403);
     }
-    const leaseRows = await db
-      .select()
-      .from(workerLeases)
-      .orderBy(desc(workerLeases.updatedAt));
+    const leaseRows = await db.select().from(workerLeases).orderBy(desc(workerLeases.updatedAt));
     const allProviderRows = await db.select().from(computeProviders);
     const providerMap = new Map(allProviderRows.map((p) => [p.id, p]));
 

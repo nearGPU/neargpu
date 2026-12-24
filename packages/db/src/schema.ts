@@ -143,21 +143,12 @@ export const apikey = pgTable("apikey", {
 // ============================================================================
 
 export type ProviderKind =
-  | "aws-ec2"
-  | "akash"
-  | "openstack"
-  | "prime-intellect"
-  | "runpod"
-  | "remote-node";
+  "aws-ec2" | "akash" | "openstack" | "prime-intellect" | "runpod" | "remote-node";
 
 export type EngineKind = "llama-server" | "mistral-rs" | "mlx";
 
 export type SpeculativeDecodingMode =
-  | "ngram-mod"
-  | "ngram-simple"
-  | "ngram-cache"
-  | "draft-simple"
-  | "draft-eagle3";
+  "ngram-mod" | "ngram-simple" | "ngram-cache" | "draft-simple" | "draft-eagle3";
 
 export interface SpeculativeDecodingConfig {
   mode: SpeculativeDecodingMode;
@@ -214,14 +205,11 @@ export const models = pgTable("models", {
   format: text("format").notNull().default("gguf"), // "gguf" | "safetensors"
   engine: text("engine").$type<EngineKind>().notNull().default("llama-server"),
   vramRequiredMb: integer("vram_required_mb").notNull().default(4096),
-  engineConfig: jsonb("engine_config")
-    .$type<ModelEngineConfig>()
-    .notNull()
-    .default({
-      contextLength: 32768,
-      toolCallGrammar: true,
-      cacheReuseTokens: 256,
-    }),
+  engineConfig: jsonb("engine_config").$type<ModelEngineConfig>().notNull().default({
+    contextLength: 32768,
+    toolCallGrammar: true,
+    cacheReuseTokens: 256,
+  }),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 });
 
@@ -244,20 +232,12 @@ export const deployments = pgTable("deployments", {
   providerId: text("provider_id")
     .notNull()
     .references(() => computeProviders.id, { onDelete: "restrict" }),
-  fallbackProviderIds: jsonb("fallback_provider_ids")
-    .$type<string[]>()
-    .notNull()
-    .default([]),
-  loraAdapters: jsonb("lora_adapters")
-    .$type<DeploymentLoraBinding[]>()
-    .notNull()
-    .default([]),
+  fallbackProviderIds: jsonb("fallback_provider_ids").$type<string[]>().notNull().default([]),
+  loraAdapters: jsonb("lora_adapters").$type<DeploymentLoraBinding[]>().notNull().default([]),
   instanceType: text("instance_type").notNull().default("g6e.xlarge"),
   minReplicas: integer("min_replicas").notNull().default(0),
   maxReplicas: integer("max_replicas").notNull().default(2),
-  maxConcurrentPerWorker: integer("max_concurrent_per_worker")
-    .notNull()
-    .default(4),
+  maxConcurrentPerWorker: integer("max_concurrent_per_worker").notNull().default(4),
   idleTimeoutSec: integer("idle_timeout_sec").notNull().default(600),
   status: text("status").notNull().default("scaled_to_zero"), // "scaled_to_zero" | "provisioning" | "ready" | "draining"
   createdAt: timestamp("created_at").notNull().defaultNow(),
@@ -275,10 +255,7 @@ export const adaptationJobs = pgTable("adaptation_jobs", {
   outputS3Uri: text("output_s3_uri").notNull(),
   targetQuant: text("target_quant"),
   params: jsonb("params").$type<AdaptationJobParams>().notNull().default({}),
-  status: text("status")
-    .$type<AdaptationJobStatus>()
-    .notNull()
-    .default("pending"),
+  status: text("status").$type<AdaptationJobStatus>().notNull().default("pending"),
   baselineScorePct: doublePrecision("baseline_score_pct"),
   candidateScorePct: doublePrecision("candidate_score_pct"),
   errorMessage: text("error_message"),

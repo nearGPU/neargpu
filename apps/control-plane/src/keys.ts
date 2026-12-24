@@ -26,8 +26,7 @@ export async function sha256Hex(raw: string): Promise<string> {
 }
 
 function randomBase62(length: number): string {
-  const alphabet =
-    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
   const bytes = crypto.getRandomValues(new Uint8Array(length));
   let out = "";
   for (const b of bytes) {
@@ -78,11 +77,7 @@ export async function verifyInferenceApiKey(
     return { valid: false };
   }
   const hashed = await sha256Hex(rawToken);
-  const rows = await db
-    .select()
-    .from(apikey)
-    .where(eq(apikey.key, hashed))
-    .limit(1);
+  const rows = await db.select().from(apikey).where(eq(apikey.key, hashed)).limit(1);
 
   const record = rows[0];
   if (!record || record.enabled === false) {

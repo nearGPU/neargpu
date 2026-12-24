@@ -9,6 +9,7 @@ exact = true
 scanner = "@socketsecurity/bun-security-scanner"
 
 [fmt]
+printWidth = 100
 # Files bun fmt leaves alone (it also skips what .gitignore and
 # .git/info/exclude list):
 # - agent tool folders: local agent settings in .claude/ (bun fmt does not
@@ -17,10 +18,4 @@ scanner = "@socketsecurity/bun-security-scanner"
 # - the Cargo build output;
 # - drizzle-kit's output folder (drizzle.config.ts `out`), where `generate`
 #   writes SQL migrations and JSON snapshots.
-ignorePatterns = [
-  ".claude/**",
-  ".agents/**",
-  "openspec/**",
-  "target/**",
-  "packages/db/drizzle/**",
-]
+ignorePatterns = [".claude/**", ".agents/**", "openspec/**", "target/**", "packages/db/drizzle/**"]

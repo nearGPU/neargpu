@@ -16,10 +16,7 @@ export interface ContainerTcpPort {
 
 export interface CloudflareContainerControl {
   readonly running: boolean;
-  start(options?: {
-    env?: Record<string, string>;
-    enableInternet?: boolean;
-  }): void;
+  start(options?: { env?: Record<string, string>; enableInternet?: boolean }): void;
   getTcpPort(port: number): ContainerTcpPort;
 }
 
@@ -60,8 +57,7 @@ export function buildGatewayContainerEnv(
     CONTROL_PLANE_URL: env.CONTROL_PLANE_URL,
     INTERNAL_CONTROL_SECRET: env.INTERNAL_CONTROL_SECRET,
     GATEWAY_PUBLIC_CONTROL_URL:
-      env.GATEWAY_PUBLIC_CONTROL_URL &&
-      env.GATEWAY_PUBLIC_CONTROL_URL.trim().length > 0
+      env.GATEWAY_PUBLIC_CONTROL_URL && env.GATEWAY_PUBLIC_CONTROL_URL.trim().length > 0
         ? env.GATEWAY_PUBLIC_CONTROL_URL.trim()
         : requestOrigin,
   };
@@ -153,9 +149,7 @@ export class InferenceGatewayContainer {
 
 export default {
   async fetch(request: Request, env: GatewayWorkerEnv): Promise<Response> {
-    const id = env.INFERENCE_GATEWAY.idFromName(
-      SINGLETON_GATEWAY_INSTANCE_NAME,
-    );
+    const id = env.INFERENCE_GATEWAY.idFromName(SINGLETON_GATEWAY_INSTANCE_NAME);
     const stub = env.INFERENCE_GATEWAY.get(id);
     return await stub.fetch(request);
   },

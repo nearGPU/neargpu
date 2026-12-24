@@ -54,8 +54,7 @@ async function withSignedInApp(run: (ctx: SignedInApp) => Promise<void>) {
     });
     expect(signUpRes.status).toBe(200);
     const signUpBody = (await signUpRes.json()) as { token: string };
-    const bearerToken =
-      signUpRes.headers.get("set-auth-token") ?? signUpBody.token;
+    const bearerToken = signUpRes.headers.get("set-auth-token") ?? signUpBody.token;
     expect(bearerToken).toBeTruthy();
 
     const postJson = async (path: string, body: unknown) =>
@@ -74,19 +73,12 @@ async function withSignedInApp(run: (ctx: SignedInApp) => Promise<void>) {
   }
 }
 
-async function expectSingleSizeIssue(
-  res: Response,
-  field: string,
-  cap: number,
-) {
+async function expectSingleSizeIssue(res: Response, field: string, cap: number) {
   expect(res.status).toBe(400);
   const { error } = (await res.json()) as { error: FlattenedError };
   const issueCount =
     error.formErrors.length +
-    Object.values(error.fieldErrors).reduce(
-      (sum, messages) => sum + (messages?.length ?? 0),
-      0,
-    );
+    Object.values(error.fieldErrors).reduce((sum, messages) => sum + (messages?.length ?? 0), 0);
   expect(issueCount).toBe(1);
   expect(error.fieldErrors[field]).toHaveLength(1);
   expect(error.fieldErrors[field]?.[0]).toContain(String(cap));
@@ -144,10 +136,7 @@ describe("Control Plane request limits", () => {
       );
 
       await expectSingleSizeIssue(
-        await postJson(
-          "/api/v1/models",
-          modelBody("oversized-model", oversized),
-        ),
+        await postJson("/api/v1/models", modelBody("oversized-model", oversized)),
         "engineConfig",
         ARRAY_CAPS.extraArgs,
       );
@@ -203,10 +192,7 @@ describe("Control Plane request limits", () => {
       await expectSingleSizeIssue(
         await postJson(
           "/api/v1/models",
-          modelBody(
-            "model-args-over-cap",
-            ids("--arg", ARRAY_CAPS.extraArgs + 1),
-          ),
+          modelBody("model-args-over-cap", ids("--arg", ARRAY_CAPS.extraArgs + 1)),
         ),
         "engineConfig",
         ARRAY_CAPS.extraArgs,
@@ -224,10 +210,7 @@ describe("Control Plane request limits", () => {
         await postJson(
           "/api/v1/deployments",
           deploymentBody("dep-fallbacks-over-cap", {
-            fallbackProviderIds: ids(
-              "provider",
-              ARRAY_CAPS.fallbackProviderIds + 1,
-            ),
+            fallbackProviderIds: ids("provider", ARRAY_CAPS.fallbackProviderIds + 1),
           }),
         ),
         "fallbackProviderIds",
@@ -268,9 +251,7 @@ describe("Control Plane request limits", () => {
     await withSignedInApp(async ({ app, bearerToken }) => {
       const overLimit = paddedJson(BODY_LIMIT_BYTES + 1, { name: "big-key" });
       const atLimit = paddedJson(BODY_LIMIT_BYTES, { name: "limit-key" });
-      expect(new TextEncoder().encode(overLimit).length).toBe(
-        BODY_LIMIT_BYTES + 1,
-      );
+      expect(new TextEncoder().encode(overLimit).length).toBe(BODY_LIMIT_BYTES + 1);
       expect(new TextEncoder().encode(atLimit).length).toBe(BODY_LIMIT_BYTES);
 
       // Without a session the route would answer 401, so a 413 shows the limit runs first.
@@ -309,29 +290,23 @@ describe("Control Plane request limits", () => {
       expect(streamed.status).toBe(413);
 
       // Better Auth routes sit behind the same limit
-      const oversizedSignUp = await app.request(
-        `${BASE_URL}/api/auth/sign-up/email`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: paddedJson(BODY_LIMIT_BYTES + 1, {
-            name: "Oversized Sign Up",
-            email: "oversized@inference.local",
-            password: "strong-offline-password-123!",
-          }),
-        },
-      );
+      const oversizedSignUp = await app.request(`${BASE_URL}/api/auth/sign-up/email`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: paddedJson(BODY_LIMIT_BYTES + 1, {
+          name: "Oversized Sign Up",
+          email: "oversized@inference.local",
+          password: "strong-offline-password-123!",
+        }),
+      });
       expect(oversizedSignUp.status).toBe(413);
 
       // A body of exactly the limit reaches the route
-      const atLimitUnauthenticated = await app.request(
-        `${BASE_URL}/api/v1/keys`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: atLimit,
-        },
-      );
+      const atLimitUnauthenticated = await app.request(`${BASE_URL}/api/v1/keys`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: atLimit,
+      });
       expect(atLimitUnauthenticated.status).toBe(401);
       const atLimitStreamed = await app.request(`${BASE_URL}/api/v1/keys`, {
         method: "POST",

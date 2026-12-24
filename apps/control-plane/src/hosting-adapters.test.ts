@@ -79,15 +79,13 @@ describe("Cloud Hosting Entrypoints (Vercel Fluid Compute & Cloudflare Workers)"
       );
       expect(rejectedOnB.status).toBe(403);
     } finally {
-      if (savedEnv.DATABASE_URL !== undefined)
-        process.env.DATABASE_URL = savedEnv.DATABASE_URL;
+      if (savedEnv.DATABASE_URL !== undefined) process.env.DATABASE_URL = savedEnv.DATABASE_URL;
       if (savedEnv.BETTER_AUTH_SECRET !== undefined)
         process.env.BETTER_AUTH_SECRET = savedEnv.BETTER_AUTH_SECRET;
       if (savedEnv.INTERNAL_CONTROL_SECRET !== undefined)
         process.env.INTERNAL_CONTROL_SECRET = savedEnv.INTERNAL_CONTROL_SECRET;
       if (savedEnv.PROVIDER_CREDENTIALS_KEY !== undefined)
-        process.env.PROVIDER_CREDENTIALS_KEY =
-          savedEnv.PROVIDER_CREDENTIALS_KEY;
+        process.env.PROVIDER_CREDENTIALS_KEY = savedEnv.PROVIDER_CREDENTIALS_KEY;
     }
   });
 
@@ -96,9 +94,7 @@ describe("Cloud Hosting Entrypoints (Vercel Fluid Compute & Cloudflare Workers)"
     const prevDb = process.env.DATABASE_URL;
     process.env.DATABASE_URL = "memory://";
     try {
-      const res = await vercelApp.fetch(
-        new Request("https://inference-cp.vercel.app/health"),
-      );
+      const res = await vercelApp.fetch(new Request("https://inference-cp.vercel.app/health"));
       expect(res.status).toBe(200);
 
       const modelsRes = await vercelApp.fetch(

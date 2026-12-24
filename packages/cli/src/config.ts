@@ -48,11 +48,10 @@ export async function loadConfig(
       stored.controlPlaneUrl ??
       DEFAULT_CONTROL_PLANE_URL
     ).replace(/\/+$/, ""),
-    gatewayUrl: (
-      env.NGPU_GATEWAY_URL ??
-      stored.gatewayUrl ??
-      DEFAULT_GATEWAY_URL
-    ).replace(/\/+$/, ""),
+    gatewayUrl: (env.NGPU_GATEWAY_URL ?? stored.gatewayUrl ?? DEFAULT_GATEWAY_URL).replace(
+      /\/+$/,
+      "",
+    ),
     token: env.NGPU_TOKEN ?? stored.token,
     clusterToken: env.NGPU_CLUSTER_TOKEN ?? stored.clusterToken,
     email: stored.email,

@@ -1,9 +1,5 @@
 import { parseArgs } from "node:util";
-import {
-  compareScorecards,
-  loadScorecardFile,
-  writeComparisonArtifacts,
-} from "./compare.ts";
+import { compareScorecards, loadScorecardFile, writeComparisonArtifacts } from "./compare.ts";
 import { runBenchmark } from "./runner.ts";
 import type { HarnessKind, SuiteKind } from "./types.ts";
 
@@ -37,9 +33,7 @@ Options:
   --help                              Show this help message
 `.trim();
 
-export async function runBenchCli(
-  argv: string[] = Bun.argv.slice(2),
-): Promise<number> {
+export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<number> {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -101,12 +95,7 @@ export async function runBenchCli(
   }
 
   const harness = values.harness as HarnessKind;
-  if (
-    harness !== "agent-loop" &&
-    harness !== "opencode" &&
-    harness !== "pi" &&
-    harness !== "fx"
-  ) {
+  if (harness !== "agent-loop" && harness !== "opencode" && harness !== "pi" && harness !== "fx") {
     throw new Error(`Unsupported --harness '${values.harness}'`);
   }
 

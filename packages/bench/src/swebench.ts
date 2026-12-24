@@ -9,11 +9,7 @@ import type {
   SweBenchPrediction,
   TaskEvaluationResult,
 } from "./types.ts";
-import {
-  captureUnifiedGitDiff,
-  execCommand,
-  materializeGitWorkspace,
-} from "./workspace.ts";
+import { captureUnifiedGitDiff, execCommand, materializeGitWorkspace } from "./workspace.ts";
 
 export interface RawSweBenchRecord {
   instance_id: string;
@@ -68,8 +64,7 @@ function inferLanguage(raw: RawSweBenchRecord): BenchTask["language"] {
   ) {
     return lang;
   }
-  if (lang === "javascript" || lang === "js" || lang === "ts")
-    return "typescript";
+  if (lang === "javascript" || lang === "js" || lang === "ts") return "typescript";
   if (lang === "c++" || lang === "c") return "cpp";
   return "python";
 }
@@ -79,9 +74,7 @@ export function parseSweBenchDatasetJsonl(
   opts: LoadSweBenchOptions = {},
 ): BenchTask[] {
   const filterSet =
-    opts.instanceIds && opts.instanceIds.length > 0
-      ? new Set(opts.instanceIds)
-      : null;
+    opts.instanceIds && opts.instanceIds.length > 0 ? new Set(opts.instanceIds) : null;
 
   const tasks: BenchTask[] = [];
   for (const rawLine of rawJsonl.split("\n")) {
@@ -89,9 +82,7 @@ export function parseSweBenchDatasetJsonl(
     if (!line) continue;
     const row = JSON.parse(line) as RawSweBenchRecord;
     if (!row.instance_id || !row.problem_statement) {
-      throw new Error(
-        "Invalid SWE-bench JSONL row: missing instance_id or problem_statement",
-      );
+      throw new Error("Invalid SWE-bench JSONL row: missing instance_id or problem_statement");
     }
     if (filterSet && !filterSet.has(row.instance_id)) {
       continue;
@@ -132,9 +123,7 @@ export async function loadSweBenchDatasetFromFile(
   return parseSweBenchDatasetJsonl(raw, opts);
 }
 
-export function formatPredictionsJsonl(
-  predictions: SweBenchPrediction[],
-): string {
+export function formatPredictionsJsonl(predictions: SweBenchPrediction[]): string {
   if (predictions.length === 0) return "";
   return `${predictions.map((p) => JSON.stringify(p)).join("\n")}\n`;
 }
@@ -200,31 +189,17 @@ export async function gradeSweBenchWithDocker(
     };
   }
 
-  const patchDir = await mkdtemp(
-    join(tmpdir(), `neargpu-sweb-patch-${task.instanceId}-`),
-  );
+  const patchDir = await mkdtemp(join(tmpdir(), `neargpu-sweb-patch-${task.instanceId}-`));
   try {
-    const normalizedModelPatch = modelPatch.endsWith("\n")
-      ? modelPatch
-      : `${modelPatch}\n`;
-    await writeFile(
-      join(patchDir, "model.patch"),
-      normalizedModelPatch,
-      "utf8",
-    );
+    const normalizedModelPatch = modelPatch.endsWith("\n") ? modelPatch : `${modelPatch}\n`;
+    await writeFile(join(patchDir, "model.patch"), normalizedModelPatch, "utf8");
 
-    const hasTestPatch = Boolean(
-      task.testPatch && task.testPatch.trim().length > 0,
-    );
+    const hasTestPatch = Boolean(task.testPatch && task.testPatch.trim().length > 0);
     if (hasTestPatch && task.testPatch) {
       const normalizedTestPatch = task.testPatch.endsWith("\n")
         ? task.testPatch
         : `${task.testPatch}\n`;
-      await writeFile(
-        join(patchDir, "test.patch"),
-        normalizedTestPatch,
-        "utf8",
-      );
+      await writeFile(join(patchDir, "test.patch"), normalizedTestPatch, "utf8");
     }
 
     const image = deriveSweBenchDockerImage(task, opts.arch);
@@ -238,9 +213,7 @@ export async function gradeSweBenchWithDocker(
     const containerScript = [
       "set -e",
       "git apply --whitespace=nowarn /bench_patches/model.patch || exit 42",
-      hasTestPatch
-        ? "git apply --whitespace=nowarn /bench_patches/test.patch || exit 42"
-        : "true",
+      hasTestPatch ? "git apply --whitespace=nowarn /bench_patches/test.patch || exit 42" : "true",
       testCmd,
     ].join(" && ");
 
@@ -287,8 +260,7 @@ export async function gradeSweBenchWithDocker(
         modelPatch,
         durationMs,
         turns,
-        graderOutput:
-          combinedOutput || "git apply failed inside evaluation container",
+        graderOutput: combinedOutput || "git apply failed inside evaluation container",
       };
     }
 
@@ -353,8 +325,7 @@ export async function evaluateSweBenchTask(
         modelPatch: "",
         durationMs,
         turns: runRes.turns,
-        graderOutput:
-          `${runRes.error ?? "Harness failed"}\n${runRes.logs}`.trim(),
+        graderOutput: `${runRes.error ?? "Harness failed"}\n${runRes.logs}`.trim(),
       };
     }
 
@@ -382,12 +353,7 @@ export async function evaluateSweBenchTask(
     }
 
     if (task.testCommand) {
-      return await gradePolyglotPatch(
-        task,
-        modelPatch,
-        durationMs,
-        runRes.turns,
-      );
+      return await gradePolyglotPatch(task, modelPatch, durationMs, runRes.turns);
     }
 
     return {
