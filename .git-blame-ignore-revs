@@ -3,3 +3,5 @@ b3f26ad1290750c340bacd94b072c359535f9fc9
 
 # Format the Rust crates with cargo fmt
 34b9a9fbacaa565a0ca75b0de1a5e105f82b3527
+# Format at 100 columns with bun fmt
+f01e611de3e26290fd95f27d65e3a564e3bfa9f3
