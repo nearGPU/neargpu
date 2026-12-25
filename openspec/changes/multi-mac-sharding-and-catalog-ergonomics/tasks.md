@@ -18,7 +18,7 @@
 
 ## 5. Offline End-to-End Overflow Streaming, Directory Sync, Catalog Mutation & OOM-Guarded Failover Verification
 
-- [ ] 5.1 Extend `scripts/e2e-offline.ts` to verify `ngpu models update` (`--context-length`, `--extra-arg`) and `ngpu deployments delete` / `ngpu models delete`, directory checkpoint `seed-s3` + networked `/internal/s3-overflow/{bucket}/{shard_file}` pull without local `.data/s3-overflow/` access, and two-node `gang://` execution covering both sharded runner invocation and Rank `0` single-node VRAM OOM-guard failover to `local-aws-emulator`, verifying `bun run check` and `bun run e2e:offline` pass
+- [x] 5.1 Extend `scripts/e2e-offline.ts` to verify `ngpu models update` (`--context-length`, `--extra-arg`) and `ngpu deployments delete` / `ngpu models delete`, directory checkpoint `seed-s3` + networked `/internal/s3-overflow/{bucket}/{shard_file}` pull without local `.data/s3-overflow/` access, and two-node `gang://` execution covering both sharded runner invocation and Rank `0` single-node VRAM OOM-guard failover to `local-aws-emulator`, verifying `bun run check` and `bun run e2e:offline` pass
 
 ## Workflow follow-up
 

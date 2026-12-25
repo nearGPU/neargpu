@@ -1,12 +1,24 @@
-import { copyFile, mkdtemp, readdir, rm, stat } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  rename,
+  rm,
+  stat,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawn, type Subprocess } from "bun";
 import { runBenchmark } from "../packages/bench/src/index.ts";
 import { runNgpuCli } from "../packages/cli/src/index.ts";
 
 const MODEL_LOCAL_PATH = ".data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
 const MODEL_S3_URI = "s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
+const SHARDED_DIR_MODEL_S3_URI = "s3://inference-weights/e2e/qwen-gang-sharded-dir";
 const ADAPTED_MODEL_S3_URI = "s3://inference-weights/adapted/e2e-qwen-imatrix-q4_0.gguf";
 const AWS_EMULATOR_URL = process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297";
 const CONTROL_PLANE_URL = "http://127.0.0.1:3001";
@@ -88,7 +100,10 @@ async function main() {
     try {
       const entries = await readdir(overflowBucketDir);
       for (const name of entries) {
-        if (name.startsWith("adapted__e2e-qwen-imatrix-q4_0.gguf.part.")) {
+        if (
+          name.startsWith("adapted__e2e-qwen-imatrix-q4_0.gguf.part.") ||
+          name.startsWith("e2e__qwen-gang-sharded-dir.part.")
+        ) {
           await rm(join(overflowBucketDir, name), { force: true });
         }
       }
@@ -206,7 +221,7 @@ async function main() {
       "--name",
       "e2e-opencode-key",
       "--models",
-      "qwen-coder,qwen-hybrid,qwen-ngram,qwen-gang-mlx",
+      "qwen-coder,qwen-hybrid,qwen-ngram,qwen-gang-mlx,qwen-gang-sharded-dir",
     ]);
     console.log(`    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`);
 
@@ -226,6 +241,79 @@ async function main() {
     assert(
       revokedModelsRes.status === 401,
       `Expected 401 for revoked ngpu_sk_ key, got ${revokedModelsRes.status}`,
+    );
+
+    // Verify `ngpu models update` (`--context-length`, `--extra-arg`) and `ngpu deployments delete` / `ngpu models delete`
+    await execNgpuJson([
+      "models",
+      "push",
+      "--id",
+      "qwen-ephemeral-catalog",
+      "--name",
+      "Ephemeral Catalog Mutation Check",
+      "--s3-uri",
+      MODEL_S3_URI,
+      "--vram-mb",
+      "3200",
+      "--context-length",
+      "16384",
+      "--skip-seed",
+    ]);
+    await execNgpuJson([
+      "deployments",
+      "create",
+      "--id",
+      "dep-qwen-ephemeral-catalog",
+      "--model",
+      "qwen-ephemeral-catalog",
+      "--provider",
+      "local-aws-emulator",
+    ]);
+    const updatedCatalogModel = await execNgpuJson<{
+      id: string;
+      model: {
+        engineConfig: {
+          contextLength: number;
+          extraArgs?: string[];
+        };
+      };
+    }>([
+      "models",
+      "update",
+      "qwen-ephemeral-catalog",
+      "--context-length",
+      "65536",
+      "--extra-arg",
+      "--reasoning-effort",
+      "--extra-arg",
+      "low",
+    ]);
+    assert(
+      updatedCatalogModel.id === "qwen-ephemeral-catalog" &&
+        updatedCatalogModel.model.engineConfig.contextLength === 65536 &&
+        JSON.stringify(updatedCatalogModel.model.engineConfig.extraArgs) ===
+          JSON.stringify(["--reasoning-effort", "low"]),
+      `Expected updated contextLength=65536 and extraArgs on qwen-ephemeral-catalog, got ${JSON.stringify(updatedCatalogModel)}`,
+    );
+    const delEphemeralDep = await execNgpuJson<{ id: string; deleted: boolean }>([
+      "deployments",
+      "delete",
+      "dep-qwen-ephemeral-catalog",
+    ]);
+    assert(delEphemeralDep.deleted, "Expected dep-qwen-ephemeral-catalog deletion");
+    const delEphemeralModel = await execNgpuJson<{ id: string; deleted: boolean }>([
+      "models",
+      "delete",
+      "qwen-ephemeral-catalog",
+    ]);
+    assert(delEphemeralModel.deleted, "Expected qwen-ephemeral-catalog deletion");
+    const modelsAfterDelete = await execNgpuJson<{ models: Array<{ id: string }> }>([
+      "models",
+      "list",
+    ]);
+    assert(
+      !modelsAfterDelete.models.some((m) => m.id === "qwen-ephemeral-catalog"),
+      "Expected deleted qwen-ephemeral-catalog to be absent from catalog",
     );
 
     // Register hybrid `remote-node` -> `local-aws-emulator` failover deployment via `ngpu` CLI
@@ -369,6 +457,13 @@ async function main() {
     assert(
       unauthTunnelRes.status === 401,
       `Expected 401 on /internal/tunnel without x-cluster-token, got ${unauthTunnelRes.status}`,
+    );
+    const unauthOverflowRes = await fetch(
+      `${GATEWAY_PUBLIC_URL}/internal/s3-overflow/inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf.part.00016`,
+    );
+    assert(
+      unauthOverflowRes.status === 401,
+      `Expected 401 on /internal/s3-overflow without x-cluster-token, got ${unauthOverflowRes.status}`,
     );
 
     const fleetBefore = await execNgpuJson<{
@@ -1086,9 +1181,13 @@ async function main() {
     );
 
     console.log(
-      "==> [13/14] Verifying two-node Thunderbolt gang clustering (`32 GB + 32 GB = 64 GB >= 48 GB` `mlx` `gang://`), live TCP ring barrier, atomic idle unload, follower disconnect fencing & EC2 cloud failover...",
+      "==> [13/14] Verifying Rank 0 single-node VRAM OOM-guard failover, directory tar `seed-s3` + networked `/internal/s3-overflow` pull without local `.data/s3-overflow/` access, two-node sharded `gang://` execution, atomic idle unload & follower disconnect fencing...",
     );
-    const gangMac0Proc = spawn({
+    // 13A. First join two 32 GiB (`32768` MiB) gang nodes WITHOUT `MLX_DISTRIBUTED_BIN` and request
+    //      48 GiB (`49152` MiB) unsharded GGUF `qwen-gang-mlx` -> Rank 0's VRAM OOM guard must refuse
+    //      unsharded overload, fence both standby nodes back to `busy: false`, and fail over cleanly
+    //      to `local-aws-emulator`!
+    const oomGangMac0Proc = spawn({
       cmd: [
         "bun",
         "packages/cli/src/cli.ts",
@@ -1111,9 +1210,9 @@ async function main() {
       stdout: "inherit",
       stderr: "inherit",
     });
-    children.push(gangMac0Proc);
+    children.push(oomGangMac0Proc);
 
-    const gangMac1Proc = spawn({
+    const oomGangMac1Proc = spawn({
       cmd: [
         "bun",
         "packages/cli/src/cli.ts",
@@ -1132,6 +1231,342 @@ async function main() {
       env: {
         ...process.env,
         AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+      },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    children.push(oomGangMac1Proc);
+
+    for (let i = 0; i < 40; i += 1) {
+      const snap = await execNgpuJson<{
+        standbyNodes: Array<{ nodeId: string }>;
+      }>(["fleet"]);
+      const ids = snap.standbyNodes.map((n) => n.nodeId);
+      if (ids.includes("e2e-gang-mac-0") && ids.includes("e2e-gang-mac-1")) {
+        break;
+      }
+      await Bun.sleep(200);
+    }
+
+    const oomGuardFailoverRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: "qwen-gang-mlx",
+        stream: true,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: "Reply with the exact word OOM_GUARD_FAILOVER_OK and nothing else.",
+          },
+        ],
+      }),
+    });
+    assert(
+      oomGuardFailoverRes.ok,
+      `Rank 0 OOM-guard failover streaming completion failed: ${oomGuardFailoverRes.status}`,
+    );
+    const oomGuardText = collectSseTextContent(await oomGuardFailoverRes.text());
+    console.log(`    Rank 0 OOM-guard failover EC2 streamed response: "${oomGuardText.trim()}"`);
+    assert(
+      oomGuardText.toUpperCase().includes("OOM_GUARD_FAILOVER_OK"),
+      `Expected OOM_GUARD_FAILOVER_OK after Rank 0 OOM-guard cloud failover, got "${oomGuardText}"`,
+    );
+
+    const oomGuardFleet = await execNgpuJson<{
+      workers: Array<{ workerId: string; providerId: string }>;
+      standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+    }>(["fleet"]);
+    assert(
+      oomGuardFleet.workers.length === 1 &&
+        oomGuardFleet.workers[0]!.providerId === "local-aws-emulator" &&
+        oomGuardFleet.standbyNodes.length === 2 &&
+        oomGuardFleet.standbyNodes.every((n) => !n.busy),
+      `Expected Rank 0 OOM guard to leave both 32 GiB gang nodes busy=false and serve on local-aws-emulator, got ${JSON.stringify(oomGuardFleet)}`,
+    );
+
+    oomGangMac0Proc.kill("SIGTERM");
+    oomGangMac1Proc.kill("SIGTERM");
+    await Promise.all([oomGangMac0Proc.exited, oomGangMac1Proc.exited]);
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 4}s for OOM-guard fallback EC2 worker to scale back to zero...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
+    const afterOomIdle = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: unknown[];
+    }>(["fleet"]);
+    assert(
+      afterOomIdle.workers.length === 0 && afterOomIdle.standbyNodes.length === 0,
+      `Expected 0 workers and 0 standby nodes after OOM-guard failover cleanup, got ${JSON.stringify(afterOomIdle)}`,
+    );
+
+    // 13B. Seed a multi-file >256 MiB MLX checkpoint directory from an isolated temporary directory,
+    //      relocate its overflow shard(s) to the Gateway's `.data/s3-overflow/`, and delete the
+    //      seeder directory so workers have NO local `.data/s3-overflow/` access for `manifest.overflowDir`
+    //      and must stream overflow shard(s) over `GET /internal/s3-overflow/{bucket}/{shard_file}`!
+    const mlxDirSrc = join(cliTmpDir, "mlx-sharded-checkpoint");
+    await mkdir(mlxDirSrc, { recursive: true });
+    await writeFile(
+      join(mlxDirSrc, "config.json"),
+      JSON.stringify({
+        model_type: "qwen3",
+        num_hidden_layers: 36,
+        e2e_marker: "TAR_AND_REMOTE_OVERFLOW_OK",
+      }),
+      "utf8",
+    );
+    await writeFile(join(mlxDirSrc, "tokenizer.json"), JSON.stringify({ version: "1.0" }), "utf8");
+    const dummyTensorBytes = Buffer.alloc(260 * 1024 * 1024, 0x42);
+    dummyTensorBytes.write("TAIL_OVERFLOW_SHARD_MARKER_2026", 259 * 1024 * 1024, "utf8");
+    await writeFile(join(mlxDirSrc, "model-00001-of-00001.safetensors"), dummyTensorBytes);
+
+    const tempSeedCwd = join(cliTmpDir, "remote-seeder-cwd");
+    await mkdir(join(tempSeedCwd, ".data"), { recursive: true });
+    await symlink(resolve(".data/aws-emulator"), join(tempSeedCwd, ".data/aws-emulator"));
+
+    const dirSeedProc = spawn({
+      cmd: [
+        resolve("./target/debug/neargpu-node-agent"),
+        "seed-s3",
+        mlxDirSrc,
+        SHARDED_DIR_MODEL_S3_URI,
+      ],
+      cwd: tempSeedCwd,
+      env: {
+        ...process.env,
+        AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+        AWS_REGION: "us-east-1",
+      },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    const dirSeedExit = await dirSeedProc.exited;
+    assert(dirSeedExit === 0, `directory seed-s3 exited with code ${dirSeedExit}`);
+
+    const seededOverflowDir = join(tempSeedCwd, ".data/s3-overflow/inference-weights");
+    const gatewayOverflowDir = resolve(".data/s3-overflow/inference-weights");
+    await mkdir(gatewayOverflowDir, { recursive: true });
+    const seededOverflowFiles = await readdir(seededOverflowDir);
+    assert(
+      seededOverflowFiles.some((f) => f.startsWith("e2e__qwen-gang-sharded-dir.part.")),
+      `Expected overflow shard(s) in ${seededOverflowDir}, found ${JSON.stringify(seededOverflowFiles)}`,
+    );
+    for (const fileName of seededOverflowFiles) {
+      await rename(join(seededOverflowDir, fileName), join(gatewayOverflowDir, fileName));
+    }
+    // Remove both `tempSeedCwd` (so `manifest.overflowDir` does not exist on disk!) and `mlxDirSrc`
+    await rm(tempSeedCwd, { recursive: true, force: true });
+    await rm(mlxDirSrc, { recursive: true, force: true });
+
+    const authedOverflowProbe = await fetch(
+      `${GATEWAY_PUBLIC_URL}/internal/s3-overflow/inference-weights/e2e__qwen-gang-sharded-dir.part.00016`,
+      { headers: { "x-cluster-token": GATEWAY_CLUSTER_TOKEN } },
+    );
+    assert(
+      authedOverflowProbe.status === 200,
+      `Expected 200 on authenticated /internal/s3-overflow probe, got ${authedOverflowProbe.status}`,
+    );
+    await authedOverflowProbe.arrayBuffer();
+
+    await execNgpuJson([
+      "models",
+      "push",
+      "--id",
+      "qwen-gang-sharded-dir",
+      "--name",
+      "Qwen3 Sharded MLX Directory + Remote Overflow",
+      "--s3-uri",
+      SHARDED_DIR_MODEL_S3_URI,
+      "--engine",
+      "mlx",
+      "--vram-mb",
+      "49152",
+      "--skip-seed",
+    ]);
+    await execNgpuJson([
+      "deployments",
+      "create",
+      "--id",
+      "dep-qwen-gang-sharded-dir",
+      "--model",
+      "qwen-gang-sharded-dir",
+      "--provider",
+      "gang-tb-e2e",
+      "--fallback-providers",
+      "local-aws-emulator",
+      "--max-replicas",
+      "1",
+      "--max-concurrent",
+      "2",
+      "--idle-timeout",
+      String(IDLE_TIMEOUT_SEC),
+    ]);
+
+    // Write a 2-rank sharded MLX runner script verifying unpacked tar directory contents +
+    // remote overflow tail marker + TCP collective barrier across Rank 0 and Rank 1
+    const shardedRunnerPath = join(cliTmpDir, "e2e-mlx-sharded-runner.mjs");
+    const shardedRunnerSource = `#!${process.execPath}
+import { open, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { connect, createServer } from "node:net";
+
+const argv = process.argv.slice(2);
+const argVal = (flag) => {
+  const idx = argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
+};
+const modelDir = argVal("--model");
+const alias = argVal("--alias") ?? "qwen-gang-sharded-dir";
+const host = argVal("--host") ?? "127.0.0.1";
+const port = Number(argVal("--port") ?? "0");
+const headless = argv.includes("--headless-worker");
+
+const cfg = JSON.parse(await readFile(join(modelDir, "config.json"), "utf8"));
+if (cfg.e2e_marker !== "TAR_AND_REMOTE_OVERFLOW_OK") {
+  throw new Error("Missing expected config.json marker in unpacked directory");
+}
+const fh = await open(join(modelDir, "model-00001-of-00001.safetensors"), "r");
+const tailBuf = Buffer.alloc(64);
+await fh.read(tailBuf, 0, 64, 259 * 1024 * 1024);
+await fh.close();
+if (!tailBuf.toString("utf8").includes("TAIL_OVERFLOW_SHARD_MARKER_2026")) {
+  throw new Error("Missing remote overflow tail shard marker in unpacked safetensors");
+}
+
+const endpoints = JSON.parse(await readFile(process.env.MLX_HOSTFILE, "utf8"));
+const [peer1Host, peer1PortStr] = String(endpoints[1]).split(":");
+const peer1Port = Number(peer1PortStr);
+
+if (headless || process.env.MLX_RANK !== "0") {
+  const srv = createServer((sock) => {
+    sock.write("RANK_1_SHARD_READY\\n");
+    sock.end();
+  });
+  await new Promise((res) => srv.listen(peer1Port, peer1Host, res));
+  await new Promise(() => {});
+}
+
+let rank1Handshake = "";
+for (let attempt = 0; attempt < 150; attempt += 1) {
+  try {
+    rank1Handshake = await new Promise((resolveConn, rejectConn) => {
+      const sock = connect({ host: peer1Host, port: peer1Port }, () => {});
+      let buf = "";
+      sock.on("data", (d) => { buf += d.toString("utf8"); });
+      sock.on("end", () => resolveConn(buf.trim()));
+      sock.on("error", rejectConn);
+    });
+    if (rank1Handshake === "RANK_1_SHARD_READY") break;
+  } catch {
+    await Bun.sleep(100);
+  }
+}
+if (rank1Handshake !== "RANK_1_SHARD_READY") {
+  throw new Error("Timed out waiting for Rank 1 sharded collective handshake");
+}
+
+Bun.serve({
+  hostname: host,
+  port,
+  async fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === "/health") {
+      return Response.json({ status: "ok", worldSize: process.env.MLX_WORLD_SIZE });
+    }
+    if (u.pathname === "/v1/chat/completions" && req.method === "POST") {
+      const body = await req.json();
+      const text = "GANG_CLUSTER_READY SHARDED_TAR_OVERFLOW_VERIFIED GANG_REWAKE_OK";
+      if (body.stream) {
+        const chunk = JSON.stringify({
+          id: "chatcmpl-sharded",
+          object: "chat.completion.chunk",
+          model: alias,
+          choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+        });
+        const usage = JSON.stringify({
+          id: "chatcmpl-sharded",
+          object: "chat.completion.chunk",
+          model: alias,
+          choices: [],
+          usage: { prompt_tokens: 18, completion_tokens: 8, total_tokens: 26 },
+        });
+        return new Response(\`data: \${chunk}\\n\\ndata: \${usage}\\n\\ndata: [DONE]\\n\\n\`, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
+      return Response.json({
+        id: "chatcmpl-sharded",
+        object: "chat.completion",
+        model: alias,
+        choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 18, completion_tokens: 8, total_tokens: 26 },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  },
+});
+`;
+    await writeFile(shardedRunnerPath, shardedRunnerSource, "utf8");
+    await chmod(shardedRunnerPath, 0o755);
+
+    const gangCache0 = join(cliTmpDir, "gang-cache-0");
+    const gangCache1 = join(cliTmpDir, "gang-cache-1");
+
+    const gangMac0Proc = spawn({
+      cmd: [
+        "bun",
+        "packages/cli/src/cli.ts",
+        "--config",
+        cliConfigPath,
+        "node",
+        "join",
+        "--node-id",
+        "e2e-gang-mac-0",
+        "--vram-mb",
+        "32768",
+        "--peer-addr",
+        "127.0.0.1",
+        "--cache-dir",
+        gangCache0,
+        "--once",
+      ],
+      env: {
+        ...process.env,
+        AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+        MLX_DISTRIBUTED_BIN: shardedRunnerPath,
+      },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    children.push(gangMac0Proc);
+
+    const gangMac1Proc = spawn({
+      cmd: [
+        "bun",
+        "packages/cli/src/cli.ts",
+        "--config",
+        cliConfigPath,
+        "node",
+        "join",
+        "--node-id",
+        "e2e-gang-mac-1",
+        "--vram-mb",
+        "32768",
+        "--peer-addr",
+        "127.0.0.1",
+        "--cache-dir",
+        gangCache1,
+        "--once",
+      ],
+      env: {
+        ...process.env,
+        AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+        MLX_DISTRIBUTED_BIN: shardedRunnerPath,
       },
       stdout: "inherit",
       stderr: "inherit",
@@ -1171,7 +1606,7 @@ async function main() {
       `Expected 2 idle 32 GiB standby gang nodes on 127.0.0.1, got ${JSON.stringify(gangIdleBefore)}`,
     );
 
-    // 1. Wake 48 GiB `qwen-gang-mlx` across Rank 0 (`e2e-gang-mac-0`) and Rank 1 (`e2e-gang-mac-1`)
+    // 1. Wake 48 GiB `qwen-gang-sharded-dir` across Rank 0 (`e2e-gang-mac-0`) and Rank 1 (`e2e-gang-mac-1`)
     const gangStreamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
       headers: {
@@ -1179,7 +1614,7 @@ async function main() {
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: "qwen-gang-mlx",
+        model: "qwen-gang-sharded-dir",
         stream: true,
         temperature: 0,
         messages: [
@@ -1194,8 +1629,9 @@ async function main() {
     const gangStreamText = collectSseTextContent(await gangStreamRes.text());
     console.log(`    Two-node MLX gang Rank 0 streamed response: "${gangStreamText.trim()}"`);
     assert(
-      gangStreamText.toUpperCase().includes("GANG_CLUSTER_READY"),
-      `Expected GANG_CLUSTER_READY from Rank 0 gang worker, got "${gangStreamText}"`,
+      gangStreamText.toUpperCase().includes("GANG_CLUSTER_READY") &&
+        gangStreamText.toUpperCase().includes("SHARDED_TAR_OVERFLOW_VERIFIED"),
+      `Expected GANG_CLUSTER_READY + SHARDED_TAR_OVERFLOW_VERIFIED from Rank 0 sharded gang worker, got "${gangStreamText}"`,
     );
 
     const gangActiveSnap = await execNgpuJson<{
@@ -1224,13 +1660,22 @@ async function main() {
       `Expected both Rank 0 and Rank 1 standby nodes busy under ${activeGangWorkerId}, got ${JSON.stringify(gangActiveSnap.standbyNodes)}`,
     );
 
-    // Verify materialized MLX distributed ring hostfiles for Rank 0 and Rank 1
+    // Verify materialized MLX distributed ring hostfiles AND unpacked tar directories for Rank 0 and Rank 1
     const safeGangId = activeGangWorkerId.replace(/[^A-Za-z0-9_-]/g, "_");
-    const rank0Hostfile = `.data/worker-cache/gang/${safeGangId}-mlx-rank-0.json`;
-    const rank1Hostfile = `.data/worker-cache/gang/${safeGangId}-mlx-rank-1.json`;
+    const rank0Hostfile = join(gangCache0, "gang", `${safeGangId}-mlx-rank-0.json`);
+    const rank1Hostfile = join(gangCache1, "gang", `${safeGangId}-mlx-rank-1.json`);
     assert(
       (await Bun.file(rank0Hostfile).exists()) && (await Bun.file(rank1Hostfile).exists()),
       `Expected MLX distributed ring hostfiles at ${rank0Hostfile} and ${rank1Hostfile}`,
+    );
+    assert(
+      (await Bun.file(
+        join(gangCache0, "inference-weights", "e2e__qwen-gang-sharded-dir.dir", "config.json"),
+      ).exists()) &&
+        (await Bun.file(
+          join(gangCache1, "inference-weights", "e2e__qwen-gang-sharded-dir.dir", "config.json"),
+        ).exists()),
+      "Expected unpacked MLX directory checkpoints in both isolated gang node caches",
     );
     const rank0Endpoints = (await Bun.file(rank0Hostfile).json()) as string[];
     assert(
@@ -1263,8 +1708,8 @@ async function main() {
       `Expected both gang ranks unloaded (workers=0, busy=false), got ${JSON.stringify(gangAfterIdleSnap)}`,
     );
 
-    // 3. Re-wake gang via explicit `qwen-gang-mlx@gang-tb-e2e`, then kill follower Rank 1 ->
-    //    verify surviving Rank 0 is immediately fenced back to idle (`busy: false`, `workers: 0`)!
+    // 3. Re-wake gang via explicit `qwen-gang-sharded-dir@gang-tb-e2e` (exercising warm `.ngpu_manifest_bytes` directory cache hit),
+    //    then kill follower Rank 1 -> verify surviving Rank 0 is immediately fenced back to idle!
     const gangRewakeRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
       headers: {
@@ -1272,7 +1717,7 @@ async function main() {
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: "qwen-gang-mlx@gang-tb-e2e",
+        model: "qwen-gang-sharded-dir@gang-tb-e2e",
         stream: false,
         temperature: 0,
         messages: [
@@ -1285,11 +1730,11 @@ async function main() {
     });
     assert(
       gangRewakeRes.ok,
-      `Explicit qwen-gang-mlx@gang-tb-e2e re-wake failed: ${gangRewakeRes.status}`,
+      `Explicit qwen-gang-sharded-dir@gang-tb-e2e re-wake failed: ${gangRewakeRes.status}`,
     );
 
     console.log(
-      "    Disconnecting follower Rank 1 (`e2e-gang-mac-1`) mid-session to verify immediate Rank 0 fencing & cloud failover...",
+      "    Disconnecting follower Rank 1 (`e2e-gang-mac-1`) mid-session to verify immediate Rank 0 fencing & partial-gang cloud failover...",
     );
     gangMac1Proc.kill("SIGTERM");
     await gangMac1Proc.exited;
@@ -1369,6 +1814,8 @@ async function main() {
 
     gangMac0Proc.kill("SIGTERM");
     await gangMac0Proc.exited;
+    await rm(gangCache0, { recursive: true, force: true });
+    await rm(gangCache1, { recursive: true, force: true });
     console.log(
       `    Waiting ${IDLE_TIMEOUT_SEC + 4}s for gang cloud-failover EC2 worker to scale back to zero...`,
     );
