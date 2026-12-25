@@ -335,7 +335,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       hfRepo: z.string().min(1),
       s3Uri: z.string().startsWith("s3://"),
       format: z.enum(["gguf", "safetensors"]).default("gguf"),
-      engine: z.enum(["llama-server", "mistral-rs", "mlx"]).default("llama-server"),
+      engine: z.enum(["llama-server", "mistral-rs", "mlx", "splash"]).default("llama-server"),
       vramRequiredMb: z.number().int().positive().default(4096),
       engineConfig: z
         .object({
@@ -373,7 +373,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       hfRepo: z.string().min(1).optional(),
       s3Uri: z.string().startsWith("s3://").optional(),
       format: z.enum(["gguf", "safetensors"]).optional(),
-      engine: z.enum(["llama-server", "mistral-rs", "mlx"]).optional(),
+      engine: z.enum(["llama-server", "mistral-rs", "mlx", "splash"]).optional(),
       vramRequiredMb: z.number().int().positive().optional(),
       engineConfig: z
         .object({

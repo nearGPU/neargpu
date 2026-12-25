@@ -1042,6 +1042,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
           Authorization: `Bearer ${bearerToken}`,
         },
         body: JSON.stringify({
+          engine: "splash",
           engineConfig: {
             speculativeDecoding: null,
           },
@@ -1050,6 +1051,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(clearSpecRes.status).toBe(200);
       const clearedBody = (await clearSpecRes.json()) as {
         model: {
+          engine: string;
           engineConfig: {
             contextLength: number;
             speculativeDecoding?: unknown;
@@ -1057,9 +1059,34 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
           };
         };
       };
+      expect(clearedBody.model.engine).toBe("splash");
       expect(clearedBody.model.engineConfig.contextLength).toBe(65536);
       expect(clearedBody.model.engineConfig.speculativeDecoding).toBeUndefined();
       expect(clearedBody.model.engineConfig.extraArgs).toEqual(["--reasoning-effort", "low"]);
+
+      const splashModelRes = await app.request("http://localhost:3001/api/v1/models", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
+        },
+        body: JSON.stringify({
+          id: "qwen4-35b-splash",
+          displayName: "Qwen4 35B A3B Splash",
+          hfRepo: "unsloth/Qwen4-35B-A3B-GGUF",
+          s3Uri: "s3://inference-weights/qwen4-35b-a3b-q4km.gguf",
+          engine: "splash",
+          vramRequiredMb: 26624,
+        }),
+      });
+      expect(splashModelRes.status).toBe(201);
+
+      const resolvedSplashQwen = (await (
+        await app.request("http://localhost:3001/internal/deployments/qwen-coder", {
+          headers: { "x-internal-secret": "test-gateway-secret" },
+        })
+      ).json()) as { model: { engine: string } };
+      expect(resolvedSplashQwen.model.engine).toBe("splash");
 
       // Delete deployment (`DELETE /api/v1/deployments/:id`) and model (`DELETE /api/v1/models/:id`)
       const delDepRes = await app.request(

@@ -101,7 +101,7 @@ function usageText(): string {
     "  ngpu providers list [--json]",
     "  ngpu providers add --id <id> --name <name> --kind <aws-ec2|akash|openstack|prime-intellect|runpod|remote-node> [options]",
     "  ngpu models list [--json]",
-    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--engine <llama-server|mistral-rs|mlx>] [--file <path_or_dir> | --skip-seed] [--spec-type <mode>] [--extra-arg <arg>] [options]",
+    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--engine <llama-server|mistral-rs|mlx|splash>] [--file <path_or_dir> | --skip-seed] [--spec-type <mode>] [--extra-arg <arg>] [options]",
     "  ngpu models update <modelId> [--context-length <n>] [--vram-mb <n>] [--spec-type <mode> | --clear-spec] [--extra-arg <arg> | --clear-extra-args] [options]",
     "  ngpu models delete <modelId> [--json]",
     "  ngpu adapters list [--base-model <modelId>] [--json]",

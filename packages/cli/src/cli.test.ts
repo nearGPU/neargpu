@@ -1245,21 +1245,46 @@ describe("@neargpu/cli (`ngpu`)", () => {
       });
       expect(updatedPayload.model.engineConfig.extraArgs).toEqual(["--reasoning-effort", "low"]);
 
-      // Clearing speculativeDecoding and extraArgs via --clear-spec and --clear-extra-args
+      // Clearing speculativeDecoding and extraArgs via --clear-spec and --clear-extra-args, and switching --engine splash
       const clearRes = await run([
         "models",
         "update",
         "qwen-coder",
+        "--engine",
+        "splash",
         "--clear-spec",
         "--clear-extra-args",
         "--json",
       ]);
       expect(clearRes.code).toBe(0);
       const clearedModel = JSON.parse(clearRes.out[0]!).model as {
+        engine: string;
         engineConfig: Record<string, unknown>;
       };
+      expect(clearedModel.engine).toBe("splash");
       expect(clearedModel.engineConfig.speculativeDecoding).toBeUndefined();
       expect(clearedModel.engineConfig.extraArgs).toBeUndefined();
+
+      // Push an explicit --engine splash GGUF model (defaults format to gguf) and clean up
+      const splashPush = await run([
+        "models",
+        "push",
+        "--id",
+        "qwen4-splash",
+        "--engine",
+        "splash",
+        "--s3-uri",
+        "s3://inference-weights/qwen4.gguf",
+        "--skip-seed",
+        "--json",
+      ]);
+      expect(splashPush.code).toBe(0);
+      const beforeDeleteList = JSON.parse((await run(["models", "list", "--json"])).out[0]!)
+        .models as Array<{ id: string; engine: string; format: string }>;
+      expect(beforeDeleteList.find((m) => m.id === "qwen4-splash")).toEqual(
+        expect.objectContaining({ id: "qwen4-splash", engine: "splash", format: "gguf" }),
+      );
+      expect((await run(["models", "delete", "qwen4-splash", "--json"])).code).toBe(0);
 
       // 3. Delete deployment `dep-old`, then delete models `qwen-coder` and `qwen-mlx-dir`
       const delDep = await run(["deployments", "delete", "dep-old", "--json"]);

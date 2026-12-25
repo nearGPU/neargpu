@@ -145,7 +145,7 @@ export const apikey = pgTable("apikey", {
 export type ProviderKind =
   "aws-ec2" | "akash" | "openstack" | "prime-intellect" | "runpod" | "remote-node";
 
-export type EngineKind = "llama-server" | "mistral-rs" | "mlx";
+export type EngineKind = "llama-server" | "mistral-rs" | "mlx" | "splash";
 
 export type SpeculativeDecodingMode =
   "ngram-mod" | "ngram-simple" | "ngram-cache" | "draft-simple" | "draft-eagle3" | "draft-dflash2";

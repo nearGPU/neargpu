@@ -2,7 +2,7 @@
 
 ## 1. Control Plane, Schema & CLI Opt-In `"splash"` Engine Support
 
-- [ ] 1.1 Extend `ModelEngine` with `"splash"` in `packages/db/src/schema.ts` and `apps/control-plane/src/app.ts` (`POST /api/v1/models`, `PATCH /api/v1/models/:id`), accept `--engine splash` in `packages/cli/src/cli.ts`, add unit tests in `apps/control-plane/src/control-plane.test.ts` and `packages/cli/src/cli.test.ts`, and document `engine: "splash"` and `--engine splash` in `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 1.1 Extend `ModelEngine` with `"splash"` in `packages/db/src/schema.ts` and `apps/control-plane/src/app.ts` (`POST /api/v1/models`, `PATCH /api/v1/models/:id`), accept `--engine splash` in `packages/cli/src/cli.ts`, add unit tests in `apps/control-plane/src/control-plane.test.ts` and `packages/cli/src/cli.test.ts`, and document `engine: "splash"` and `--engine splash` in `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 2. Protocol, RunPod REST v2, Cloud Tunnel Environment & Pinned CUDA Container
 
