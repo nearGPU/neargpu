@@ -8,6 +8,7 @@ import {
   desc,
   eq,
   loraAdapters,
+  member,
   models,
   usageEvents,
   workerLeases,
@@ -99,6 +100,15 @@ function validateGangEndpointUrl(rawUrl: string): string | null {
   return null;
 }
 
+async function isOrganizationMember(db: AppDatabase, userId: string, organizationId: string) {
+  const [membership] = await db
+    .select({ id: member.id })
+    .from(member)
+    .where(and(eq(member.userId, userId), eq(member.organizationId, organizationId)))
+    .limit(1);
+  return membership !== undefined;
+}
+
 const providerCredentialsSchema = z.object({
   apiKey: z.string().min(1).optional(),
   awsAccessKeyId: z.string().min(1).optional(),
@@ -158,6 +168,15 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
 
+    // Someone else's organization answers like one that doesn't exist.
+    const { organizationId } = parsed.data;
+    if (
+      organizationId !== undefined &&
+      !(await isOrganizationMember(db, session.user.id, organizationId))
+    ) {
+      return c.json({ error: `Unknown organization '${organizationId}'` }, 400);
+    }
+
     if (parsed.data.providerId) {
       const [provRow] = await db
         .select({ id: computeProviders.id })
@@ -173,7 +192,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       userId: session.user.id,
       name: parsed.data.name,
       allowedModels: parsed.data.allowedModels,
-      organizationId: parsed.data.organizationId,
+      organizationId,
       providerId: parsed.data.providerId,
     });
     return c.json(created, 201);
@@ -264,13 +283,22 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
 
+    // Someone else's organization answers like one that doesn't exist.
+    const { organizationId } = parsed.data;
+    if (
+      organizationId !== undefined &&
+      !(await isOrganizationMember(db, session.user.id, organizationId))
+    ) {
+      return c.json({ error: `Unknown organization '${organizationId}'` }, 400);
+    }
+
     const encryptedCredentials = parsed.data.credentials
       ? await encryptProviderCredentials(parsed.data.credentials, credentialsSecret)
       : null;
 
     await db.insert(computeProviders).values({
       id: parsed.data.id,
-      organizationId: parsed.data.organizationId ?? null,
+      organizationId: organizationId ?? null,
       name: parsed.data.name,
       kind: parsed.data.kind,
       endpointUrl: parsed.data.endpointUrl ?? null,

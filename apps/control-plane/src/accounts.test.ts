@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { bootstrapSchema, createDatabase, user } from "@neargpu/db";
+import { apikey, bootstrapSchema, computeProviders, createDatabase, user } from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { type AuthConfigOptions, createAuth } from "./auth.ts";
 import vercelApp, { resetFluidComputeAppForTests } from "./index.ts";
@@ -207,4 +207,76 @@ describe("Operator accounts on each hosting entrypoint", () => {
     expect((await signUp(fetch, "me@local.inference", url)).status).toBe(200);
     expect((await signUp(fetch, "bench@local.inference", url)).status).toBe(200);
   }, 60_000);
+});
+
+describe("Organization ids sent by an operator", () => {
+  async function twoOrganizations() {
+    const { db, send } = await startControlPlane({ allowSignUp: true });
+    const owner = await operator(send, "owner@example.com");
+    const other = await operator(send, "other@example.com");
+    const create = async (session: Record<string, string>, slug: string) => {
+      const response = await post(
+        send,
+        `${BASE_URL}/api/auth/organization/create`,
+        { name: slug, slug },
+        session,
+      );
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { id: string }).id;
+    };
+    return {
+      db,
+      send,
+      other,
+      ownersOrganization: await create(owner, "owners"),
+      othersOrganization: await create(other, "others"),
+    };
+  }
+
+  test("a key joins only an organization that its owner belongs to", async () => {
+    const { db, send, other, ownersOrganization, othersOrganization } = await twoOrganizations();
+    const issue = (organizationId: string) =>
+      post(send, `${BASE_URL}/api/v1/keys`, { name: "laptop", organizationId }, other);
+
+    const own = await issue(othersOrganization);
+    expect(own.status).toBe(201);
+    const { rawKey } = (await own.json()) as { rawKey: string };
+    const verified = await post(
+      send,
+      `${BASE_URL}/internal/verify-key`,
+      { token: rawKey },
+      { "x-internal-secret": "test-gateway-secret" },
+    );
+    expect(await verified.json()).toMatchObject({ organizationId: othersOrganization });
+
+    // Someone else's organization answers like one that doesn't exist.
+    for (const organizationId of [ownersOrganization, "no-such-organization"]) {
+      const refused = await issue(organizationId);
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toEqual({ error: `Unknown organization '${organizationId}'` });
+    }
+    expect(await db.select().from(apikey)).toHaveLength(1);
+  });
+
+  test("a provider joins only an organization that its registrant belongs to", async () => {
+    const { db, send, other, ownersOrganization, othersOrganization } = await twoOrganizations();
+    const register = (id: string, organizationId: string) =>
+      post(
+        send,
+        `${BASE_URL}/api/v1/providers`,
+        { id, name: id, kind: "remote-node", organizationId },
+        other,
+      );
+
+    expect((await register("mine", othersOrganization)).status).toBe(201);
+    for (const organizationId of [ownersOrganization, "no-such-organization"]) {
+      const refused = await register("not-mine", organizationId);
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toEqual({ error: `Unknown organization '${organizationId}'` });
+    }
+    const rows = await db
+      .select({ id: computeProviders.id, organizationId: computeProviders.organizationId })
+      .from(computeProviders);
+    expect(rows).toEqual([{ id: "mine", organizationId: othersOrganization }]);
+  });
 });

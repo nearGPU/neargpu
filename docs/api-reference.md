@@ -76,7 +76,7 @@ Issues a scoped `ngpu_sk_...` API key for coding harnesses and inference clients
 }
 ```
 
-_(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models; omit `providerId` to use each model's default deployment topology rather than pinning the key to a specific compute provider.)_
+_(Omit `allowedModels` or pass `["*"]` to allow access to all deployed models; omit `providerId` to use each model's default deployment topology rather than pinning the key to a specific compute provider. `organizationId` must be an organization that you belong to; any other id returns `400`.)_
 
 **Response (`201 Created`):**
 
