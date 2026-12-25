@@ -54,3 +54,14 @@ The `ngpu` CLI SHALL accept optional `--peer-addr <ip>` and `--rdma-device <ifac
 #### Scenario: Joining a Thunderbolt-bridged Mac and inspecting fleet interconnect status
 - **WHEN** an operator runs `ngpu node join --node-id mac-studio-0 --vram-mb 65536 --peer-addr 169.254.10.1 --rdma-device rdma_en2` and inspects `ngpu fleet`
 - **THEN** `ngpu node join` SHALL pass `--peer-addr 169.254.10.1 --rdma-device rdma_en2` to `neargpu-node-agent standby` and `ngpu fleet` SHALL report the node's peer address and RDMA status
+
+### Requirement: CLI Catalog Update and Delete Commands and Speculative Extra-Args
+The `ngpu` CLI SHALL support `ngpu models update <id>`, `ngpu models delete <id>`, and `ngpu deployments delete <id>`, accept repeatable `--extra-arg`, `--spec-type draft-dflash2`, and `--spec-draft-sampling` flags, and upload model directories via `ngpu models push --file <dir>`.
+
+#### Scenario: Updating a registered model's context length, draft-dflash2 config, and extraArgs via CLI
+- **WHEN** an authenticated operator runs `ngpu models update qwen-coder --context-length 65536 --spec-type draft-dflash2 --spec-draft-s3-uri s3://inference-weights/dflash2.gguf --spec-draft-sampling probabilistic --extra-arg --reasoning-effort --extra-arg low`
+- **THEN** the CLI SHALL call `PATCH /api/v1/models/qwen-coder` with the updated `engineConfig` and exit `0`
+
+#### Scenario: Deleting deployments and models from the CLI
+- **WHEN** an authenticated operator runs `ngpu deployments delete dep-old` followed by `ngpu models delete model-old`
+- **THEN** the CLI SHALL call `DELETE /api/v1/deployments/dep-old` and `DELETE /api/v1/models/model-old` and report the deletions
