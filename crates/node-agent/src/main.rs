@@ -42,12 +42,17 @@ pub async fn sync_and_start_engine(
     cache_dir: &Path,
 ) -> Result<engine::RunningEngine> {
     let runtime_s3_creds = build_s3_credentials_override(bootstrap);
-    let weights_path = s3_sync::ensure_weights_from_s3(
+    let overflow_fetch = s3_sync::OverflowFetchConfig {
+        gateway_control_url: Some(bootstrap.gateway_control_url.clone()),
+        cluster_token: bootstrap.cluster_token.clone(),
+    };
+    let weights_path = s3_sync::ensure_weights_from_s3_with_overflow(
         &bootstrap.s3_uri,
         bootstrap.s3_endpoint_url.clone(),
         bootstrap.s3_region.clone(),
         runtime_s3_creds.as_ref(),
         cache_dir,
+        Some(&overflow_fetch),
     )
     .await?;
 
@@ -58,12 +63,13 @@ pub async fn sync_and_start_engine(
         .and_then(|spec| spec.draft_model_s3_uri.as_deref())
     {
         Some(draft_uri) => Some(
-            s3_sync::ensure_weights_from_s3(
+            s3_sync::ensure_weights_from_s3_with_overflow(
                 draft_uri,
                 bootstrap.s3_endpoint_url.clone(),
                 bootstrap.s3_region.clone(),
                 runtime_s3_creds.as_ref(),
                 cache_dir,
+                Some(&overflow_fetch),
             )
             .await
             .context("failed syncing speculative draft model weights from S3")?,
@@ -73,12 +79,13 @@ pub async fn sync_and_start_engine(
 
     let mut lora_mounts = Vec::with_capacity(bootstrap.lora_adapters.len());
     for adapter in &bootstrap.lora_adapters {
-        let local_lora = s3_sync::ensure_weights_from_s3(
+        let local_lora = s3_sync::ensure_weights_from_s3_with_overflow(
             &adapter.s3_uri,
             bootstrap.s3_endpoint_url.clone(),
             bootstrap.s3_region.clone(),
             runtime_s3_creds.as_ref(),
             cache_dir,
+            Some(&overflow_fetch),
         )
         .await
         .with_context(|| format!("failed syncing LoRA adapter '{}'", adapter.id))?;
@@ -90,6 +97,7 @@ pub async fn sync_and_start_engine(
         .start(
             &bootstrap.model_id,
             &weights_path,
+            bootstrap.vram_required_mb,
             &bootstrap.engine_config,
             draft_weights_path.as_deref(),
             &lora_mounts,

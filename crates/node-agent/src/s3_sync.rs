@@ -4,13 +4,20 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use neargpu_protocol::ProviderRuntimeCredentials;
 use neargpu_provisioner::aws_client::{AwsEndpointOptions, build_s3_client_with_credentials};
+use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
     io::SeekFrom,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+    process::Command,
+};
 use tracing::info;
+use uuid::Uuid;
 
 const SHARD_SIZE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB concurrent shards
 const S3_CONCURRENCY: usize = 8;
@@ -29,6 +36,220 @@ struct ShardedWeightManifest {
     shard_count: u64,
     s3_shard_count: u64,
     overflow_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_format: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct OverflowFetchConfig {
+    pub gateway_control_url: Option<String>,
+    pub cluster_token: Option<String>,
+}
+
+pub async fn pack_directory_to_tar(source_dir: &Path, dest_tar: &Path) -> Result<()> {
+    let status = Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
+        .arg("-cf")
+        .arg(dest_tar)
+        .arg("-C")
+        .arg(source_dir)
+        .arg(".")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .status()
+        .await
+        .context("failed spawning tar to archive model directory")?;
+    if !status.success() {
+        return Err(anyhow!(
+            "tar -cf failed with {status} while archiving directory {}",
+            source_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn is_safe_tar_member_path(raw_entry: &str) -> bool {
+    let trimmed = raw_entry.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return false;
+    }
+    let rel = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    if rel.is_empty() || rel == "." {
+        return true;
+    }
+    !Path::new(rel).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    })
+}
+
+pub async fn validate_tar_entries_safe(tar_path: &Path) -> Result<()> {
+    let list_out = Command::new("tar")
+        .arg("-tf")
+        .arg(tar_path)
+        .output()
+        .await
+        .context("failed running tar -tf to inspect archive entries")?;
+    if !list_out.status.success() {
+        return Err(anyhow!(
+            "tar -tf failed on {}: {}",
+            tar_path.display(),
+            String::from_utf8_lossy(&list_out.stderr)
+        ));
+    }
+    for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+        if !line.trim().is_empty() && !is_safe_tar_member_path(line) {
+            return Err(anyhow!(
+                "refusing tar extraction: unsafe member path '{line}'"
+            ));
+        }
+    }
+
+    let verbose_out = Command::new("tar")
+        .arg("-tvf")
+        .arg(tar_path)
+        .output()
+        .await
+        .context("failed running tar -tvf to inspect archive member types")?;
+    if !verbose_out.status.success() {
+        return Err(anyhow!(
+            "tar -tvf failed on {}: {}",
+            tar_path.display(),
+            String::from_utf8_lossy(&verbose_out.stderr)
+        ));
+    }
+    for line in String::from_utf8_lossy(&verbose_out.stdout).lines() {
+        let trimmed = line.trim_start();
+        if let Some(kind_ch) = trimmed.chars().next()
+            && !matches!(kind_ch, '-' | 'd')
+        {
+            return Err(anyhow!(
+                "refusing tar extraction: non-regular entry '{trimmed}' in archive"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+pub async fn unpack_tar_to_directory(
+    tar_path: &Path,
+    dest_dir: &Path,
+    expected_total_bytes: u64,
+) -> Result<()> {
+    validate_tar_entries_safe(tar_path).await?;
+    let parent = dest_dir
+        .parent()
+        .ok_or_else(|| anyhow!("invalid destination directory {}", dest_dir.display()))?;
+    tokio::fs::create_dir_all(parent).await?;
+
+    let tmp_dir = parent.join(format!(
+        ".{}.extract-{}",
+        dest_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model"),
+        Uuid::new_v4()
+    ));
+    tokio::fs::create_dir_all(&tmp_dir).await?;
+
+    let extract_res = async {
+        let status = Command::new("tar")
+            .arg("--no-same-owner")
+            .arg("-xf")
+            .arg(tar_path)
+            .arg("-C")
+            .arg(&tmp_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .status()
+            .await
+            .context("failed spawning tar -xf for directory model")?;
+        if !status.success() {
+            return Err(anyhow!(
+                "tar -xf exited with {status} while unpacking {}",
+                tar_path.display()
+            ));
+        }
+        tokio::fs::write(
+            tmp_dir.join(".ngpu_manifest_bytes"),
+            expected_total_bytes.to_string().as_bytes(),
+        )
+        .await?;
+        if dest_dir.exists() {
+            let _ = tokio::fs::remove_dir_all(dest_dir).await;
+        }
+        tokio::fs::rename(&tmp_dir, dest_dir).await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    if extract_res.is_err() {
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+    extract_res
+}
+
+fn build_overflow_http_client() -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(120));
+    if let Ok(ca_path) =
+        std::env::var("TUNNEL_CA_BUNDLE").or_else(|_| std::env::var("AWS_CA_BUNDLE"))
+        && let Ok(pem_bytes) = std::fs::read(&ca_path)
+    {
+        for cert_der in CertificateDer::pem_slice_iter(&pem_bytes).flatten() {
+            if let Ok(cert) = reqwest::Certificate::from_der(cert_der.as_ref()) {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+    }
+    Ok(builder.build()?)
+}
+
+pub async fn fetch_overflow_shard_bytes(
+    http: &reqwest::Client,
+    local_overflow_dir: Option<&Path>,
+    bucket: &str,
+    safe_shard: &str,
+    overflow_fetch: Option<&OverflowFetchConfig>,
+) -> Result<Bytes> {
+    if let Some(dir) = local_overflow_dir
+        && let Ok(bytes) = tokio::fs::read(dir.join(safe_shard)).await
+    {
+        return Ok(Bytes::from(bytes));
+    }
+
+    if let Some(cfg) = overflow_fetch
+        && let Some(ref gw_url) = cfg.gateway_control_url
+        && !gw_url.trim().is_empty()
+    {
+        let url = format!(
+            "{}/internal/s3-overflow/{bucket}/{safe_shard}",
+            gw_url.trim().trim_end_matches('/')
+        );
+        let mut req = http.get(&url);
+        if let Some(ref tok) = cfg.cluster_token
+            && !tok.trim().is_empty()
+        {
+            req = req.header("x-cluster-token", tok.trim());
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("failed fetching remote overflow shard {url}"))?
+            .error_for_status()
+            .with_context(|| format!("gateway rejected overflow shard fetch {url}"))?;
+        return Ok(resp.bytes().await?);
+    }
+
+    Err(anyhow!(
+        "overflow shard '{safe_shard}' not found locally and no gateway overflow endpoint configured"
+    ))
 }
 
 pub fn parse_s3_uri(uri: &str) -> Result<(String, String)> {
@@ -79,130 +300,149 @@ pub async fn seed_file_to_s3_with_credentials(
 
     let _ = client.create_bucket().bucket(&bucket).send().await;
 
-    let total_bytes = tokio::fs::metadata(local_path)
+    let input_meta = tokio::fs::metadata(local_path)
         .await
-        .with_context(|| format!("missing local model file {}", local_path.display()))?
-        .len();
+        .with_context(|| format!("missing local model path {}", local_path.display()))?;
+    let (upload_source_path, temp_tar_cleanup, archive_format) = if input_meta.is_dir() {
+        let tmp_tar = std::env::temp_dir().join(format!("ngpu-seed-dir-{}.tar", Uuid::new_v4()));
+        pack_directory_to_tar(local_path, &tmp_tar).await?;
+        (tmp_tar.clone(), Some(tmp_tar), Some("tar".to_string()))
+    } else {
+        (local_path.to_path_buf(), None, None)
+    };
 
-    let manifest_key = manifest_key_for(&key);
-    if let Ok(existing_obj) = client
-        .get_object()
-        .bucket(&bucket)
-        .key(&manifest_key)
-        .send()
-        .await
-        && let Ok(raw) = existing_obj.body.collect().await
-        && let Ok(m) = serde_json::from_slice::<ShardedWeightManifest>(&raw.into_bytes())
-        && m.total_bytes == total_bytes
-    {
+    let seed_res = async {
+        let total_bytes = tokio::fs::metadata(&upload_source_path).await?.len();
+
+        let manifest_key = manifest_key_for(&key);
+        if let Ok(existing_obj) = client
+            .get_object()
+            .bucket(&bucket)
+            .key(&manifest_key)
+            .send()
+            .await
+            && let Ok(raw) = existing_obj.body.collect().await
+            && let Ok(m) = serde_json::from_slice::<ShardedWeightManifest>(&raw.into_bytes())
+            && m.total_bytes == total_bytes
+            && m.archive_format == archive_format
+        {
+            info!(
+                s3_uri = %s3_uri,
+                total_bytes = total_bytes,
+                s3_shards = m.s3_shard_count,
+                total_shards = m.shard_count,
+                "sharded model weights already present in S3"
+            );
+            return Ok(());
+        }
+
+        let shard_count = total_bytes.div_ceil(SHARD_SIZE_BYTES);
+        let s3_shard_count = if is_local_emu {
+            shard_count.min(LOCAL_EMULATOR_MAX_S3_SHARDS)
+        } else {
+            shard_count
+        };
+
+        let overflow_dir = if s3_shard_count < shard_count {
+            let dir = std::env::current_dir()?
+                .join(".data/s3-overflow")
+                .join(&bucket);
+            tokio::fs::create_dir_all(&dir).await?;
+            Some(dir)
+        } else {
+            None
+        };
+
         info!(
+            local = %local_path.display(),
             s3_uri = %s3_uri,
             total_bytes = total_bytes,
-            s3_shards = m.s3_shard_count,
-            total_shards = m.shard_count,
-            "sharded model weights already present in S3"
+            s3_shards = s3_shard_count,
+            overflow_shards = shard_count - s3_shard_count,
+            archive_format = ?archive_format,
+            concurrency = S3_CONCURRENCY,
+            "uploading sharded model weights"
         );
-        return Ok(());
-    }
 
-    let shard_count = total_bytes.div_ceil(SHARD_SIZE_BYTES);
-    let s3_shard_count = if is_local_emu {
-        shard_count.min(LOCAL_EMULATOR_MAX_S3_SHARDS)
-    } else {
-        shard_count
-    };
+        let path_buf = upload_source_path.clone();
+        let bucket_ref = &bucket;
+        let key_ref = &key;
+        let client_ref = &client;
+        let overflow_ref = overflow_dir.as_deref();
 
-    let overflow_dir = if s3_shard_count < shard_count {
-        let dir = std::env::current_dir()?
-            .join(".data/s3-overflow")
-            .join(&bucket);
-        tokio::fs::create_dir_all(&dir).await?;
-        Some(dir)
-    } else {
-        None
-    };
+        let results: Vec<Result<()>> = stream::iter(0..shard_count)
+            .map(|idx| {
+                let file_path = path_buf.clone();
+                async move {
+                    let offset = idx * SHARD_SIZE_BYTES;
+                    let len = (total_bytes - offset).min(SHARD_SIZE_BYTES) as usize;
+                    let mut f = tokio::fs::File::open(&file_path).await?;
+                    f.seek(SeekFrom::Start(offset)).await?;
+                    let mut buf = vec![0u8; len];
+                    f.read_exact(&mut buf).await?;
 
-    info!(
-        local = %local_path.display(),
-        s3_uri = %s3_uri,
-        total_bytes = total_bytes,
-        s3_shards = s3_shard_count,
-        overflow_shards = shard_count - s3_shard_count,
-        concurrency = S3_CONCURRENCY,
-        "uploading sharded model weights"
-    );
-
-    let path_buf = local_path.to_path_buf();
-    let bucket_ref = &bucket;
-    let key_ref = &key;
-    let client_ref = &client;
-    let overflow_ref = overflow_dir.as_deref();
-
-    let results: Vec<Result<()>> = stream::iter(0..shard_count)
-        .map(|idx| {
-            let file_path = path_buf.clone();
-            async move {
-                let offset = idx * SHARD_SIZE_BYTES;
-                let len = (total_bytes - offset).min(SHARD_SIZE_BYTES) as usize;
-                let mut f = tokio::fs::File::open(&file_path).await?;
-                f.seek(SeekFrom::Start(offset)).await?;
-                let mut buf = vec![0u8; len];
-                f.read_exact(&mut buf).await?;
-
-                let shard_key = shard_key_for(key_ref, idx);
-                if idx < s3_shard_count {
-                    client_ref
-                        .put_object()
-                        .bucket(bucket_ref)
-                        .key(&shard_key)
-                        .body(ByteStream::from(Bytes::from(buf)))
-                        .send()
-                        .await
-                        .map_err(|e| anyhow!("S3 PutObject failed on shard {idx}: {e:?}"))?;
-                } else if let Some(ov_dir) = overflow_ref {
-                    let safe_shard = shard_key.replace('/', "__");
-                    tokio::fs::write(ov_dir.join(safe_shard), &buf).await?;
+                    let shard_key = shard_key_for(key_ref, idx);
+                    if idx < s3_shard_count {
+                        client_ref
+                            .put_object()
+                            .bucket(bucket_ref)
+                            .key(&shard_key)
+                            .body(ByteStream::from(Bytes::from(buf)))
+                            .send()
+                            .await
+                            .map_err(|e| anyhow!("S3 PutObject failed on shard {idx}: {e:?}"))?;
+                    } else if let Some(ov_dir) = overflow_ref {
+                        let safe_shard = shard_key.replace('/', "__");
+                        tokio::fs::write(ov_dir.join(safe_shard), &buf).await?;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        })
-        .buffer_unordered(S3_CONCURRENCY)
-        .collect()
-        .await;
+            })
+            .buffer_unordered(S3_CONCURRENCY)
+            .collect()
+            .await;
 
-    for r in results {
-        r?;
+        for r in results {
+            r?;
+        }
+
+        let manifest = ShardedWeightManifest {
+            file_name: local_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.gguf")
+                .to_string(),
+            total_bytes,
+            shard_size_bytes: SHARD_SIZE_BYTES,
+            shard_count,
+            s3_shard_count,
+            overflow_dir: overflow_dir.map(|p| p.to_string_lossy().to_string()),
+            archive_format,
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        client
+            .put_object()
+            .bucket(&bucket)
+            .key(&manifest_key)
+            .body(ByteStream::from(Bytes::from(manifest_bytes)))
+            .send()
+            .await
+            .map_err(|e| anyhow!("S3 PutObject manifest failed: {e:?}"))?;
+
+        info!(
+            s3_uri = %s3_uri,
+            s3_shards = s3_shard_count,
+            total_shards = shard_count,
+            "successfully seeded model weights & manifest to S3"
+        );
+        Ok(())
     }
+    .await;
 
-    let manifest = ShardedWeightManifest {
-        file_name: local_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("model.gguf")
-            .to_string(),
-        total_bytes,
-        shard_size_bytes: SHARD_SIZE_BYTES,
-        shard_count,
-        s3_shard_count,
-        overflow_dir: overflow_dir.map(|p| p.to_string_lossy().to_string()),
-    };
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    client
-        .put_object()
-        .bucket(&bucket)
-        .key(&manifest_key)
-        .body(ByteStream::from(Bytes::from(manifest_bytes)))
-        .send()
-        .await
-        .map_err(|e| anyhow!("S3 PutObject manifest failed: {e:?}"))?;
-
-    info!(
-        s3_uri = %s3_uri,
-        s3_shards = s3_shard_count,
-        total_shards = shard_count,
-        "successfully seeded model weights & manifest to S3"
-    );
-    Ok(())
+    if let Some(tmp_tar) = temp_tar_cleanup {
+        let _ = tokio::fs::remove_file(tmp_tar).await;
+    }
+    seed_res
 }
 
 pub async fn ensure_weights_from_s3(
@@ -211,6 +451,25 @@ pub async fn ensure_weights_from_s3(
     region: String,
     runtime_s3_creds: Option<&ProviderRuntimeCredentials>,
     cache_dir: &Path,
+) -> Result<PathBuf> {
+    ensure_weights_from_s3_with_overflow(
+        s3_uri,
+        endpoint_url,
+        region,
+        runtime_s3_creds,
+        cache_dir,
+        None,
+    )
+    .await
+}
+
+pub async fn ensure_weights_from_s3_with_overflow(
+    s3_uri: &str,
+    endpoint_url: Option<String>,
+    region: String,
+    runtime_s3_creds: Option<&ProviderRuntimeCredentials>,
+    cache_dir: &Path,
+    overflow_fetch: Option<&OverflowFetchConfig>,
 ) -> Result<PathBuf> {
     let (bucket, key) = parse_s3_uri(s3_uri)?;
     let client = build_s3_client_with_credentials(
@@ -227,6 +486,7 @@ pub async fn ensure_weights_from_s3(
     let target_dir = cache_dir.join(&bucket);
     tokio::fs::create_dir_all(&target_dir).await?;
     let local_file = target_dir.join(&safe_key);
+    let unpacked_dir = target_dir.join(format!("{safe_key}.dir"));
 
     let manifest_key = manifest_key_for(&key);
     let manifest_obj = client
@@ -238,8 +498,22 @@ pub async fn ensure_weights_from_s3(
         .map_err(|e| anyhow!("S3 GetObject manifest failed for {s3_uri}: {e:?}"))?;
     let manifest_raw = manifest_obj.body.collect().await?.into_bytes();
     let manifest: ShardedWeightManifest = serde_json::from_slice(&manifest_raw)?;
+    let is_tar_dir = manifest.archive_format.as_deref() == Some("tar");
 
-    if let Ok(meta) = tokio::fs::metadata(&local_file).await
+    if is_tar_dir {
+        if let Ok(stamp) =
+            tokio::fs::read_to_string(unpacked_dir.join(".ngpu_manifest_bytes")).await
+            && stamp.trim().parse::<u64>().ok() == Some(manifest.total_bytes)
+        {
+            info!(
+                s3_uri = %s3_uri,
+                local = %unpacked_dir.display(),
+                bytes = manifest.total_bytes,
+                "verified unpacked directory manifest hit in worker weight cache"
+            );
+            return Ok(unpacked_dir);
+        }
+    } else if let Ok(meta) = tokio::fs::metadata(&local_file).await
         && meta.len() == manifest.total_bytes
     {
         info!(
@@ -256,6 +530,7 @@ pub async fn ensure_weights_from_s3(
         bytes = manifest.total_bytes,
         s3_shards = manifest.s3_shard_count,
         total_shards = manifest.shard_count,
+        archive_format = ?manifest.archive_format,
         concurrency = S3_CONCURRENCY,
         "streaming sharded model weights concurrently from S3"
     );
@@ -266,6 +541,8 @@ pub async fn ensure_weights_from_s3(
         prealloc.set_len(manifest.total_bytes).await?;
     }
 
+    let overflow_http = build_overflow_http_client()?;
+    let overflow_http_ref = &overflow_http;
     let bucket_ref = &bucket;
     let key_ref = &key;
     let client_ref = &client;
@@ -288,10 +565,15 @@ pub async fn ensure_weights_from_s3(
                     .map_err(|e| anyhow!("S3 GetObject failed for {shard_key}: {e:?}"))?;
                 obj.body.collect().await?.into_bytes()
             } else {
-                let dir = ov_ref
-                    .ok_or_else(|| anyhow!("manifest missing overflow_dir for shard {idx}"))?;
                 let safe_shard = shard_key.replace('/', "__");
-                Bytes::from(tokio::fs::read(dir.join(safe_shard)).await?)
+                fetch_overflow_shard_bytes(
+                    overflow_http_ref,
+                    ov_ref,
+                    bucket_ref,
+                    &safe_shard,
+                    overflow_fetch,
+                )
+                .await?
             };
 
             let mut f = tokio::fs::OpenOptions::new()
@@ -309,6 +591,19 @@ pub async fn ensure_weights_from_s3(
 
     for r in results {
         r?;
+    }
+
+    if is_tar_dir {
+        let unpack_res =
+            unpack_tar_to_directory(&tmp_file, &unpacked_dir, manifest.total_bytes).await;
+        let _ = tokio::fs::remove_file(&tmp_file).await;
+        unpack_res?;
+        info!(
+            local = %unpacked_dir.display(),
+            bytes = manifest.total_bytes,
+            "finished concurrent S3 directory stream & tar extraction"
+        );
+        return Ok(unpacked_dir);
     }
 
     tokio::fs::rename(&tmp_file, &local_file).await?;
@@ -382,5 +677,148 @@ mod tests {
         assert!(parse_s3_uri("https://example.com/model.gguf").is_err());
         assert!(parse_s3_uri("s3://bucket-only").is_err());
         assert!(parse_s3_uri("s3:///missing-bucket").is_err());
+    }
+
+    #[tokio::test]
+    async fn packs_and_unpacks_model_directory_tar_and_rejects_unsafe_tar_members() {
+        assert!(is_safe_tar_member_path("./config.json"));
+        assert!(is_safe_tar_member_path("weights/model-00001.safetensors"));
+        assert!(!is_safe_tar_member_path("../escape.txt"));
+        assert!(!is_safe_tar_member_path("./sub/../../escape.txt"));
+        assert!(!is_safe_tar_member_path("/etc/passwd"));
+
+        let tmp = std::env::temp_dir().join(format!("ngpu-tar-sync-test-{}", Uuid::new_v4()));
+        let src_dir = tmp.join("mlx-model-src");
+        tokio::fs::create_dir_all(src_dir.join("sub"))
+            .await
+            .unwrap();
+        tokio::fs::write(src_dir.join("config.json"), br#"{"model_type":"qwen3"}"#)
+            .await
+            .unwrap();
+        tokio::fs::write(src_dir.join("sub/weights.safetensors"), b"TENSOR_BYTES_42")
+            .await
+            .unwrap();
+
+        let tar_file = tmp.join("bundle.tar");
+        pack_directory_to_tar(&src_dir, &tar_file).await.unwrap();
+        let tar_len = tokio::fs::metadata(&tar_file).await.unwrap().len();
+        assert!(tar_len > 0);
+
+        let unpacked = tmp.join("unpacked.dir");
+        unpack_tar_to_directory(&tar_file, &unpacked, tar_len)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(unpacked.join("config.json"))
+                .await
+                .unwrap(),
+            r#"{"model_type":"qwen3"}"#
+        );
+        assert_eq!(
+            tokio::fs::read(unpacked.join("sub/weights.safetensors"))
+                .await
+                .unwrap(),
+            b"TENSOR_BYTES_42"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(unpacked.join(".ngpu_manifest_bytes"))
+                .await
+                .unwrap()
+                .trim(),
+            tar_len.to_string()
+        );
+
+        #[cfg(unix)]
+        {
+            let bad_src = tmp.join("bad-src");
+            tokio::fs::create_dir_all(&bad_src).await.unwrap();
+            std::os::unix::fs::symlink("/etc/hosts", bad_src.join("evil_link")).unwrap();
+            let bad_tar = tmp.join("bad.tar");
+            pack_directory_to_tar(&bad_src, &bad_tar).await.unwrap();
+            assert!(
+                unpack_tar_to_directory(&bad_tar, &tmp.join("bad-out"), 100)
+                    .await
+                    .is_err(),
+                "expected symlink entry inside tar archive to be rejected"
+            );
+        }
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn fetches_missing_local_overflow_shards_from_authenticated_gateway_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = tcp.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let has_auth = req
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("x-cluster-token: sec-tok-99"));
+
+                let resp = if !has_auth {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if first_line.starts_with(
+                    "GET /internal/s3-overflow/inference-weights/model.gguf.part.00016 ",
+                ) {
+                    let payload = "REMOTE_OVERFLOW_SHARD_DATA";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = tcp.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let absent_dir = std::env::temp_dir().join(format!("ngpu-absent-{}", Uuid::new_v4()));
+
+        // 1. Wrong token -> fails on 401
+        let unauth_err = fetch_overflow_shard_bytes(
+            &http,
+            Some(&absent_dir),
+            "inference-weights",
+            "model.gguf.part.00016",
+            Some(&OverflowFetchConfig {
+                gateway_control_url: Some(format!("http://{addr}")),
+                cluster_token: Some("wrong-tok".to_string()),
+            }),
+        )
+        .await;
+        assert!(unauth_err.is_err());
+
+        // 2. Valid token -> streams shard over HTTP
+        let ok_bytes = fetch_overflow_shard_bytes(
+            &http,
+            Some(&absent_dir),
+            "inference-weights",
+            "model.gguf.part.00016",
+            Some(&OverflowFetchConfig {
+                gateway_control_url: Some(format!("http://{addr}")),
+                cluster_token: Some("sec-tok-99".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_bytes.as_ref(), b"REMOTE_OVERFLOW_SHARD_DATA");
+
+        srv.abort();
     }
 }

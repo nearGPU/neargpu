@@ -419,9 +419,9 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 
 ## 3. Worker Sidecar CLI (`neargpu-node-agent`)
 
-1. **Seed local `.gguf` / `.safetensors` weights into S3 or Cloudflare R2 (concurrent 16 MiB shards + `.manifest.json`):**
+1. **Seed local `.gguf` / `.safetensors` files or MLX checkpoint directories into S3 or Cloudflare R2 (concurrent 16 MiB shards + `.manifest.json`):**
    ```bash
-   neargpu-node-agent seed-s3 <local_model_file> s3://<bucket>/<key>
+   neargpu-node-agent seed-s3 <local_model_file_or_dir> s3://<bucket>/<key>
    ```
 2. **One-shot adaptation job executor (`imatrix-quantize` or `finetune`):**
    ```bash
@@ -477,21 +477,23 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 
 ### Worker Sidecar & Local Reconciler (`crates/node-agent`, `crates/local-reconciler`)
 
-| Variable                | Default                                                     | Description                                                                                                                                                          |
-| :---------------------- | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `WORKER_BOOTSTRAP_JSON` | _(required in daemon mode)_                                 | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`.                                                                                    |
-| `WORKER_CACHE_DIR`      | `.data/worker-cache`                                        | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`.                                                                                      |
-| `LLAMA_SERVER_BIN`      | `/opt/homebrew/bin/llama-server` or `llama-server`          | Path to the `llama.cpp` server binary.                                                                                                                               |
-| `LLAMA_IMATRIX_BIN`     | `/opt/homebrew/bin/llama-imatrix` or `/app/llama-imatrix`   | Path to `llama-imatrix` used by `neargpu-node-agent run-job` (`imatrix-quantize`).                                                                                   |
-| `LLAMA_QUANTIZE_BIN`    | `/opt/homebrew/bin/llama-quantize` or `/app/llama-quantize` | Path to `llama-quantize` used by `neargpu-node-agent run-job` (`imatrix-quantize`).                                                                                  |
-| `LLAMA_FINETUNE_BIN`    | `/opt/homebrew/bin/llama-finetune` or `/app/llama-finetune` | Path to `llama-finetune` used by `neargpu-node-agent run-job` (`finetune`).                                                                                          |
-| `MISTRALRS_BIN`         | `mistralrs`                                                 | Path to the `mistral.rs` binary when `engine = "mistral-rs"`.                                                                                                        |
-| `MLX_DISTRIBUTED_BIN`   | unset                                                       | Path to the program that splits an `engine = "mlx"` model across a gang. When unset, `mlx` models run in `llama-server`, and rank 0 of a gang loads the whole model. |
-| `NODE_AGENT_BIN`        | `./target/debug/neargpu-node-agent`                         | Node agent binary used by the reconciler, `ngpu node join` and `ngpu models push`.                                                                                   |
-| `GATEWAY_CONTROL_URL`   | `http://127.0.0.1:8080`                                     | Gateway URL that `neargpu-node-agent standby` dials (same as `--gateway-url`).                                                                                       |
-| `NODE_ID`               | `standby-<random>`                                          | Node id reported by `neargpu-node-agent standby` (same as `--node-id`).                                                                                              |
-| `NODE_VRAM_MB`          | `32768`                                                     | GPU memory in MiB advertised by `neargpu-node-agent standby` (same as `--vram-mb`).                                                                                  |
-| `NODE_PEER_ADDR`        | unset                                                       | Thunderbolt Bridge or LAN peer IP advertised by `neargpu-node-agent standby` for `gang://` collectives (same as `--peer-addr`).                                      |
-| `NODE_RDMA_DEVICE`      | unset                                                       | Thunderbolt 5 RDMA interface name (for example, `rdma_en2`) advertised by `neargpu-node-agent standby` (same as `--rdma-device`).                                    |
-| `STANDBY_CONNECT_ONCE`  | unset                                                       | Set to `"1"` to exit instead of reconnecting when the standby tunnel closes (same as `--once`).                                                                      |
-| `NGPU_CONFIG_PATH`      | `~/.config/neargpu/config.json`                             | Credentials file read and written by the `ngpu` CLI.                                                                                                                 |
+| Variable                       | Default                                                     | Description                                                                                                                                    |
+| :----------------------------- | :---------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------- |
+| `WORKER_BOOTSTRAP_JSON`        | _(required in daemon mode)_                                 | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`.                                                              |
+| `WORKER_CACHE_DIR`             | `.data/worker-cache`                                        | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`.                                                                |
+| `LLAMA_SERVER_BIN`             | `/opt/homebrew/bin/llama-server` or `llama-server`          | Path to the `llama.cpp` server binary.                                                                                                         |
+| `LLAMA_IMATRIX_BIN`            | `/opt/homebrew/bin/llama-imatrix` or `/app/llama-imatrix`   | Path to `llama-imatrix` used by `neargpu-node-agent run-job` (`imatrix-quantize`).                                                             |
+| `LLAMA_QUANTIZE_BIN`           | `/opt/homebrew/bin/llama-quantize` or `/app/llama-quantize` | Path to `llama-quantize` used by `neargpu-node-agent run-job` (`imatrix-quantize`).                                                            |
+| `LLAMA_FINETUNE_BIN`           | `/opt/homebrew/bin/llama-finetune` or `/app/llama-finetune` | Path to `llama-finetune` used by `neargpu-node-agent run-job` (`finetune`).                                                                    |
+| `MISTRALRS_BIN`                | `mistralrs`                                                 | Path to the `mistral.rs` binary when `engine = "mistral-rs"`.                                                                                  |
+| `MLX_DISTRIBUTED_BIN`          | unset                                                       | Optional custom program that splits an `engine = "mlx"` model across a gang. Overrides the built-in `mlx_lm` sharded Python driver.            |
+| `MLX_PYTHON_BIN`               | `python3`                                                   | Python interpreter probed for `mlx_lm` when `engine = "mlx"` loads an unpacked MLX checkpoint directory without `MLX_DISTRIBUTED_BIN`.         |
+| `MLX_ALLOW_UNSHARDED_FALLBACK` | unset                                                       | Set to `"1"` to bypass the Rank `0` single-node VRAM OOM guard when running an unsharded `llama-server` gang fallback in single-Mac emulation. |
+| `NODE_AGENT_BIN`               | `./target/debug/neargpu-node-agent`                         | Node agent binary used by the reconciler, `ngpu node join` and `ngpu models push`.                                                             |
+| `GATEWAY_CONTROL_URL`          | `http://127.0.0.1:8080`                                     | Gateway URL that `neargpu-node-agent standby` dials (same as `--gateway-url`).                                                                 |
+| `NODE_ID`                      | `standby-<random>`                                          | Node id reported by `neargpu-node-agent standby` (same as `--node-id`).                                                                        |
+| `NODE_VRAM_MB`                 | `32768`                                                     | GPU memory in MiB advertised by `neargpu-node-agent standby` (same as `--vram-mb`).                                                            |
+| `NODE_PEER_ADDR`               | unset                                                       | Thunderbolt Bridge or LAN peer IP advertised by `neargpu-node-agent standby` for `gang://` collectives (same as `--peer-addr`).                |
+| `NODE_RDMA_DEVICE`             | unset                                                       | Thunderbolt 5 RDMA interface name (for example, `rdma_en2`) advertised by `neargpu-node-agent standby` (same as `--rdma-device`).              |
+| `STANDBY_CONNECT_ONCE`         | unset                                                       | Set to `"1"` to exit instead of reconnecting when the standby tunnel closes (same as `--once`).                                                |
+| `NGPU_CONFIG_PATH`             | `~/.config/neargpu/config.json`                             | Credentials file read and written by the `ngpu` CLI.                                                                                           |

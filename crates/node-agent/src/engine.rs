@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use neargpu_protocol::{
     EngineKind, GangBootstrapConfig, GangPeerSpec, GangTransport, ModelEngineConfig,
-    SpeculativeDecodingMode,
+    SpeculativeDecodingMode, SpeculativeDraftSampling,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -32,6 +32,7 @@ pub trait EngineBackend: Send + Sync {
         &self,
         model_id: &str,
         weights_path: &Path,
+        vram_required_mb: u32,
         cfg: &ModelEngineConfig,
         draft_weights_path: Option<&Path>,
         lora_mounts: &[(PathBuf, f64)],
@@ -110,6 +111,14 @@ pub fn build_llama_server_args(
                     args.push("--spec-draft-n-min".into());
                     args.push(n_min.to_string().into());
                 }
+                if let Some(sampling) = spec.draft_sampling {
+                    let sampling_str = match sampling {
+                        SpeculativeDraftSampling::Greedy => "greedy",
+                        SpeculativeDraftSampling::Probabilistic => "probabilistic",
+                    };
+                    args.push("--spec-draft-sampling".into());
+                    args.push(sampling_str.into());
+                }
             }
             SpeculativeDecodingMode::DraftSimple
             | SpeculativeDecodingMode::DraftEagle3
@@ -134,6 +143,14 @@ pub fn build_llama_server_args(
                 if let Some(n_min) = spec.n_min {
                     args.push("--spec-draft-n-min".into());
                     args.push(n_min.to_string().into());
+                }
+                if let Some(sampling) = spec.draft_sampling {
+                    let sampling_str = match sampling {
+                        SpeculativeDraftSampling::Greedy => "greedy",
+                        SpeculativeDraftSampling::Probabilistic => "probabilistic",
+                    };
+                    args.push("--spec-draft-sampling".into());
+                    args.push(sampling_str.into());
                 }
             }
         }
@@ -238,6 +255,26 @@ fn ordered_gang_peers(gang: &GangBootstrapConfig) -> Vec<GangPeerSpec> {
     peers
 }
 
+/// Builds the standalone `N x N` RDMA interface matrix JSON consumed by Apple MLX's
+/// `MLX_IBV_DEVICES` environment variable (`null` on self-diagonal, interface name off-diagonal).
+pub fn build_mlx_ibv_devices_json(gang: &GangBootstrapConfig) -> Value {
+    let peers = ordered_gang_peers(gang);
+    let mut devices = Vec::with_capacity(peers.len());
+    for (row_idx, peer) in peers.iter().enumerate() {
+        let mut row = Vec::with_capacity(peers.len());
+        for col_idx in 0..peers.len() {
+            if row_idx == col_idx {
+                row.push(Value::Null);
+            } else {
+                let iface = peer.rdma_device.as_deref().unwrap_or("rdma_en0");
+                row.push(Value::String(iface.to_string()));
+            }
+        }
+        devices.push(Value::Array(row));
+    }
+    Value::Array(devices)
+}
+
 /// Builds an Apple MLX distributed hostfile JSON payload for either TCP `ring`
 /// (`["ip:port", ...]`) or macOS 26.2+ Thunderbolt 5 RDMA `jaccl` (`backend`, `coordinator`,
 /// `ips`, and `N x N` RDMA `devices` mesh matrix).
@@ -255,24 +292,11 @@ pub fn build_mlx_hostfile_json(gang: &GangBootstrapConfig) -> Value {
                 .iter()
                 .map(|p| Value::String(p.peer_addr.clone()))
                 .collect();
-            let mut devices = Vec::with_capacity(peers.len());
-            for (row_idx, peer) in peers.iter().enumerate() {
-                let mut row = Vec::with_capacity(peers.len());
-                for col_idx in 0..peers.len() {
-                    if row_idx == col_idx {
-                        row.push(Value::Null);
-                    } else {
-                        let iface = peer.rdma_device.as_deref().unwrap_or("rdma_en0");
-                        row.push(Value::String(iface.to_string()));
-                    }
-                }
-                devices.push(Value::Array(row));
-            }
             json!({
                 "backend": "jaccl",
                 "coordinator": gang.coordinator_addr,
                 "ips": ips,
-                "devices": devices,
+                "devices": build_mlx_ibv_devices_json(gang),
             })
         }
     }
@@ -288,8 +312,64 @@ pub async fn write_mlx_hostfile(cache_dir: &Path, gang: &GangBootstrapConfig) ->
     Ok(path)
 }
 
+pub async fn write_mlx_ibv_devices_file(
+    cache_dir: &Path,
+    gang: &GangBootstrapConfig,
+) -> Result<PathBuf> {
+    let gang_dir = cache_dir.join("gang");
+    tokio::fs::create_dir_all(&gang_dir).await?;
+    let safe_id = sanitize_filename_token(&gang.gang_id);
+    let path = gang_dir.join(format!("{safe_id}-mlx-ibv-devices-rank-{}.json", gang.rank));
+    let payload = serde_json::to_vec_pretty(&build_mlx_ibv_devices_json(gang))?;
+    tokio::fs::write(&path, payload).await?;
+    Ok(path)
+}
+
+fn apply_mlx_distributed_env(
+    cmd: &mut Command,
+    gang: &GangBootstrapConfig,
+    hostfile_path: &Path,
+    ibv_devices_path: Option<&Path>,
+) {
+    let backend_str = match gang.transport {
+        GangTransport::Jaccl => "jaccl",
+        GangTransport::Ring => "ring",
+    };
+    cmd.env("MLX_HOSTFILE", hostfile_path)
+        .env("MLX_RANK", gang.rank.to_string())
+        .env("MLX_WORLD_SIZE", gang.world_size.to_string())
+        .env("MLX_DISTRIBUTED_BACKEND", backend_str)
+        .env("JACCL_COORDINATOR", &gang.coordinator_addr)
+        .env("MLX_JACCL_COORDINATOR", &gang.coordinator_addr);
+    if let Some(ibv_path) = ibv_devices_path {
+        cmd.env("MLX_IBV_DEVICES", ibv_path);
+    }
+}
+
+pub fn validate_unsharded_gang_vram_safety(
+    vram_required_mb: u32,
+    gang: &GangBootstrapConfig,
+    allow_unsharded_override: bool,
+) -> Result<()> {
+    if allow_unsharded_override {
+        return Ok(());
+    }
+    if let Some(rank0) = gang.peers.iter().find(|p| p.rank == 0)
+        && rank0.vram_mb > 0
+        && vram_required_mb > rank0.vram_mb
+    {
+        return Err(anyhow!(
+            "gang model requires {vram_required_mb} MiB VRAM, which exceeds Rank 0 single-node capacity ({} MiB) without MLX_DISTRIBUTED_BIN or an mlx_lm sharding runtime",
+            rank0.vram_mb
+        ));
+    }
+    Ok(())
+}
+
 /// Builds a rank-specific `RING_CONFIG` JSON object for multi-node `mistral.rs` (`mistralrs`)
 /// ring tensor/pipeline parallelism (`MISTRALRS_NO_NCCL=1`).
+/// Assigns each rank's ring data `port` at `collective_port + world_size` so Rank 0's ring `port`
+/// never collides with `master_port`.
 pub fn build_mistralrs_ring_config_json(gang: &GangBootstrapConfig) -> Result<Value> {
     let peers = ordered_gang_peers(gang);
     if peers.len() < 2 {
@@ -302,19 +382,19 @@ pub fn build_mistralrs_ring_config_json(gang: &GangBootstrapConfig) -> Result<Va
         .iter()
         .position(|p| p.rank == gang.rank)
         .ok_or_else(|| anyhow!("local rank {} missing from gang peers", gang.rank))?;
+    let right_idx = (my_idx + 1) % world;
     let master = &peers[0];
-    let me = &peers[my_idx];
-    let right = &peers[(my_idx + 1) % world];
-    let left = &peers[(my_idx + world - 1) % world];
+    let right = &peers[right_idx];
+    let ring_port = |idx: usize| -> u16 { peers[idx].collective_port.saturating_add(world as u16) };
 
     Ok(json!({
         "master_ip": master.peer_addr,
         "master_port": master.collective_port,
+        "port": ring_port(my_idx),
+        "right_ip": right.peer_addr,
+        "right_port": ring_port(right_idx),
         "rank": gang.rank,
         "world_size": gang.world_size,
-        "listen_addr": format!("{}:{}", me.peer_addr, me.collective_port),
-        "right_peer_addr": format!("{}:{}", right.peer_addr, right.collective_port),
-        "left_peer_addr": format!("{}:{}", left.peer_addr, left.collective_port),
     }))
 }
 
@@ -532,6 +612,7 @@ impl EngineBackend for LlamaServerBackend {
         &self,
         model_id: &str,
         weights_path: &Path,
+        _vram_required_mb: u32,
         cfg: &ModelEngineConfig,
         draft_weights_path: Option<&Path>,
         lora_mounts: &[(PathBuf, f64)],
@@ -660,6 +741,7 @@ impl EngineBackend for MistralRsBackend {
         &self,
         _model_id: &str,
         weights_path: &Path,
+        _vram_required_mb: u32,
         _cfg: &ModelEngineConfig,
         _draft_weights_path: Option<&Path>,
         _lora_mounts: &[(PathBuf, f64)],
@@ -715,10 +797,166 @@ impl EngineBackend for MistralRsBackend {
     }
 }
 
+const MLX_LM_SHARDED_DRIVER_PY: &str = r#"import argparse, json, os, socket, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import mlx.core as mx
+import mlx_lm
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--model", required=True)
+ap.add_argument("--alias", required=True)
+ap.add_argument("--host", default="127.0.0.1")
+ap.add_argument("--port", type=int, default=0)
+ap.add_argument("--headless-worker", action="store_true")
+ap.add_argument("--coord-host", default="127.0.0.1")
+ap.add_argument("--coord-port", type=int, default=0)
+args, _ = ap.parse_known_args()
+
+backend = os.environ.get("MLX_DISTRIBUTED_BACKEND", "any")
+group = mx.distributed.init(backend=backend)
+rank = group.rank()
+world = group.size()
+
+model, tokenizer = mlx_lm.load(args.model)
+if world > 1 and hasattr(model, "shard"):
+    model.shard(group)
+mx.eval(model.parameters())
+
+def render_prompt(messages):
+    if hasattr(tokenizer, "apply_chat_template"):
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    return "\n".join(f"{m.get('role','user')}: {m.get('content','')}" for m in messages) + "\nassistant:"
+
+if args.headless_worker or rank > 0:
+    while True:
+        try:
+            sock = socket.create_connection((args.coord_host, args.coord_port), timeout=5.0)
+            break
+        except OSError:
+            time.sleep(0.05)
+    f = sock.makefile("r", encoding="utf-8")
+    for line in f:
+        req = json.loads(line)
+        if req.get("cmd") == "stop":
+            break
+        for _ in mlx_lm.stream_generate(model, tokenizer, prompt=req["prompt"], max_tokens=req.get("max_tokens", 512)):
+            pass
+    sys.exit(0)
+
+followers = []
+if world > 1 and args.coord_port > 0:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", args.coord_port))
+    srv.listen(world)
+    while len(followers) < world - 1:
+        conn, _ = srv.accept()
+        followers.append(conn)
+
+gen_lock = threading.Lock()
+
+def broadcast_cmd(payload):
+    raw = (json.dumps(payload) + "\n").encode("utf-8")
+    for c in followers:
+        c.sendall(raw)
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a):
+        return
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path.startswith("/v1/models"):
+            body = json.dumps({"object": "list", "data": [{"id": args.alias, "object": "model"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_error(404)
+    def do_POST(self):
+        if not self.path.startswith("/v1/chat/completions"):
+            self.send_error(404)
+            return
+        n = int(self.headers.get("Content-Length", "0"))
+        req = json.loads(self.rfile.read(n) or b"{}")
+        prompt = render_prompt(req.get("messages", []))
+        max_tokens = int(req.get("max_tokens") or 512)
+        stream = bool(req.get("stream", False))
+        with gen_lock:
+            broadcast_cmd({"cmd": "gen", "prompt": prompt, "max_tokens": max_tokens})
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                p_toks = 0
+                c_toks = 0
+                for resp in mlx_lm.stream_generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens):
+                    p_toks = getattr(resp, "prompt_tokens", p_toks)
+                    c_toks = getattr(resp, "generation_tokens", c_toks + 1)
+                    chunk = {"id": "chatcmpl-mlx", "object": "chat.completion.chunk", "model": args.alias, "choices": [{"index": 0, "delta": {"content": resp.text}, "finish_reason": None}]}
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                usage_chunk = {"id": "chatcmpl-mlx", "object": "chat.completion.chunk", "model": args.alias, "choices": [], "usage": {"prompt_tokens": p_toks, "completion_tokens": c_toks, "total_tokens": p_toks + c_toks}}
+                self.wfile.write(f"data: {json.dumps(usage_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                self.wfile.flush()
+            else:
+                pieces = []
+                p_toks = 0
+                c_toks = 0
+                for resp in mlx_lm.stream_generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens):
+                    pieces.append(resp.text)
+                    p_toks = getattr(resp, "prompt_tokens", p_toks)
+                    c_toks = getattr(resp, "generation_tokens", c_toks + 1)
+                body = json.dumps({
+                    "id": "chatcmpl-mlx",
+                    "object": "chat.completion",
+                    "model": args.alias,
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(pieces)}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": p_toks, "completion_tokens": c_toks, "total_tokens": p_toks + c_toks}
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+"#;
+
+async fn probe_mlx_python_runtime(preferred_bin: Option<&Path>) -> Option<PathBuf> {
+    let candidate = preferred_bin
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("python3"));
+    let check = tokio::time::timeout(
+        Duration::from_secs(3),
+        Command::new(&candidate)
+            .arg("-c")
+            .arg("import mlx.core, mlx_lm")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
+    match check {
+        Ok(Ok(status)) if status.success() => Some(candidate),
+        _ => None,
+    }
+}
+
 /// Apple Silicon distributed `MLX` backend supporting macOS 26.2+ Thunderbolt 5 RDMA (`jaccl`)
 /// and Thunderbolt 3/4 / LAN / loopback TCP collectives (`ring`).
 pub struct MlxBackend {
     custom_runner_bin: Option<PathBuf>,
+    mlx_python_bin: Option<PathBuf>,
+    allow_unsharded_fallback: bool,
 }
 
 impl MlxBackend {
@@ -728,7 +966,18 @@ impl MlxBackend {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
-        Self { custom_runner_bin }
+        let mlx_python_bin = std::env::var("MLX_PYTHON_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let allow_unsharded_fallback =
+            std::env::var("MLX_ALLOW_UNSHARDED_FALLBACK").as_deref() == Ok("1");
+        Self {
+            custom_runner_bin,
+            mlx_python_bin,
+            allow_unsharded_fallback,
+        }
     }
 }
 
@@ -738,12 +987,24 @@ impl EngineBackend for MlxBackend {
         &self,
         model_id: &str,
         weights_path: &Path,
+        vram_required_mb: u32,
         cfg: &ModelEngineConfig,
         draft_weights_path: Option<&Path>,
         lora_mounts: &[(PathBuf, f64)],
         gang: Option<&GangBootstrapConfig>,
         cache_dir: &Path,
     ) -> Result<RunningEngine> {
+        let mut gang_files: Option<(PathBuf, Option<PathBuf>)> = None;
+        if let Some(g) = gang {
+            let hostfile_path = write_mlx_hostfile(cache_dir, g).await?;
+            let ibv_path = if g.transport == GangTransport::Jaccl {
+                Some(write_mlx_ibv_devices_file(cache_dir, g).await?)
+            } else {
+                None
+            };
+            gang_files = Some((hostfile_path, ibv_path));
+        }
+
         // 1. External MLX distributed runner (`MLX_DISTRIBUTED_BIN`) when configured
         if let Some(ref runner_bin) = self.custom_runner_bin {
             let mut cmd = Command::new(runner_bin);
@@ -759,17 +1020,8 @@ impl EngineBackend for MlxBackend {
                 cmd.arg(extra);
             }
 
-            if let Some(g) = gang {
-                let hostfile_path = write_mlx_hostfile(cache_dir, g).await?;
-                let backend_str = match g.transport {
-                    GangTransport::Jaccl => "jaccl",
-                    GangTransport::Ring => "ring",
-                };
-                cmd.env("MLX_HOSTFILE", &hostfile_path)
-                    .env("MLX_RANK", g.rank.to_string())
-                    .env("MLX_WORLD_SIZE", g.world_size.to_string())
-                    .env("MLX_DISTRIBUTED_BACKEND", backend_str)
-                    .env("JACCL_COORDINATOR", &g.coordinator_addr);
+            if let (Some(g), Some((hostfile_path, ibv_path))) = (gang, gang_files.as_ref()) {
+                apply_mlx_distributed_env(&mut cmd, g, hostfile_path, ibv_path.as_deref());
 
                 if g.rank > 0 {
                     cmd.arg("--headless-worker");
@@ -807,15 +1059,86 @@ impl EngineBackend for MlxBackend {
             });
         }
 
-        // 2. Built-in native Rust distributed collective execution (`gang-ring-worker` + Metal engine):
-        //    Materializes the real MLX `jaccl` / `ring` hostfile JSON and passes `MLX_*` / `JACCL_*`
-        //    env vars while executing a verified multi-rank TCP ring barrier across all peers.
-        if let Some(g) = gang {
-            let hostfile_path = write_mlx_hostfile(cache_dir, g).await?;
-            let backend_str = match g.transport {
-                GangTransport::Jaccl => "jaccl",
-                GangTransport::Ring => "ring",
-            };
+        // 2. Built-in `mlx_lm` sharded distributed driver when `weights_path` is an unpacked MLX
+        //    checkpoint directory and Python `mlx_lm` is available (`MLX_PYTHON_BIN` or `python3`).
+        if weights_path.is_dir()
+            && let Some(py_bin) = probe_mlx_python_runtime(self.mlx_python_bin.as_deref()).await
+        {
+            let driver_dir = cache_dir.join("gang");
+            tokio::fs::create_dir_all(&driver_dir).await?;
+            let driver_path = driver_dir.join("neargpu_mlx_sharded_driver.py");
+            tokio::fs::write(&driver_path, MLX_LM_SHARDED_DRIVER_PY.as_bytes()).await?;
+
+            let mut cmd = Command::new(&py_bin);
+            cmd.arg(&driver_path)
+                .arg("--model")
+                .arg(weights_path)
+                .arg("--alias")
+                .arg(model_id)
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true);
+
+            for extra in &cfg.extra_args {
+                cmd.arg(extra);
+            }
+
+            if let (Some(g), Some((hostfile_path, ibv_path))) = (gang, gang_files.as_ref()) {
+                apply_mlx_distributed_env(&mut cmd, g, hostfile_path, ibv_path.as_deref());
+                let peers = ordered_gang_peers(g);
+                let coord_host = &peers[0].peer_addr;
+                let coord_port = peers[0].collective_port.saturating_add(100);
+                cmd.arg("--coord-host")
+                    .arg(coord_host)
+                    .arg("--coord-port")
+                    .arg(coord_port.to_string());
+
+                if g.rank > 0 {
+                    cmd.arg("--headless-worker");
+                    let mut child = cmd
+                        .spawn()
+                        .with_context(|| format!("failed spawning {}", py_bin.display()))?;
+                    wait_for_process_alive(&mut child, Duration::from_millis(250)).await?;
+                    return Ok(RunningEngine {
+                        base_url: format!("gang-follower://rank-{}", g.rank),
+                        child,
+                        companion_child: None,
+                    });
+                }
+            }
+
+            let port = find_free_local_port()?;
+            cmd.arg("--host")
+                .arg("127.0.0.1")
+                .arg("--port")
+                .arg(port.to_string());
+            let mut child = cmd
+                .spawn()
+                .with_context(|| format!("failed spawning {}", py_bin.display()))?;
+            let base_url = format!("http://127.0.0.1:{port}");
+            wait_for_http_ready(
+                &format!("{base_url}/health"),
+                &mut child,
+                Duration::from_secs(120),
+            )
+            .await?;
+            return Ok(RunningEngine {
+                base_url,
+                child,
+                companion_child: None,
+            });
+        }
+
+        // 3. Built-in native Rust distributed collective execution (`gang-ring-worker` + Metal engine):
+        //    First enforce Rank 0 single-node VRAM safety so we never OOM-load an oversized checkpoint
+        //    onto Mac 0 when neither `MLX_DISTRIBUTED_BIN` nor `mlx_lm` sharding is available.
+        if let (Some(g), Some((hostfile_path, ibv_path))) = (gang, gang_files.as_ref()) {
+            validate_unsharded_gang_vram_safety(
+                vram_required_mb,
+                g,
+                self.allow_unsharded_fallback,
+            )?;
+
             let safe_id = sanitize_filename_token(&g.gang_id);
             let gang_dir = cache_dir.join("gang");
             let ready_file = gang_dir.join(format!("{safe_id}-ready-rank-{}.marker", g.rank));
@@ -833,14 +1156,10 @@ impl EngineBackend for MlxBackend {
             ring_cmd
                 .arg("gang-ring-worker")
                 .arg(&spec_path)
-                .env("MLX_HOSTFILE", &hostfile_path)
-                .env("MLX_RANK", g.rank.to_string())
-                .env("MLX_WORLD_SIZE", g.world_size.to_string())
-                .env("MLX_DISTRIBUTED_BACKEND", backend_str)
-                .env("JACCL_COORDINATOR", &g.coordinator_addr)
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .kill_on_drop(true);
+            apply_mlx_distributed_env(&mut ring_cmd, g, hostfile_path, ibv_path.as_deref());
 
             let mut ring_child = ring_cmd
                 .spawn()
@@ -1001,6 +1320,52 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--spec-draft-n-max", "16"]));
         assert!(args.windows(2).any(|w| w == ["--spec-draft-n-min", "4"]));
         assert!(!args.iter().any(|a| a == "--jinja"));
+
+        let dflash_cfg = ModelEngineConfig {
+            context_length: 65536,
+            tool_call_grammar: true,
+            cache_reuse_tokens: 256,
+            speculative_decoding: Some(SpeculativeDecodingConfig {
+                mode: SpeculativeDecodingMode::DraftDflash2,
+                n_min: None,
+                n_max: Some(7),
+                n_match: None,
+                draft_model_s3_uri: Some("s3://inference-weights/dflash2.gguf".to_string()),
+                draft_sampling: Some(SpeculativeDraftSampling::Probabilistic),
+            }),
+            extra_args: vec![],
+        };
+        let dflash_args = to_strings(
+            build_llama_server_args(
+                "muse-30b",
+                Path::new("/cache/muse-30b.gguf"),
+                18082,
+                &dflash_cfg,
+                Some(Path::new("/cache/dflash2.gguf")),
+                &[],
+            )
+            .unwrap(),
+        );
+        assert!(
+            dflash_args
+                .windows(2)
+                .any(|w| w == ["--spec-type", "draft-dflash2"])
+        );
+        assert!(
+            dflash_args
+                .windows(2)
+                .any(|w| w == ["--spec-draft-model", "/cache/dflash2.gguf"])
+        );
+        assert!(
+            dflash_args
+                .windows(2)
+                .any(|w| w == ["--spec-draft-n-max", "7"])
+        );
+        assert!(
+            dflash_args
+                .windows(2)
+                .any(|w| w == ["--spec-draft-sampling", "probabilistic"])
+        );
     }
 
     #[test]
@@ -1101,11 +1466,26 @@ mod tests {
         let ring_json = build_mistralrs_ring_config_json(&gang).unwrap();
         assert_eq!(ring_json["master_ip"], "169.254.10.1");
         assert_eq!(ring_json["master_port"], 35000);
+        assert_eq!(ring_json["port"], 35004);
+        assert_eq!(ring_json["right_ip"], "169.254.10.3");
+        assert_eq!(ring_json["right_port"], 35005);
         assert_eq!(ring_json["rank"], 1);
         assert_eq!(ring_json["world_size"], 3);
-        assert_eq!(ring_json["listen_addr"], "169.254.10.2:35001");
-        assert_eq!(ring_json["right_peer_addr"], "169.254.10.3:35002");
-        assert_eq!(ring_json["left_peer_addr"], "169.254.10.1:35000");
+
+        let mut rank0_gang = gang.clone();
+        rank0_gang.rank = 0;
+        let rank0_json = build_mistralrs_ring_config_json(&rank0_gang).unwrap();
+        assert_ne!(rank0_json["port"], rank0_json["master_port"]);
+        assert_eq!(rank0_json["port"], 35003);
+        assert_eq!(rank0_json["right_ip"], "169.254.10.2");
+        assert_eq!(rank0_json["right_port"], 35004);
+
+        let mut rank2_gang = gang.clone();
+        rank2_gang.rank = 2;
+        let rank2_json = build_mistralrs_ring_config_json(&rank2_gang).unwrap();
+        assert_eq!(rank2_json["port"], 35005);
+        assert_eq!(rank2_json["right_ip"], "169.254.10.1");
+        assert_eq!(rank2_json["right_port"], 35003);
 
         let tmp_dir =
             std::env::temp_dir().join(format!("ngpu-mistral-ring-test-{}", uuid::Uuid::new_v4()));
@@ -1139,6 +1519,7 @@ mod tests {
             .start(
                 "qwen-mistral",
                 Path::new("/tmp/fake.gguf"),
+                8192,
                 &cfg,
                 None,
                 &[],
@@ -1199,7 +1580,7 @@ mod tests {
         let env_dump = tmp_dir.join("mlx_env.txt");
         let mock_bin = tmp_dir.join("mock-mlx-runner.sh");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$MLX_HOSTFILE\" \"$MLX_RANK\" \"$MLX_WORLD_SIZE\" \"$MLX_DISTRIBUTED_BACKEND\" \"$JACCL_COORDINATOR\" \"$*\" > \"{}\"\nsleep 30\n",
+            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$MLX_HOSTFILE\" \"$MLX_RANK\" \"$MLX_WORLD_SIZE\" \"$MLX_DISTRIBUTED_BACKEND\" \"$JACCL_COORDINATOR\" \"$MLX_JACCL_COORDINATOR\" \"$MLX_IBV_DEVICES\" \"$*\" > \"{}\"\nsleep 30\n",
             env_dump.display()
         );
         tokio::fs::write(&mock_bin, script.as_bytes())
@@ -1212,6 +1593,8 @@ mod tests {
 
         let backend = MlxBackend {
             custom_runner_bin: Some(mock_bin),
+            mlx_python_bin: None,
+            allow_unsharded_fallback: false,
         };
         let cfg = ModelEngineConfig {
             context_length: 32768,
@@ -1225,6 +1608,7 @@ mod tests {
             .start(
                 "qwen-mlx-72b",
                 Path::new("/tmp/qwen-mlx"),
+                65536,
                 &cfg,
                 None,
                 &[],
@@ -1241,13 +1625,146 @@ mod tests {
         assert_eq!(lines[2], "2");
         assert_eq!(lines[3], "jaccl");
         assert_eq!(lines[4], "169.254.10.1:36100");
-        assert!(lines[5].contains("--headless-worker"));
+        assert_eq!(lines[5], "169.254.10.1:36100");
+        assert!(lines[7].contains("--headless-worker"));
 
         let hostfile_json: Value =
             serde_json::from_slice(&tokio::fs::read(lines[0]).await.unwrap()).unwrap();
         assert_eq!(hostfile_json["backend"], "jaccl");
         assert_eq!(hostfile_json["devices"][0][1], "rdma_en2");
         assert_eq!(hostfile_json["devices"][1][0], "rdma_en3");
+
+        let ibv_json: Value =
+            serde_json::from_slice(&tokio::fs::read(lines[6]).await.unwrap()).unwrap();
+        assert_eq!(ibv_json, json!([[null, "rdma_en2"], ["rdma_en3", null]]));
+
+        let _ = running.child.kill().await;
+        let _ = running.child.wait().await;
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn mlx_backend_enforces_rank0_oom_guard_and_invokes_builtin_mlx_python_driver_for_model_dirs()
+     {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let gang = GangBootstrapConfig {
+            gang_id: "wrk-gang-oom-and-py".to_string(),
+            world_size: 2,
+            rank: 1,
+            transport: GangTransport::Jaccl,
+            coordinator_addr: "169.254.10.1:37100".to_string(),
+            peers: vec![
+                GangPeerSpec {
+                    rank: 0,
+                    node_id: "mac-0".to_string(),
+                    peer_addr: "169.254.10.1".to_string(),
+                    collective_port: 37100,
+                    vram_mb: 32768,
+                    rdma_device: Some("rdma_en2".to_string()),
+                },
+                GangPeerSpec {
+                    rank: 1,
+                    node_id: "mac-1".to_string(),
+                    peer_addr: "169.254.10.2".to_string(),
+                    collective_port: 37101,
+                    vram_mb: 32768,
+                    rdma_device: Some("rdma_en3".to_string()),
+                },
+            ],
+        };
+
+        // 1. Oversized gang model (49152 MiB > Rank 0's 32768 MiB) without sharding runtime fails fast
+        assert!(validate_unsharded_gang_vram_safety(49152, &gang, false).is_err());
+        assert!(validate_unsharded_gang_vram_safety(49152, &gang, true).is_ok());
+        assert!(validate_unsharded_gang_vram_safety(24576, &gang, false).is_ok());
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ngpu-mlx-py-test-{}", uuid::Uuid::new_v4()));
+        let model_dir = tmp_dir.join("qwen-mlx-dir");
+        tokio::fs::create_dir_all(&model_dir).await.unwrap();
+        tokio::fs::write(model_dir.join("config.json"), b"{}")
+            .await
+            .unwrap();
+
+        let cfg = ModelEngineConfig {
+            context_length: 32768,
+            tool_call_grammar: true,
+            cache_reuse_tokens: 256,
+            speculative_decoding: None,
+            extra_args: vec![],
+        };
+
+        let unsharded_backend = MlxBackend {
+            custom_runner_bin: None,
+            mlx_python_bin: Some(tmp_dir.join("missing-python")),
+            allow_unsharded_fallback: false,
+        };
+        let oom_err = unsharded_backend
+            .start(
+                "qwen-oversized-gguf",
+                &tmp_dir.join("fake.gguf"),
+                49152,
+                &cfg,
+                None,
+                &[],
+                Some(&gang),
+                &tmp_dir,
+            )
+            .await
+            .err()
+            .expect("expected Rank 0 OOM guard to reject unsharded oversized gang model");
+        assert!(
+            oom_err
+                .to_string()
+                .contains("exceeds Rank 0 single-node capacity")
+        );
+
+        // 2. Unpacked MLX directory + available `mlx_lm` Python runtime launches built-in sharded driver
+        let py_dump = tmp_dir.join("py_driver_env.txt");
+        let mock_py = tmp_dir.join("mock-python3.sh");
+        let py_script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then exit 0; fi\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$MLX_JACCL_COORDINATOR\" \"$MLX_IBV_DEVICES\" \"$MLX_RANK\" \"$*\" > \"{}\"\nsleep 30\n",
+            py_dump.display()
+        );
+        tokio::fs::write(&mock_py, py_script.as_bytes())
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        tokio::fs::set_permissions(&mock_py, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let sharded_backend = MlxBackend {
+            custom_runner_bin: None,
+            mlx_python_bin: Some(mock_py),
+            allow_unsharded_fallback: false,
+        };
+        let mut running = sharded_backend
+            .start(
+                "qwen-mlx-sharded",
+                &model_dir,
+                49152,
+                &cfg,
+                None,
+                &[],
+                Some(&gang),
+                &tmp_dir,
+            )
+            .await
+            .unwrap();
+        assert_eq!(running.base_url, "gang-follower://rank-1");
+
+        let dumped = tokio::fs::read_to_string(&py_dump).await.unwrap();
+        let lines: Vec<&str> = dumped.lines().collect();
+        assert_eq!(lines[0], "169.254.10.1:37100");
+        assert!(Path::new(lines[1]).exists());
+        assert_eq!(lines[2], "1");
+        assert!(lines[3].contains("neargpu_mlx_sharded_driver.py"));
+        assert!(lines[3].contains("--coord-host 169.254.10.1"));
+        assert!(lines[3].contains("--coord-port 37200"));
+        assert!(lines[3].contains("--headless-worker"));
 
         let _ = running.child.kill().await;
         let _ = running.child.wait().await;
