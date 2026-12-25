@@ -148,11 +148,15 @@ if (import.meta.main) {
 
   const { db, pglite, kind } = createDatabase({ databaseUrl });
   await bootstrapSchema(db, pglite);
+  const seedLocalDefaults = process.env.SEED_LOCAL_DEFAULTS !== "0";
   const auth = createAuth(db, {
     baseURL: process.env.BETTER_AUTH_URL ?? `http://127.0.0.1:${port}`,
+    // The seeded operator's password is in this file, so a closed sign-up would
+    // protect nothing here. Local tools and benchmark runs create accounts freely.
+    allowSignUp: seedLocalDefaults || undefined,
   });
 
-  if (process.env.SEED_LOCAL_DEFAULTS !== "0") {
+  if (seedLocalDefaults) {
     await seedDefaultLocalCatalog(db, auth, {
       awsEmulatorEndpoint: process.env.AWS_ENDPOINT_URL ?? "https://127.0.0.1:9297",
       defaultS3Uri:

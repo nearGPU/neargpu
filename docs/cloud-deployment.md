@@ -172,6 +172,20 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
      --sign-up
    ```
 
+   Do this right after deploying: the first account closes sign-up behind it. If the answer is `Sign-up is closed` and you never signed up, someone else was first: start again with an empty database.
+
+   Every account can change providers, models and deployments and use every model. To add a teammate, set `ALLOW_SIGN_UP=1` on the Control Plane, let them sign up, and remove it again.
+
+   <!-- prettier-ignore -->
+   > [!IMPORTANT]
+   > Earlier versions let anyone sign up, and those accounts keep working. After updating, look at the accounts in the database:
+   >
+   > ```sql
+   > SELECT id, email, created_at FROM "user" ORDER BY created_at;
+   > ```
+   >
+   > Delete the ones you don't know, and those of old benchmark runs (`bench-…@local.inference`): their password can be worked out from the run ID in `scorecard.md`. Deleting a user deletes their sessions and API keys too, and keeps the usage history.
+
 2. **Register Standby & Cloud GPU Providers** (`POST /api/v1/providers` encrypts `credentials` at rest with AES-256-GCM):
 
    ```bash

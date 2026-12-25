@@ -149,7 +149,7 @@ You can manage providers, model uploads, fallback deployments, API keys, and sec
 
 ### Authenticate and manage keys or models
 
-Log in against your local Control Plane (`~/.config/neargpu/config.json` is written with `0600` permissions; set `NGPU_CONFIG_PATH` to use another file) and inspect live fleet or token telemetry. Sign up with any email except `operator@local.inference`: local seeding already creates that account, so `--sign-up` with it fails with `User already exists`.
+Log in against your local Control Plane (`~/.config/neargpu/config.json` is written with `0600` permissions; set `NGPU_CONFIG_PATH` to use another file) and inspect live fleet or token telemetry. Sign up with any email except `operator@local.inference`: local seeding already creates that account, so `--sign-up` with it fails with `User already exists`. Sign-up stays open while the Control Plane seeds its local defaults; with `SEED_LOCAL_DEFAULTS=0` the first account closes it.
 
 ```bash
 # Authenticate with email/password (or pass --device for browser device-code flow)
@@ -511,7 +511,7 @@ Everything above listens on localhost. These are the ways to let another machine
 These steps apply to every option:
 
 1. **Keep `GATEWAY_CLUSTER_TOKEN` set.** The `/internal/*` worker routes are served on the public listener as well.
-2. **Turn seeding off and revoke the dev key.** With seeding on, the Control Plane creates `operator@local.inference` with the password written in `apps/control-plane/src/server.ts` and seeds `ngpu_sk_local_dev_harness_key_0001` on first boot. Dev-key seeding checks the key hash before inserting, so revoking that key persists across restarts without creating duplicate rows, and setting `export SEED_LOCAL_DEFAULTS=0` in `.data/stack/env` disables local account and catalog seeding altogether:
+2. **Turn seeding off and revoke the dev key.** With seeding on, the Control Plane creates `operator@local.inference` with the password written in `apps/control-plane/src/server.ts` and seeds `ngpu_sk_local_dev_harness_key_0001` on first boot. Dev-key seeding checks the key hash before inserting, so revoking that key persists across restarts without creating duplicate rows, and setting `export SEED_LOCAL_DEFAULTS=0` in `.data/stack/env` disables local account and catalog seeding altogether and closes sign-up:
 
    ```bash
    export NGPU_CONFIG_PATH=$(mktemp -d)/operator.json
@@ -608,6 +608,7 @@ Clients then use `http://<this-mac>:8080/v1` with their key (see [`docs/harnesse
 - **`aws/aws-emulator` container restarted and TLS fails:** Restarting the container without `.data/aws-emulator` volume persistence regenerates `ca.pem` and `emulator_credentials`. Always start via `bun run emulator:up` so `.data/aws-emulator/9297/` stays mounted in the workspace.
 - **Replacing the default model locally:** Seed your new `.gguf` and update `qwen-coder` in place with `bun run ngpu models update qwen-coder --file <path.gguf> --s3-uri s3://inference-weights/<file>.gguf --s3-endpoint-url https://127.0.0.1:9297` (or set `DEFAULT_MODEL_S3_URI` before starting `control-plane` on a fresh database).
 - **`ngpu login --sign-up` fails with `User already exists`:** the email is `operator@local.inference`, which local seeding creates. Sign up with another email.
+- **`ngpu login --sign-up` fails with `Sign-up is closed`:** the Control Plane runs with `SEED_LOCAL_DEFAULTS=0` and has an account already. Sign in with that one, or start the Control Plane with `ALLOW_SIGN_UP=1` for as long as you sign up.
 - **`sfw cargo build` fails with `SSL certificate problem: unable to get local issuer certificate`:** cargo does not trust the firewall's certificate for `index.crates.io`. Run the build as `sfw sh -c 'CARGO_HTTP_CAINFO="$SSL_CERT_FILE" exec cargo build --workspace'`, which keeps the dependency checks on.
 - **Another machine cannot reach the Gateway on `:8080`:** it listens on `127.0.0.1` unless `GATEWAY_PUBLIC_ADDR` says otherwise. Follow [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan).
 - **`fx` stops with `base_url uses https, or http only for localhost, 127.0.0.1, or [::1]`:** the address is plain HTTP to another machine. Use one of the other options in [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan).

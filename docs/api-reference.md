@@ -46,6 +46,8 @@ curl -i -X POST http://127.0.0.1:3001/api/auth/sign-up/email \
 
 Use the `token` field from the JSON response (or the `set-auth-token` response header) as `Authorization: Bearer <SESSION_TOKEN>` for catalog mutations.
 
+Only the first account can sign up. After that the answer is `403` with the code `SIGN_UP_CLOSED`, because every account is an operator with full access to the catalog and the models. Set `ALLOW_SIGN_UP=1` while a teammate signs up. A local server that seeds its defaults keeps sign-up open.
+
 **Sign in an existing operator:**
 
 ```bash
@@ -456,6 +458,7 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 | `BETTER_AUTH_URL`          | `http://127.0.0.1:3001` (or request origin)                 | Canonical public URL of the Control Plane.                                                                                                         |
 | `PROVIDER_CREDENTIALS_KEY` | Falls back to `BETTER_AUTH_SECRET`                          | Secret used to derive the WebCrypto AES-256-GCM key encrypting provider/S3 credentials.                                                            |
 | `INTERNAL_CONTROL_SECRET`  | `dev-internal-gateway-secret`                               | Shared secret verifying Gateway → Control Plane `/internal/*` requests.                                                                            |
+| `ALLOW_SIGN_UP`            | unset                                                       | Set to `"1"` to let anyone sign up. Otherwise only the first account can, except on a server that seeds the local defaults.                        |
 | `AUTO_BOOTSTRAP_SCHEMA`    | unset                                                       | Set to `"1"` on Vercel Fluid Compute or Cloudflare Workers to run idempotent DDL migrations on startup.                                            |
 | `SEED_LOCAL_DEFAULTS`      | enabled (`"0"` in container)                                | Set to `"0"` to skip seeding the local catalog, operator account, and bootstrap dev key (preserves existing key revocation state across restarts). |
 | `BOOTSTRAP_DEV_API_KEY`    | `ngpu_sk_local_dev_harness_key_0001`                        | Deterministic local harness key seeded when `SEED_LOCAL_DEFAULTS != "0"`.                                                                          |

@@ -9,6 +9,7 @@ export interface ControlPlaneWorkerEnv {
   INTERNAL_CONTROL_SECRET: string;
   PROVIDER_CREDENTIALS_KEY?: string;
   AUTO_BOOTSTRAP_SCHEMA?: string;
+  ALLOW_SIGN_UP?: string;
 }
 
 interface CachedLocalStore {
@@ -53,6 +54,7 @@ export default {
     const auth = createAuth(db, {
       baseURL,
       secret: env.BETTER_AUTH_SECRET,
+      allowSignUp: env.ALLOW_SIGN_UP === "1",
     });
     const app = createControlPlaneApp({
       db,
