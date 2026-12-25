@@ -208,13 +208,12 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
 
    The Gateway listens on `127.0.0.1:8080` by default, so start it with `GATEWAY_PUBLIC_ADDR=0.0.0.0:8080` before another machine can join or send requests (see [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan) first). Set `--vram-mb` to the GPU memory that `llama-server --list-devices` reports on the joining Mac, minus some headroom: Metal exposes less than the installed memory (`53084 MiB` on a 64 GB M4 Max). Without the flag the node advertises `32768`.
 
-   **If you pushed the model to the local emulator, copy the file to the second Mac.** The emulator holds only the first 256 MiB of a model. The rest stays in `.data/s3-overflow/` on the Mac that pushed it, so another Mac cannot download it. A worker that already has the full file skips the download, but it still reads the model's manifest from S3 on every start. It therefore needs the emulator's certificate and credentials, and port `9297` forwarded next to the Gateway's:
+   **If you pushed the model to the local emulator, the second Mac streams overflow shards from the Gateway automatically.** The emulator holds only the first 256 MiB of a model in RAM and spills remaining shards into `.data/s3-overflow/` on the Gateway Mac. When a remote worker misses a local overflow shard, it fetches that shard automatically from `GET /internal/s3-overflow/{bucket}/{shard_file}` using `x-cluster-token`, so you do not need to copy multi-gigabyte `.gguf` files or MLX folders across machines. Copy only the worker binary and the emulator's certificate and credentials, and forward port `9297` alongside `8080`:
 
    ```bash
-   # On the second Mac, in an empty folder: copy the worker, the credentials and the model
+   # On the second Mac, in an empty folder: copy the worker binary and emulator credentials
    ssh <user>@<gateway-mac> 'cd <repo> && tar cf - target/release/neargpu-node-agent \
-     .data/aws-emulator/9297/ca.pem .data/aws-emulator/9297/emulator_credentials \
-     .data/worker-cache/<bucket>/<model>.gguf' | tar xf -
+     .data/aws-emulator/9297/ca.pem .data/aws-emulator/9297/emulator_credentials' | tar xf -
 
    # Forward the Gateway and the emulator, and leave this running
    ssh -N -L 8080:127.0.0.1:8080 -L 9297:127.0.0.1:9297 <user>@<gateway-mac>
@@ -224,7 +223,7 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
      --gateway-url http://127.0.0.1:8080 --node-id <name> --vram-mb <MiB>
    ```
 
-   If the model's `extraArgs` name a draft model, copy that file to the same relative path too. With a real S3 or R2 bucket, the second Mac downloads the model itself, but not a draft model named that way.
+   Draft models uploaded via `--spec-draft-file` and `--spec-draft-s3-uri` (including `draft-dflash2`) stream automatically the same way. Only files referenced directly by raw filesystem path inside `--extra-arg` need to exist on the worker's disk.
 
    A provider without an endpoint URL wakes any idle standby Mac, and prefers the one whose node id equals the provider id. To choose the Mac per session, give each one its own provider and deployment, and ask for `<model>@<provider>` ([how to pick one](./harnesses.md#option-a-interactive-model-picker-modelidproviderid)).
 
@@ -238,9 +237,9 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
 
 <!-- prettier-ignore -->
 > [!IMPORTANT]
-> **You supply the program that splits the model.** nearGPU reserves the Macs, connects them, and starts and stops them as one worker, but this repository has no program that loads part of a model on each Mac. Until `MLX_DISTRIBUTED_BIN` names one, a gang still answers requests, but Mac 0 loads the whole model in `llama-server` and the other Macs only hold a connection. The Gateway checks the gang's combined memory, so it accepts a model that Mac 0 cannot load. [Supply the MLX runner](#supply-the-mlx-runner) lists what the program has to do. If the model fits on one Mac, join each Mac as its own standby node instead, so that two requests can run on two GPUs.
+> **Install `mlx-lm` (or set `MLX_DISTRIBUTED_BIN`) on every Mac to shard `--engine mlx` models.** When you push an MLX checkpoint directory (`ngpu models push --engine mlx --file <mlx-dir>`) and `python3` (or `MLX_PYTHON_BIN`) has `mlx_lm` installed on each Mac, `neargpu-node-agent` unpacks the directory and runs a built-in `mlx_lm` sharded distributed driver across the gang automatically. You can also set `MLX_DISTRIBUTED_BIN` to run your own distributed program ([Supply the MLX runner](#supply-the-mlx-runner)). If neither is available and `--vram-mb` exceeds Mac 0's single-node memory, Rank `0`'s VRAM OOM guard refuses an unsharded load and lets the Gateway fail over to `--fallback-providers` instead of exhausting Mac 0's memory. If a model fits on a single Mac, join each Mac as its own standby node so two requests can run in parallel.
 
-1. Assign static link-local Thunderbolt Bridge addresses on each Mac (for example, `169.254.10.1` on Mac 0 and `169.254.10.2` on Mac 1), then register a `gang://` provider and an `--engine mlx` (or `--engine mistral-rs`) deployment:
+1. Assign static link-local Thunderbolt Bridge addresses on each Mac (for example, `169.254.10.1` on Mac 0 and `169.254.10.2` on Mac 1), then register a `gang://` provider and push an `--engine mlx` folder (or `--engine mistral-rs` checkpoint) deployment:
 
    ```bash
    bun run ngpu providers add \
@@ -252,9 +251,10 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
    bun run ngpu models push \
      --id qwen-72b-mlx \
      --engine mlx \
+     --file .data/models/Qwen2.5-72B-Instruct-MLX-4bit \
      --s3-uri s3://inference-weights/qwen-72b-mlx-4bit \
-     --vram-mb 98304 \
-     --skip-seed
+     --s3-endpoint-url https://127.0.0.1:9297 \
+     --vram-mb 98304
 
    bun run ngpu deployments create \
      --id dep-qwen-72b-gang \
@@ -290,25 +290,20 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
 
 #### Supply the MLX runner
 
-Set `MLX_DISTRIBUTED_BIN` to the runner's path on every Mac, in the shell that runs `ngpu node join`. When a request wakes the gang, the worker on each Mac starts the runner with `--model <weights file> --alias <model id>`, then the model's `extraArgs`, then:
+For unpacked MLX checkpoint directories (`ngpu models push --engine mlx --file <dir>`), `neargpu-node-agent` probes `MLX_PYTHON_BIN` (default `python3`) for `mlx.core` and `mlx_lm`. When present, it launches a built-in sharded driver that calls `mx.distributed.init()`, shards the model across all gang ranks, coordinates lockstep token generation over the local interconnect, and serves `/health`, `/v1/models`, and `/v1/chat/completions` on Mac 0.
+
+To override the built-in driver with your own binary or script, set `MLX_DISTRIBUTED_BIN` on every Mac in the shell that runs `ngpu node join`. When a request wakes the gang, the worker on each Mac starts `MLX_DISTRIBUTED_BIN` with `--model <weights path> --alias <model id>`, then the model's `extraArgs`, then:
 
 | Mac        | Last arguments                   |
 | :--------- | :------------------------------- |
 | Mac 0      | `--host 127.0.0.1 --port <port>` |
 | Other Macs | `--headless-worker`              |
 
-The worker also sets `MLX_RANK`, `MLX_WORLD_SIZE`, `MLX_DISTRIBUTED_BACKEND` (`ring` or `jaccl`), `MLX_HOSTFILE` and `JACCL_COORDINATOR`. The runner on Mac 0 must answer `GET /health` within `120` seconds. It then receives every request for the gang.
+For both the built-in driver and `MLX_DISTRIBUTED_BIN`, the worker exports `MLX_RANK`, `MLX_WORLD_SIZE`, `MLX_DISTRIBUTED_BACKEND` (`ring` or `jaccl`), `MLX_HOSTFILE`, `JACCL_COORDINATOR`, `MLX_JACCL_COORDINATOR`, and (when `jaccl` is negotiated) `MLX_IBV_DEVICES` pointing to a standalone `N x N` RDMA interface matrix JSON file. Mac 0 must answer `GET /health` within `120` seconds.
 
-`mlx_lm.server`, from the open-source `mlx-lm` package, serves `/health` and `/v1/chat/completions`, and splits the model types that `mlx-lm` can shard. It needs a wrapper to bridge these differences, and that combination has not been tested with nearGPU yet:
+Thunderbolt 5 RDMA has to be turned on once on each Mac: start up in Recovery, run `rdma_ctl enable` in Terminal, and restart. `ibv_devices` then lists the interface names to pass as `--rdma-device`.
 
-- **Arguments.** `mlx_lm.server` has no `--alias` or `--headless-worker` option.
-- **Model name.** Requests carry the `--alias` value as their model. `mlx_lm.server` treats a name it does not know as a model to load, so map that name to the local folder.
-- **Weights.** Workers download the one file that `--s3-uri` names, and an MLX model is a folder. Push the folder as a single archive and unpack it in the wrapper.
-- **RDMA.** MLX reads `MLX_JACCL_COORDINATOR` and `MLX_IBV_DEVICES`. Copy the first from `JACCL_COORDINATOR`, and write the `devices` array from `MLX_HOSTFILE` to a file for the second. TCP `ring` needs neither.
-
-RDMA also has to be turned on once on each Mac: start up in Recovery, run `rdma_ctl enable` in Terminal, and restart. `ibv_devices` then lists the names to pass as `--rdma-device`.
-
-`--engine mistral-rs` cannot form a gang yet. `mistral.rs` requires `port` and `right_port` in its ring file, and nearGPU does not write them.
+For `--engine mistral-rs`, the worker writes a rank-specific `RING_CONFIG` JSON file (`master_ip`, `master_port`, `port`, `right_ip`, `right_port`, `rank`, `world_size`, offsetting `port` by `world_size` so Mac 0's ring data port never collides with `master_port`) and sets `MISTRALRS_NO_NCCL=1`.
 
 ### Speculative decoding, LoRA mounting & `imatrix` adaptation (`ngpu adapt`)
 
@@ -318,7 +313,7 @@ Enable zero-draft N-gram speculative decoding (`ngram-mod`), attach S3-backed Lo
 > [!NOTE]
 > **On a Mac, use shorter drafts for coding agents.** The `16`/`48`/`12` values in the example below suit a model that repeats prompt text word for word. Agents that number the lines they read, such as OpenCode, rarely give it 12 matching tokens in a row, and a Mac pays noticeably for each long draft it rejects. With Muse Glimmer 1.5 30B on an M4 Max, OpenCode-style edits ran at `0.94x` the normal speed with `16`/`48`/`12`, and at `1.34x` with `--spec-ngram-min 4 --spec-ngram-max 12 --spec-ngram-match 5`. Results vary by model, so measure yours. Alternate the two settings request by request, because a Mac slows down as it heats up.
 >
-> **If the model has its own draft model, use that instead.** Muse Glimmer 1.5 30B has a 1.9 GB DFlash-2 draft model. On the same Mac it ran OpenCode-style edits at `2.1x` the normal speed, and explanations and new code at `1.5x` to `1.7x`, where n-gram drafts barely help. With two requests at once, each ran at `2.0x` to `2.7x`. Adding n-gram drafts was slower than the draft model alone. The worker does not download a draft model for this mode, so put the file on the worker's disk and pass it in [`engineConfig.extraArgs`](./api-reference.md#get-apiv1models--post-apiv1models): `["--spec-type", "draft-dflash2", "-md", ".data/models/<draft>.gguf", "--spec-draft-n-max", "7", "--spec-draft-sampling", "probabilistic"]`. A relative path starts from the folder the worker runs in.
+> **If the model has its own draft model, use that instead.** Muse Glimmer 1.5 30B has a 1.9 GB DFlash-2 draft model. On the same Mac it ran OpenCode-style edits at `2.1x` the normal speed, and explanations and new code at `1.5x` to `1.7x`, where n-gram drafts barely help. With two requests at once, each ran at `2.0x` to `2.7x`. Adding n-gram drafts was slower than the draft model alone. Upload and attach a DFlash-2 draft model directly through S3 so every worker pulls it automatically: `--spec-type draft-dflash2 --spec-draft-file .data/models/<draft>.gguf --spec-draft-s3-uri s3://inference-weights/<draft>.gguf --spec-draft-max 7 --spec-draft-sampling probabilistic`.
 
 ```bash
 # 1. Register a model with zero-draft N-gram speculative decoding
@@ -462,16 +457,16 @@ Sizing and behavior to expect:
 
 - **`--vram-mb`:** use the weights file size plus a few GB for the context cache, and keep it at or below what the node advertises. `26000` suits a 19.2 GB file.
 - **Context:** `--context-length` sizes one pool that all request slots share (`llama.cpp` 1.2.0 opens four slots). One request can use the whole pool, and concurrent requests add up against it. Size it for your largest prompt plus whatever runs at the same time; a coding agent can send more than 25,000 tokens of instructions and tool definitions before the first user message.
-- **Changing a model:** models have no update or delete route. To change the context length or engine arguments, push a second model id with `--skip-seed` and the same `--s3-uri`, then create a deployment for it. A standby node serves one model at a time, so a request for the other model returns `503` until the idle timeout releases the node or you restart the node agent.
+- **Changing or removing a model:** update context length, speculative decoding, or extra engine flags in place with `bun run ngpu models update my-model --context-length 65536` (changes apply on the next worker wake after idle unload), or delete unused entries with `bun run ngpu deployments delete <deploymentId>` and `bun run ngpu models delete <modelId>`.
 - **Disk:** a pushed model is stored three times under `.data/`: your download in `models/`, the shards in `s3-overflow/`, and the reassembled file in `worker-cache/`. Delete the `models/` copy if you will not push it again.
-- **Reasoning models:** models that think before answering can spend hundreds of tokens on a one-line reply. Use streaming and a client timeout of several minutes: the Gateway waits at most 300 seconds for a worker's response headers, and a non-streaming request only gets them once the whole reply is ready, so a slower one returns `502`. A request can lower the effort with `"reasoning_effort": "low"` when the model's chat template supports levels. To change the default for every request, register the model through `POST /api/v1/models` with `"extraArgs": ["--reasoning-effort", "low"]` in `engineConfig`; `ngpu models push` has no flag for it.
+- **Reasoning models:** models that think before answering can spend hundreds of tokens on a one-line reply. Use streaming and a client timeout of several minutes: the Gateway waits at most 300 seconds for a worker's response headers, and a non-streaming request only gets them once the whole reply is ready, so a slower one returns `502`. A request can lower the effort with `"reasoning_effort": "low"` when the model's chat template supports levels. To set the default for every request, pass repeatable `--extra-arg` flags on `ngpu models push` or `ngpu models update` (for example, `bun run ngpu models update my-model --extra-arg --reasoning-effort --extra-arg low`).
 
 ### Expose the Gateway to your LAN
 
 Everything above listens on localhost. Before you bind the Gateway to the network, close the local-development defaults:
 
 1. **Keep `GATEWAY_CLUSTER_TOKEN` set.** The `/internal/*` worker routes are served on the public listener as well.
-2. **Turn seeding off and revoke the dev key.** With seeding on, the Control Plane creates `operator@local.inference` with the password written in `apps/control-plane/src/server.ts`, and on every start it inserts a new enabled `ngpu_sk_local_dev_harness_key_0001` row, so a revoked dev key works again after the next restart. Add `export SEED_LOCAL_DEFAULTS=0` to `.data/stack/env`, restart the Control Plane, and revoke the key from the seeded account:
+2. **Turn seeding off and revoke the dev key.** With seeding on, the Control Plane creates `operator@local.inference` with the password written in `apps/control-plane/src/server.ts` and seeds `ngpu_sk_local_dev_harness_key_0001` on first boot. Dev-key seeding checks the key hash before inserting, so revoking that key persists across restarts without creating duplicate rows, and setting `export SEED_LOCAL_DEFAULTS=0` in `.data/stack/env` disables local account and catalog seeding altogether:
 
    ```bash
    export NGPU_CONFIG_PATH=$(mktemp -d)/operator.json
@@ -512,7 +507,7 @@ The client then uses `http://127.0.0.1:8080/v1`, and the key and prompts travel 
 
 - **`seed-s3` fails with connection refused on `:9297`:** Ensure Docker is running and `bun run emulator:up` shows `neargpu-aws-emulator` healthy.
 - **`aws/aws-emulator` container restarted and TLS fails:** Restarting the container without `.data/aws-emulator` volume persistence regenerates `ca.pem` and `emulator_credentials`. Always start via `bun run emulator:up` so `.data/aws-emulator/9297/` stays mounted in the workspace.
-- **Replacing the default model locally:** Seed your new `.gguf` to `s3://inference-weights/<file>.gguf` and either set `DEFAULT_MODEL_S3_URI` before starting `control-plane` (with a fresh `.data/pglite` or `DATABASE_URL=memory://`) or register a new model and deployment via `POST /api/v1/models` and `POST /api/v1/deployments` (see [`docs/api-reference.md`](./api-reference.md)).
+- **Replacing the default model locally:** Seed your new `.gguf` and update `qwen-coder` in place with `bun run ngpu models update qwen-coder --file <path.gguf> --s3-uri s3://inference-weights/<file>.gguf --s3-endpoint-url https://127.0.0.1:9297` (or set `DEFAULT_MODEL_S3_URI` before starting `control-plane` on a fresh database).
 - **`ngpu login --sign-up` fails with `User already exists`:** the email is `operator@local.inference`, which local seeding creates. Sign up with another email.
 - **`sfw cargo build` fails with `SSL certificate problem: unable to get local issuer certificate`:** cargo does not trust the firewall's certificate for `index.crates.io`. Run the build as `sfw sh -c 'CARGO_HTTP_CAINFO="$SSL_CERT_FILE" exec cargo build --workspace'`, which keeps the dependency checks on.
 - **Another machine cannot reach the Gateway on `:8080`:** it listens on `127.0.0.1` unless `GATEWAY_PUBLIC_ADDR` says otherwise. Follow [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan).

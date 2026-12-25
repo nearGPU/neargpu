@@ -1048,4 +1048,240 @@ describe("@neargpu/cli (`ngpu`)", () => {
       await rm(tmp, { recursive: true, force: true });
     }
   });
+
+  test("pushes MLX model directories, updates models in place with draft-dflash2 and --extra-arg, and deletes deployments and models", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-mutations-"));
+    const configPath = join(tmp, "config.json");
+    const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+
+    try {
+      await bootstrapSchema(db, pglite);
+      const internalSecret = "internal-mutations-sec";
+      const auth = createAuth(db, {
+        baseURL: "http://cp.local",
+        secret: "test-secret-with-at-least-32-characters-long!!",
+      });
+      const app = createControlPlaneApp({
+        db,
+        auth,
+        internalSharedSecret: internalSecret,
+        credentialsEncryptionSecret: "test-provider-encryption-secret!!",
+      });
+
+      const fetchImpl: typeof fetch = (async (input, init) => {
+        if (input instanceof Request) return await app.fetch(input);
+        return await app.request(String(input), init);
+      }) as typeof fetch;
+
+      const spawned: SpawnCommandRequest[] = [];
+      const run = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const code = await runNgpuCli(args, {
+          fetchImpl,
+          configPath,
+          env: {},
+          stdout: (l) => out.push(l),
+          stderr: (l) => err.push(l),
+          spawnCommand: async (req) => {
+            spawned.push(req);
+            return 0;
+          },
+        });
+        return { code, out, err };
+      };
+
+      expect(
+        (
+          await run([
+            "login",
+            "--control-plane-url",
+            "http://cp.local",
+            "--gateway-url",
+            "http://gw.local",
+            "--email",
+            "mut@local.inference",
+            "--password",
+            "MutSecurePassword123!",
+            "--sign-up",
+          ])
+        ).code,
+      ).toBe(0);
+
+      expect(
+        (
+          await run([
+            "providers",
+            "add",
+            "--id",
+            "mac-standby",
+            "--name",
+            "Mac Standby Pool",
+            "--kind",
+            "remote-node",
+          ])
+        ).code,
+      ).toBe(0);
+
+      // 1. Push a multi-file MLX checkpoint folder (`--file <dir>/`) with repeatable `--extra-arg`
+      const dirPush = await run([
+        "models",
+        "push",
+        "--id",
+        "qwen-mlx-dir",
+        "--engine",
+        "mlx",
+        "--file",
+        "/models/Qwen3-30B-MLX-4bit/",
+        "--s3-uri",
+        "s3://inference-weights/Qwen3-30B-MLX-4bit",
+        "--vram-mb",
+        "24576",
+        "--extra-arg",
+        "--temp",
+        "--extra-arg",
+        "0.2",
+        "--node-agent-bin",
+        "/usr/local/bin/neargpu-node-agent",
+        "--json",
+      ]);
+      expect(dirPush.code).toBe(0);
+      expect(spawned[0]!.cmd).toEqual([
+        "/usr/local/bin/neargpu-node-agent",
+        "seed-s3",
+        "/models/Qwen3-30B-MLX-4bit/",
+        "s3://inference-weights/Qwen3-30B-MLX-4bit",
+      ]);
+
+      // 2. Push a GGUF model + deployment, then update contextLength, draft-dflash2, draftSampling, and extraArgs in place
+      expect(
+        (
+          await run([
+            "models",
+            "push",
+            "--id",
+            "qwen-coder",
+            "--s3-uri",
+            "s3://inference-weights/qwen-coder.gguf",
+            "--skip-seed",
+            "--context-length",
+            "32768",
+            "--json",
+          ])
+        ).code,
+      ).toBe(0);
+
+      expect(
+        (
+          await run([
+            "deployments",
+            "create",
+            "--id",
+            "dep-old",
+            "--model",
+            "qwen-coder",
+            "--provider",
+            "mac-standby",
+            "--json",
+          ])
+        ).code,
+      ).toBe(0);
+
+      const updateRes = await run([
+        "models",
+        "update",
+        "qwen-coder",
+        "--context-length",
+        "65536",
+        "--spec-type",
+        "draft-dflash2",
+        "--spec-draft-file",
+        "/models/dflash2.gguf",
+        "--spec-draft-s3-uri",
+        "s3://inference-weights/dflash2.gguf",
+        "--spec-draft-max",
+        "7",
+        "--spec-draft-sampling",
+        "probabilistic",
+        "--extra-arg",
+        "--reasoning-effort",
+        "--extra-arg",
+        "low",
+        "--node-agent-bin",
+        "/usr/local/bin/neargpu-node-agent",
+        "--json",
+      ]);
+      expect(updateRes.code).toBe(0);
+      expect(spawned[1]!.cmd).toEqual([
+        "/usr/local/bin/neargpu-node-agent",
+        "seed-s3",
+        "/models/dflash2.gguf",
+        "s3://inference-weights/dflash2.gguf",
+      ]);
+
+      const updatedPayload = JSON.parse(updateRes.out[0]!) as {
+        id: string;
+        model: {
+          displayName: string;
+          engineConfig: {
+            contextLength: number;
+            speculativeDecoding?: {
+              mode: string;
+              draftModelS3Uri?: string;
+              nMax?: number;
+              draftSampling?: string;
+            };
+            extraArgs?: string[];
+          };
+        };
+      };
+      expect(updatedPayload.id).toBe("qwen-coder");
+      expect(updatedPayload.model.engineConfig.contextLength).toBe(65536);
+      expect(updatedPayload.model.engineConfig.speculativeDecoding).toEqual({
+        mode: "draft-dflash2",
+        draftModelS3Uri: "s3://inference-weights/dflash2.gguf",
+        nMax: 7,
+        draftSampling: "probabilistic",
+      });
+      expect(updatedPayload.model.engineConfig.extraArgs).toEqual(["--reasoning-effort", "low"]);
+
+      // Clearing speculativeDecoding and extraArgs via --clear-spec and --clear-extra-args
+      const clearRes = await run([
+        "models",
+        "update",
+        "qwen-coder",
+        "--clear-spec",
+        "--clear-extra-args",
+        "--json",
+      ]);
+      expect(clearRes.code).toBe(0);
+      const clearedModel = JSON.parse(clearRes.out[0]!).model as {
+        engineConfig: Record<string, unknown>;
+      };
+      expect(clearedModel.engineConfig.speculativeDecoding).toBeUndefined();
+      expect(clearedModel.engineConfig.extraArgs).toBeUndefined();
+
+      // 3. Delete deployment `dep-old`, then delete models `qwen-coder` and `qwen-mlx-dir`
+      const delDep = await run(["deployments", "delete", "dep-old", "--json"]);
+      expect(delDep.code).toBe(0);
+      expect(JSON.parse(delDep.out[0]!)).toEqual({ id: "dep-old", deleted: true });
+
+      const afterDelDep = await run(["deployments", "list", "--json"]);
+      expect(JSON.parse(afterDelDep.out[0]!).deployments).toEqual([]);
+
+      const delModel1 = await run(["models", "delete", "qwen-coder", "--json"]);
+      expect(delModel1.code).toBe(0);
+      expect(JSON.parse(delModel1.out[0]!)).toEqual({ id: "qwen-coder", deleted: true });
+
+      const delModel2 = await run(["models", "delete", "qwen-mlx-dir"]);
+      expect(delModel2.code).toBe(0);
+      expect(delModel2.out[0]).toContain("Deleted model 'qwen-mlx-dir'");
+
+      const remainingModels = await run(["models", "list", "--json"]);
+      expect(JSON.parse(remainingModels.out[0]!).models).toEqual([]);
+    } finally {
+      await close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 });

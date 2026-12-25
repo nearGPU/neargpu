@@ -14,7 +14,7 @@
 
 ## 4. `ngpu` CLI Model/Deployment Mutations, `--extra-arg`, Directory Push & Updated Multi-Mac Guides
 
-- [ ] 4.1 Add `ngpu models update <id>`, `ngpu models delete <id>`, `ngpu deployments delete <id>`, repeatable `--extra-arg <arg>`, `--spec-type draft-dflash2`, `--spec-draft-sampling`, and directory `--file <dir>` uploads in `packages/cli/src/cli.ts`, add CLI unit tests in `packages/cli/src/cli.test.ts`, and update `docs/local-development.md`, `docs/cloud-deployment.md`, and `AGENTS.md` for in-place model updates, automatic multi-Mac overflow shard streaming, turnkey MLX folder sharding, `mistral.rs` gang readiness, and persistent dev-key revocation, verifying `bun run check` passes
+- [x] 4.1 Add `ngpu models update <id>`, `ngpu models delete <id>`, `ngpu deployments delete <id>`, repeatable `--extra-arg <arg>`, `--spec-type draft-dflash2`, `--spec-draft-sampling`, and directory `--file <dir>` uploads in `packages/cli/src/cli.ts`, add CLI unit tests in `packages/cli/src/cli.test.ts`, and update `docs/local-development.md`, `docs/cloud-deployment.md`, and `AGENTS.md` for in-place model updates, automatic multi-Mac overflow shard streaming, turnkey MLX folder sharding, `mistral.rs` gang readiness, and persistent dev-key revocation, verifying `bun run check` passes
 
 ## 5. Offline End-to-End Overflow Streaming, Directory Sync, Catalog Mutation & OOM-Guarded Failover Verification
 

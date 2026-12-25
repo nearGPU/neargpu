@@ -38,7 +38,7 @@ The worker loads weights only from S3-compatible storage. There is no way to poi
 [`docs/local-development.md`](./docs/local-development.md) has the procedures. Section 4 is the emulated-EC2 layout, and section 8 is one Mac as Gateway and worker, including how to expose it to a LAN. Facts that are easy to get wrong:
 
 - **Everything listens on localhost by default.** A second machine cannot join or send requests until the Gateway runs with `GATEWAY_PUBLIC_ADDR=0.0.0.0:8080`.
-- **Local seeding is not safe on a network.** Unless `SEED_LOCAL_DEFAULTS=0`, the Control Plane creates `operator@local.inference` with a password that is in the source, and on every start it inserts a fresh enabled copy of the dev key `ngpu_sk_local_dev_harness_key_0001`. Revoking that key does not survive a restart with seeding on.
+- **Local seeding is not safe on a network.** Unless `SEED_LOCAL_DEFAULTS=0`, the Control Plane creates `operator@local.inference` with a password that is in the source and seeds `ngpu_sk_local_dev_harness_key_0001` on first boot. Dev-key seeding is idempotent by SHA-256 hash so revoking that key survives restarts without duplicate rows, but set `SEED_LOCAL_DEFAULTS=0` and revoke the dev key before binding to a network.
 - **`ngpu login --sign-up` needs an email other than `operator@local.inference`,** because seeding already created that account.
 - **Generate secrets once and reuse them.** `INTERNAL_CONTROL_SECRET` must match between Control Plane and Gateway, and `GATEWAY_CLUSTER_TOKEN` between Gateway, workers and the CLI. Section 8 keeps them in `.data/stack/env`; load that file before starting any process.
 - **Run workers from the repository root.** The node agent finds the emulator's CA and credentials under `.data/aws-emulator/9297/` by relative path.
@@ -46,10 +46,11 @@ The worker loads weights only from S3-compatible storage. There is no way to poi
 - **A pushed model is stored three times under `.data/`** (`models/`, `s3-overflow/`, `worker-cache/`). Check free disk before pushing a large one.
 - **`.data/` is git-ignored and belongs to one checkout.** A second git worktree starts with no models, no database and no secrets.
 - **`--context-length` is one pool shared by all concurrent requests,** not a limit per request. Check `n_ctx_slot` in the worker log after a load, and size it for the largest prompt plus whatever runs alongside.
-- **Registered models cannot be edited or deleted through the API.** To change the context length or engine arguments, register a second model id with `--skip-seed` and the same `--s3-uri`, plus a deployment. A standby node serves one model at a time; the other model returns `503` until the node is idle.
-- **A gang (`gang://`) does not split a model on its own.** Without a runner in `MLX_DISTRIBUTED_BIN`, Mac 0 loads the whole model and the other Macs only hold a connection.
+- **Registered models can be updated or deleted in place.** Use `ngpu models update <id>` (`--context-length`, `--spec-type`, repeatable `--extra-arg`, `--clear-spec`, `--clear-extra-args`) and `ngpu deployments delete <id>` / `ngpu models delete <id>`. Model updates apply on the next worker wake after idle unload.
+- **Secondary Macs stream emulator overflow shards automatically.** Shards past 256 MiB in `.data/s3-overflow/` on the Gateway host are served over `GET /internal/s3-overflow/{bucket}/{shard_file}` (`x-cluster-token`), and directory `--file <dir>` pushes pack/unpack tar-backed manifests automatically.
+- **A gang (`gang://`) shards MLX folders via `mlx_lm` or `MLX_DISTRIBUTED_BIN`, and guards Rank `0` against OOM.** Unpacked MLX checkpoint directories use the built-in `mlx_lm` Python driver (`MLX_PYTHON_BIN` / `python3`) unless `MLX_DISTRIBUTED_BIN` overrides it. Without either sharding runtime, Rank `0` refuses unsharded models whose `--vram-mb` exceeds Rank `0`'s single-node `--vram-mb` (unless `MLX_ALLOW_UNSHARDED_FALLBACK=1`).
 - **The Gateway waits 300 seconds for a worker's response headers** (`crates/gateway/src/tunnel.rs`). A non-streaming request that takes longer returns `502`, so test long prompts with `"stream": true`.
-- **Speculative decoding** supports the n-gram modes, `draft-simple` and `draft-eagle3` (`SpeculativeDecodingMode` in `crates/protocol/src/lib.rs`). Pass other `llama-server` draft modes in `engineConfig.extraArgs`, with the draft model already on the worker's disk.
+- **Speculative decoding** supports the n-gram modes, `draft-simple`, `draft-eagle3`, and `draft-dflash2` with optional `--spec-draft-sampling greedy|probabilistic` (`SpeculativeDecodingMode` in `crates/protocol/src/lib.rs`). Pass any other `llama-server` flags via repeatable `--extra-arg`.
 
 ## Ask the user before you do these
 

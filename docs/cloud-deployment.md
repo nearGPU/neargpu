@@ -229,7 +229,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
    ```
 
    - **Standby Mac onboarding:** Run `bun run ngpu node join --gateway-url https://gw.example.com --cluster-token "<GATEWAY_CLUSTER_TOKEN>" --vram-mb 65536` on any secondary Mac to join `mac-pool` outbound over `wss://gw.example.com/internal/tunnel`.
-   - **Multi-Mac Thunderbolt gang pooling (`gang://`):** To pool unified memory across two or more Thunderbolt-cabled Macs for 70B+ `--engine mlx` or `mistral-rs` models, register `--kind remote-node --endpoint-url "gang://mac-0,mac-1?transport=auto"` and join each Mac with `--peer-addr 169.254.10.<n>` (plus `--rdma-device rdma_en2` on macOS 26.2+ Thunderbolt 5 RDMA hosts; Thunderbolt 3/4 hosts negotiate TCP `ring` automatically). Splitting the model takes [an MLX runner that you supply](./local-development.md#supply-the-mlx-runner); without one, Rank `0` loads the whole model. Collective traffic stays strictly on the local Thunderbolt cable while `/v1/*` streams traverse Rank `0`'s outbound `wss://` tunnel. If any member Mac sleeps or disconnects, the Gateway immediately fences surviving siblings back to `0 MB` and fails over to `runpod-prod`.
+   - **Multi-Mac Thunderbolt gang pooling (`gang://`):** To pool unified memory across two or more Thunderbolt-cabled Macs for 70B+ `--engine mlx` or `mistral-rs` models, register `--kind remote-node --endpoint-url "gang://mac-0,mac-1?transport=auto"`, push the MLX checkpoint directory (`ngpu models push --engine mlx --file <mlx-dir> ...`), and join each Mac with `--peer-addr 169.254.10.<n>` (plus `--rdma-device rdma_en2` on macOS 26.2+ Thunderbolt 5 RDMA hosts; Thunderbolt 3/4 hosts negotiate TCP `ring` automatically). Each Mac shards the unpacked MLX directory via the built-in `mlx_lm` driver (`MLX_PYTHON_BIN` / `python3`) or a custom [`MLX_DISTRIBUTED_BIN` runner](./local-development.md#supply-the-mlx-runner); if neither sharding runtime is available and `--vram-mb` exceeds Rank `0`'s single-Mac capacity, Rank `0`'s OOM guard fails over cleanly to `runpod-prod`. Collective traffic stays strictly on the local Thunderbolt cable while `/v1/*` streams traverse Rank `0`'s outbound `wss://` tunnel. If any member Mac sleeps or disconnects, the Gateway immediately fences surviving siblings back to `0 MB` and fails over to `runpod-prod`.
    - **Local-first burst & crash-safe leases:** Requests wake connected standby Macs or Thunderbolt gangs first; when local nodes are offline or all active workers reach `--max-concurrent`, the Gateway bursts onto `runpod-prod` up to `--max-replicas` and records cloud `worker_leases` in PostgreSQL so Gateway restarts never leak billed cloud GPUs.
 
 4. **Issue a Scoped `ngpu_sk_...` API Key for Your Harnesses:**
@@ -246,7 +246,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 
 Once baseline telemetry and `@neargpu/bench` scorecards are established, accelerate generation speed and adapt models to your codebase without sacrificing accuracy:
 
-1. **Zero-Draft (`ngram-mod`) or Draft-Model (`draft-simple` / `draft-eagle3`) Speculative Decoding:**
+1. **Zero-Draft (`ngram-mod`) or Draft-Model (`draft-simple` / `draft-eagle3` / `draft-dflash2`) Speculative Decoding:**
 
    ```bash
    # Zero extra VRAM: N-gram speculative decoding works well on repetitive code edits & diffs
@@ -261,7 +261,7 @@ Once baseline telemetry and `@neargpu/bench` scorecards are established, acceler
      --spec-ngram-match 12
    ```
 
-   _(For draft-model decoding, upload a smaller compatible draft `.gguf` and pass `--spec-type draft-simple --spec-draft-s3-uri s3://inference-weights/Qwen3-0.6B-Q8_0.gguf --spec-draft-max 16`.)_
+   _(For draft-model decoding, upload a smaller compatible draft `.gguf` and pass `--spec-type draft-dflash2 --spec-draft-file ./dflash2.gguf --spec-draft-s3-uri s3://inference-weights/dflash2.gguf --spec-draft-max 7 --spec-draft-sampling probabilistic`, or use `draft-simple` / `draft-eagle3`.)_
 
 2. **S3/R2-Backed LoRA Adapter Mounting (`--lora-scaled`):**
 

@@ -178,7 +178,7 @@ Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentia
 Lists (`GET`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), updates in place (`PATCH /api/v1/models/:id`), or deletes (`DELETE /api/v1/models/:id`, cascading associated deployments while preserving `usage_events`) an Open-Weights model backed by S3/R2 sharded weights.
 
 - `format`: `"gguf"` (default) or `"safetensors"`
-- `engine`: `"llama-server"` (default), `"mistral-rs"`, or `"mlx"` (runs `llama-server` unless the worker sets `MLX_DISTRIBUTED_BIN`)
+- `engine`: `"llama-server"` (default), `"mistral-rs"`, or `"mlx"` (uses `MLX_DISTRIBUTED_BIN` when set, the built-in `mlx_lm` sharded Python driver for unpacked MLX checkpoint directories, or OOM-guarded `llama-server` fallback)
 
 **`POST /api/v1/models` Request:**
 
@@ -432,7 +432,14 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
    neargpu-node-agent standby --gateway-url <url> --cluster-token <token> --node-id <id> --vram-mb <mb> [--peer-addr <ip>] [--rdma-device <iface>] [--once]
    ```
 4. **Worker daemon mode (invoked automatically inside GPU instances/containers):**
-   Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded base, speculative draft, and LoRA `.gguf` weights into `WORKER_CACHE_DIR`, starts `llama-server` or `mistralrs` on an ephemeral localhost port, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
+   Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded base, speculative draft, and LoRA weights (unpacking tar-backed MLX checkpoint directories and fetching missing local-emulator overflow shards from `/internal/s3-overflow`) into `WORKER_CACHE_DIR`, starts `llama-server`, `mistralrs`, or the distributed `MLX` runner, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
+
+### Operator CLI (`bun run ngpu`) Catalog & Speculative Flags
+
+- **`ngpu models push`**: Accepts `--id <id>`, `--s3-uri <s3://bucket/key>`, `--file <local_file_or_dir>` (or `--skip-seed`), `--engine <llama-server|mistral-rs|mlx>`, `--format <gguf|safetensors>`, `--vram-mb <mb>`, `--context-length <tokens>`, `--cache-reuse-tokens <tokens>`, repeatable `--extra-arg <arg>`, and speculative flags `--spec-type <ngram-mod|ngram-simple|ngram-cache|draft-simple|draft-eagle3|draft-dflash2>`, `--spec-ngram-min`, `--spec-ngram-max`, `--spec-ngram-match`, `--spec-draft-file`, `--spec-draft-s3-uri`, `--spec-draft-min`, `--spec-draft-max`, and `--spec-draft-sampling <greedy|probabilistic>`.
+- **`ngpu models update <modelId>`**: Updates an existing catalog model in place (`PATCH /api/v1/models/:id`), accepting any subset of `--name`, `--hf-repo`, `--file` + `--s3-uri`, `--engine`, `--format`, `--vram-mb`, `--context-length`, `--cache-reuse-tokens`, `--spec-type ...` (or `--clear-spec` to remove speculative decoding), and repeatable `--extra-arg <arg>` (or `--clear-extra-args` to clear extra engine arguments). Changes take effect on the next worker wake.
+- **`ngpu models delete <modelId>`**: Deletes a model (`DELETE /api/v1/models/:id`), cascading its deployments while preserving historical `usage_events`.
+- **`ngpu deployments delete <deploymentId>`**: Deletes a deployment (`DELETE /api/v1/deployments/:id`) while preserving historical `usage_events`.
 
 ---
 

@@ -101,12 +101,15 @@ function usageText(): string {
     "  ngpu providers list [--json]",
     "  ngpu providers add --id <id> --name <name> --kind <aws-ec2|akash|openstack|prime-intellect|runpod|remote-node> [options]",
     "  ngpu models list [--json]",
-    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--engine <llama-server|mistral-rs|mlx>] [--file <local.gguf> | --skip-seed] [--spec-type <mode>] [options]",
+    "  ngpu models push --id <id> --s3-uri <s3://bucket/key> [--engine <llama-server|mistral-rs|mlx>] [--file <path_or_dir> | --skip-seed] [--spec-type <mode>] [--extra-arg <arg>] [options]",
+    "  ngpu models update <modelId> [--context-length <n>] [--vram-mb <n>] [--spec-type <mode> | --clear-spec] [--extra-arg <arg> | --clear-extra-args] [options]",
+    "  ngpu models delete <modelId> [--json]",
     "  ngpu adapters list [--base-model <modelId>] [--json]",
     "  ngpu adapters push --id <id> --s3-uri <s3://bucket/key> [--base-model <modelId>] [--file <lora.gguf> | --skip-seed] [options]",
     "  ngpu adapters delete <adapterId> [--json]",
     "  ngpu deployments list [--json]",
     "  ngpu deployments create --id <id> --model <modelId> --provider <providerId> [--fallback-providers <id1,id2>] [--adapters <id[:scale],...>] [options]",
+    "  ngpu deployments delete <deploymentId> [--json]",
     "  ngpu adapt quantize --base-model <modelId> --dataset <uri_or_path> --output-s3-uri <s3://bucket/key> --target-quant <Q4_K_M> [options]",
     "  ngpu adapt finetune --base-model <modelId> --dataset <uri_or_path> --output-s3-uri <s3://bucket/key> [--epochs <n>] [options]",
     "  ngpu adapt jobs [--status <status>] [--base-model <modelId>] [--json]",
@@ -227,14 +230,78 @@ function requireToken(cfg: NgpuConfig): string {
   return cfg.token;
 }
 
+function extractExtraArgs(argv: string[]): { extraArgs: string[]; remainingArgv: string[] } {
+  const extraArgs: string[] = [];
+  const remainingArgv: string[] = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    if (token === "--") {
+      remainingArgv.push(...argv.slice(i));
+      break;
+    }
+    if (token === "--extra-arg") {
+      if (i + 1 >= argv.length) {
+        throw new Error("Expected argument value after --extra-arg");
+      }
+      extraArgs.push(argv[i + 1]!);
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("--extra-arg=")) {
+      extraArgs.push(token.slice("--extra-arg=".length));
+      continue;
+    }
+    remainingArgv.push(token);
+  }
+  return { extraArgs, remainingArgv };
+}
+
+function buildSpeculativeDecodingFromOpts(
+  opts: Record<string, string | boolean | undefined>,
+): Record<string, unknown> | undefined {
+  const specType = asString(opts["spec-type"]);
+  if (!specType) {
+    return undefined;
+  }
+  const nMin =
+    asInt(opts["spec-ngram-min"], "spec-ngram-min") ??
+    asInt(opts["spec-draft-min"], "spec-draft-min");
+  const nMax =
+    asInt(opts["spec-ngram-max"], "spec-ngram-max") ??
+    asInt(opts["spec-draft-max"], "spec-draft-max");
+  const nMatch = asInt(opts["spec-ngram-match"], "spec-ngram-match");
+  const draftModelS3Uri = asString(opts["spec-draft-s3-uri"]);
+  const draftSampling = asString(opts["spec-draft-sampling"]);
+  return {
+    mode: specType,
+    ...(nMin !== undefined ? { nMin } : {}),
+    ...(nMax !== undefined ? { nMax } : {}),
+    ...(nMatch !== undefined ? { nMatch } : {}),
+    ...(draftModelS3Uri ? { draftModelS3Uri } : {}),
+    ...(draftSampling ? { draftSampling } : {}),
+  };
+}
+
 export async function runNgpuCli(
   argv: string[],
   customDeps: Partial<CliDeps> = {},
 ): Promise<number> {
   const deps: CliDeps = { ...createDefaultDeps(), ...customDeps };
 
+  let extraArgs: string[] = [];
+  let filteredArgv = argv;
+  try {
+    const extracted = extractExtraArgs(argv);
+    extraArgs = extracted.extraArgs;
+    filteredArgv = extracted.remainingArgv;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    deps.stderr(`Error: ${msg}`);
+    return 1;
+  }
+
   const parsed = parseArgs({
-    args: argv,
+    args: filteredArgv,
     allowPositionals: true,
     strict: false,
     options: {
@@ -275,6 +342,7 @@ export async function runNgpuCli(
       engine: { type: "string" },
       "vram-mb": { type: "string" },
       "context-length": { type: "string" },
+      "cache-reuse-tokens": { type: "string" },
       "skip-seed": { type: "boolean" },
       "node-agent-bin": { type: "string" },
       "spec-type": { type: "string" },
@@ -285,6 +353,9 @@ export async function runNgpuCli(
       "spec-draft-file": { type: "string" },
       "spec-draft-max": { type: "string" },
       "spec-draft-min": { type: "string" },
+      "spec-draft-sampling": { type: "string" },
+      "clear-spec": { type: "boolean" },
+      "clear-extra-args": { type: "boolean" },
       // adapters & deployments
       "base-model": { type: "string" },
       "base-model-id": { type: "string" },
@@ -686,12 +757,12 @@ export async function runNgpuCli(
 
         if (!id || !s3Uri) {
           throw new Error(
-            "Usage: ngpu models push --id <modelId> --s3-uri <s3://bucket/key> [--file <local.gguf> | --skip-seed]",
+            "Usage: ngpu models push --id <modelId> --s3-uri <s3://bucket/key> [--file <path_or_dir> | --skip-seed]",
           );
         }
         if (!skipSeed && !localFile) {
           throw new Error(
-            "Provide `--file <path>` to upload weights into S3/R2, or pass `--skip-seed` if weights are already uploaded.",
+            "Provide `--file <path_or_dir>` to upload weights into S3/R2, or pass `--skip-seed` if weights are already uploaded.",
           );
         }
 
@@ -723,32 +794,16 @@ export async function runNgpuCli(
           }
         }
 
-        const displayName = asString(opts.name) ?? (localFile ? basename(localFile) : id);
+        const normalizedLocal = localFile ? localFile.replace(/\/+$/, "") : undefined;
+        const displayName =
+          asString(opts.name) ?? (normalizedLocal ? basename(normalizedLocal) || id : id);
         const hfRepo = asString(opts["hf-repo"]) ?? `local/${id}`;
         const engine = asString(opts.engine) ?? "llama-server";
         const format = asString(opts.format) ?? (engine === "mlx" ? "safetensors" : "gguf");
         const vramRequiredMb = asInt(opts["vram-mb"], "vram-mb") ?? 8192;
         const contextLength = asInt(opts["context-length"], "context-length") ?? 32768;
-
-        const specType = asString(opts["spec-type"]);
-        let speculativeDecoding: Record<string, unknown> | undefined;
-        if (specType) {
-          const nMin =
-            asInt(opts["spec-ngram-min"], "spec-ngram-min") ??
-            asInt(opts["spec-draft-min"], "spec-draft-min");
-          const nMax =
-            asInt(opts["spec-ngram-max"], "spec-ngram-max") ??
-            asInt(opts["spec-draft-max"], "spec-draft-max");
-          const nMatch = asInt(opts["spec-ngram-match"], "spec-ngram-match");
-          const draftModelS3Uri = asString(opts["spec-draft-s3-uri"]);
-          speculativeDecoding = {
-            mode: specType,
-            ...(nMin !== undefined ? { nMin } : {}),
-            ...(nMax !== undefined ? { nMax } : {}),
-            ...(nMatch !== undefined ? { nMatch } : {}),
-            ...(draftModelS3Uri ? { draftModelS3Uri } : {}),
-          };
-        }
+        const cacheReuseTokens = asInt(opts["cache-reuse-tokens"], "cache-reuse-tokens") ?? 256;
+        const speculativeDecoding = buildSpeculativeDecodingFromOpts(opts);
 
         const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/models`, {
           method: "POST",
@@ -767,8 +822,9 @@ export async function runNgpuCli(
             engineConfig: {
               contextLength,
               toolCallGrammar: true,
-              cacheReuseTokens: 256,
+              cacheReuseTokens,
               ...(speculativeDecoding ? { speculativeDecoding } : {}),
+              ...(extraArgs.length > 0 ? { extraArgs } : {}),
             },
           }),
         });
@@ -784,7 +840,149 @@ export async function runNgpuCli(
         return 0;
       }
 
-      throw new Error(`Unknown models subcommand '${action}'. Expected 'list' or 'push'.`);
+      if (action === "update") {
+        const token = requireToken(cfg);
+        const modelId = pos[2] ?? asString(opts.id);
+        if (!modelId) {
+          throw new Error("Usage: ngpu models update <modelId> [options]");
+        }
+
+        const localFile = asString(opts.file);
+        const s3Uri = asString(opts["s3-uri"]);
+        const draftFile = asString(opts["spec-draft-file"]);
+        const draftS3 = asString(opts["spec-draft-s3-uri"]);
+        const skipSeed = Boolean(opts["skip-seed"]);
+
+        if (!skipSeed && (localFile || draftFile)) {
+          const nodeAgentBin = asString(opts["node-agent-bin"]) ?? defaultNodeAgentBin(deps.env);
+          const seedEnv = buildS3SpawnEnv(deps.env, opts);
+          if (localFile) {
+            if (!s3Uri) {
+              throw new Error(
+                "Provide `--s3-uri <s3://bucket/key>` when uploading `--file` during `ngpu models update`.",
+              );
+            }
+            const exitCode = await deps.spawnCommand({
+              cmd: [nodeAgentBin, "seed-s3", localFile, s3Uri],
+              env: seedEnv,
+            });
+            if (exitCode !== 0) {
+              throw new Error(
+                `S3 weight upload (${nodeAgentBin} seed-s3) exited with code ${exitCode}`,
+              );
+            }
+          }
+          if (draftFile) {
+            if (!draftS3) {
+              throw new Error(
+                "Provide `--spec-draft-s3-uri <s3://bucket/key>` when uploading `--spec-draft-file`.",
+              );
+            }
+            const draftExit = await deps.spawnCommand({
+              cmd: [nodeAgentBin, "seed-s3", draftFile, draftS3],
+              env: seedEnv,
+            });
+            if (draftExit !== 0) {
+              throw new Error(
+                `Draft model S3 upload (${nodeAgentBin} seed-s3) exited with code ${draftExit}`,
+              );
+            }
+          }
+        }
+
+        const displayName = asString(opts.name);
+        const hfRepo = asString(opts["hf-repo"]);
+        const format = asString(opts.format);
+        const engine = asString(opts.engine);
+        const vramRequiredMb = asInt(opts["vram-mb"], "vram-mb");
+        const contextLength = asInt(opts["context-length"], "context-length");
+        const cacheReuseTokens = asInt(opts["cache-reuse-tokens"], "cache-reuse-tokens");
+        const clearSpec = Boolean(opts["clear-spec"]);
+        const clearExtraArgs = Boolean(opts["clear-extra-args"]);
+        const speculativeDecoding = buildSpeculativeDecodingFromOpts(opts);
+
+        const engineConfigPatch: Record<string, unknown> = {
+          ...(contextLength !== undefined ? { contextLength } : {}),
+          ...(cacheReuseTokens !== undefined ? { cacheReuseTokens } : {}),
+          ...(clearSpec
+            ? { speculativeDecoding: null }
+            : speculativeDecoding
+              ? { speculativeDecoding }
+              : {}),
+          ...(clearExtraArgs ? { extraArgs: null } : extraArgs.length > 0 ? { extraArgs } : {}),
+        };
+
+        const patchPayload: Record<string, unknown> = {
+          ...(displayName !== undefined ? { displayName } : {}),
+          ...(hfRepo !== undefined ? { hfRepo } : {}),
+          ...(s3Uri !== undefined ? { s3Uri } : {}),
+          ...(format !== undefined ? { format } : {}),
+          ...(engine !== undefined ? { engine } : {}),
+          ...(vramRequiredMb !== undefined ? { vramRequiredMb } : {}),
+          ...(Object.keys(engineConfigPatch).length > 0 ? { engineConfig: engineConfigPatch } : {}),
+        };
+
+        if (Object.keys(patchPayload).length === 0) {
+          throw new Error(
+            "Provide at least one field to update (for example, --context-length, --vram-mb, --spec-type, --clear-spec, --extra-arg, --clear-extra-args, --s3-uri, or --engine).",
+          );
+        }
+
+        const res = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/models/${encodeURIComponent(modelId)}`,
+          {
+            method: "PATCH",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify(patchPayload),
+          },
+        );
+        const body = await readJsonSafe(res);
+        if (!res.ok) {
+          throw new Error(
+            `PATCH /api/v1/models/${modelId} failed (${res.status}): ${JSON.stringify(body)}`,
+          );
+        }
+        if (emitJson) {
+          deps.stdout(JSON.stringify(body));
+        } else {
+          deps.stdout(`Updated model '${modelId}'.`);
+        }
+        return 0;
+      }
+
+      if (action === "delete") {
+        const token = requireToken(cfg);
+        const modelId = pos[2] ?? asString(opts.id);
+        if (!modelId) {
+          throw new Error("Usage: ngpu models delete <modelId>");
+        }
+        const res = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/models/${encodeURIComponent(modelId)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        const body = await readJsonSafe(res);
+        if (!res.ok) {
+          throw new Error(
+            `DELETE /api/v1/models/${modelId} failed (${res.status}): ${JSON.stringify(body)}`,
+          );
+        }
+        if (emitJson) {
+          deps.stdout(JSON.stringify(body));
+        } else {
+          deps.stdout(`Deleted model '${modelId}'.`);
+        }
+        return 0;
+      }
+
+      throw new Error(
+        `Unknown models subcommand '${action}'. Expected 'list', 'push', 'update', or 'delete'.`,
+      );
     }
 
     // ========================================================================
@@ -1004,7 +1202,36 @@ export async function runNgpuCli(
         return 0;
       }
 
-      throw new Error(`Unknown deployments subcommand '${action}'. Expected 'list' or 'create'.`);
+      if (action === "delete") {
+        const token = requireToken(cfg);
+        const deploymentId = pos[2] ?? asString(opts.id);
+        if (!deploymentId) {
+          throw new Error("Usage: ngpu deployments delete <deploymentId>");
+        }
+        const res = await deps.fetchImpl(
+          `${cfg.controlPlaneUrl}/api/v1/deployments/${encodeURIComponent(deploymentId)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+          },
+        );
+        const body = await readJsonSafe(res);
+        if (!res.ok) {
+          throw new Error(
+            `DELETE /api/v1/deployments/${deploymentId} failed (${res.status}): ${JSON.stringify(body)}`,
+          );
+        }
+        if (emitJson) {
+          deps.stdout(JSON.stringify(body));
+        } else {
+          deps.stdout(`Deleted deployment '${deploymentId}'.`);
+        }
+        return 0;
+      }
+
+      throw new Error(
+        `Unknown deployments subcommand '${action}'. Expected 'list', 'create', or 'delete'.`,
+      );
     }
 
     // ========================================================================
