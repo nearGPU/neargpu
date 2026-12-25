@@ -37,6 +37,8 @@ pub struct GangPeerSpec {
     pub node_id: String,
     pub peer_addr: String,
     pub collective_port: u16,
+    #[serde(default)]
+    pub vram_mb: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdma_device: Option<String>,
 }
@@ -61,6 +63,15 @@ pub enum SpeculativeDecodingMode {
     DraftSimple,
     #[serde(rename = "draft-eagle3")]
     DraftEagle3,
+    #[serde(rename = "draft-dflash2")]
+    DraftDflash2,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpeculativeDraftSampling {
+    Greedy,
+    Probabilistic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,6 +86,8 @@ pub struct SpeculativeDecodingConfig {
     pub n_match: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_model_s3_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_sampling: Option<SpeculativeDraftSampling>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -176,6 +189,8 @@ pub struct WorkerBootstrapPayload {
     #[serde(default)]
     pub s3_secret_access_key: Option<String>,
     pub engine: EngineKind,
+    #[serde(default)]
+    pub vram_required_mb: u32,
     pub engine_config: ModelEngineConfig,
     #[serde(default)]
     pub lora_adapters: Vec<ResolvedLoraAdapter>,
@@ -430,6 +445,7 @@ mod tests {
                     node_id: "mac-0".to_string(),
                     peer_addr: "169.254.10.1".to_string(),
                     collective_port: 34100,
+                    vram_mb: 65536,
                     rdma_device: Some("rdma_en2".to_string()),
                 },
                 GangPeerSpec {
@@ -437,6 +453,7 @@ mod tests {
                     node_id: "mac-1".to_string(),
                     peer_addr: "169.254.10.2".to_string(),
                     collective_port: 34101,
+                    vram_mb: 65536,
                     rdma_device: Some("rdma_en2".to_string()),
                 },
             ],
@@ -444,5 +461,25 @@ mod tests {
         let gang_json = serde_json::to_string(&gang_cfg).unwrap();
         let round_trip: GangBootstrapConfig = serde_json::from_str(&gang_json).unwrap();
         assert_eq!(round_trip, gang_cfg);
+
+        let dflash_json = r#"{
+            "contextLength": 65536,
+            "toolCallGrammar": true,
+            "cacheReuseTokens": 256,
+            "speculativeDecoding": {
+                "mode": "draft-dflash2",
+                "nMax": 7,
+                "draftModelS3Uri": "s3://inference-weights/dflash2.gguf",
+                "draftSampling": "probabilistic"
+            }
+        }"#;
+        let dflash_cfg: ModelEngineConfig = serde_json::from_str(dflash_json).unwrap();
+        let dflash_spec = dflash_cfg.speculative_decoding.unwrap();
+        assert_eq!(dflash_spec.mode, SpeculativeDecodingMode::DraftDflash2);
+        assert_eq!(dflash_spec.n_max, Some(7));
+        assert_eq!(
+            dflash_spec.draft_sampling,
+            Some(SpeculativeDraftSampling::Probabilistic)
+        );
     }
 }

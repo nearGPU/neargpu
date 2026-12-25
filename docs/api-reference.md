@@ -406,12 +406,14 @@ Mounted on both the internal listener (`GATEWAY_INTERNAL_ADDR`) and public ingre
 
 When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-cluster-token: <GATEWAY_CLUSTER_TOKEN>` (`401 Unauthorized` if missing or invalid, without consuming pending join tokens).
 
-| Method & Path                          | Purpose                                                                                                                                                     |
-| :------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /internal/bootstrap/{join_token}` | Looks up the `WorkerBootstrapPayload` for a pending instance (used by `local-reconciler` when emulated EC2 `DescribeInstanceAttribute` is unavailable).     |
-| `POST /internal/nodes/register`        | Consumes the one-time `join_token` and marks the GPU worker `READY` in the warm routing pool. Replaying a consumed `join_token` returns `401 Unauthorized`. |
-| `POST /internal/nodes/heartbeat`       | Updates worker liveness (`every 5s` from `neargpu-node-agent`).                                                                                             |
-| `GET /internal/fleet`                  | Returns live warm workers (`workerId`, `providerInstanceId`, `modelId`, `inferenceBaseUrl`, `inFlight`, `idleMs`, `idleTimeoutSec`).                        |
+| Method & Path                                     | Purpose                                                                                                                                                        |
+| :------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /internal/bootstrap/{join_token}`            | Looks up the `WorkerBootstrapPayload` for a pending instance (used by `local-reconciler` when emulated EC2 `DescribeInstanceAttribute` is unavailable).        |
+| `POST /internal/nodes/register`                   | Consumes the one-time `join_token` and marks the GPU worker `READY` in the warm routing pool. Replaying a consumed `join_token` returns `401 Unauthorized`.    |
+| `POST /internal/nodes/heartbeat`                  | Updates worker liveness (`every 5s` from `neargpu-node-agent`).                                                                                                |
+| `GET /internal/fleet`                             | Returns live warm workers and connected standby nodes (`workerId`, `providerInstanceId`, `modelId`, `inferenceBaseUrl`, `inFlight`, `idleMs`, `standbyNodes`). |
+| `GET /internal/tunnel`                            | Upgrades outbound reverse-WebSocket connections from `neargpu-node-agent standby` or NAT-isolated GPU workers.                                                 |
+| `GET /internal/s3-overflow/{bucket}/{shard_file}` | Streams local-emulator overflow weight shards (`*.part.*`) from `GATEWAY_S3_OVERFLOW_DIR` so secondary Macs can pull `>256 MiB` models without manual copies.  |
 
 ---
 
@@ -465,6 +467,7 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 | `GATEWAY_CLUSTER_TOKEN`                                                                  | unset                                           | Shared cluster secret enforced via `x-cluster-token` on `/internal/*` worker routes.           |
 | `WORKER_CONTAINER_IMAGE`                                                                 | `ghcr.io/neargpu/node-agent:latest`             | Container image launched on cloud GPU providers.                                               |
 | `S3_ENDPOINT_URL`                                                                        | Provider's `s3EndpointUrl` / `AWS_ENDPOINT_URL` | Global fallback S3/R2 endpoint URL if not set on the provider's credentials.                   |
+| `GATEWAY_S3_OVERFLOW_DIR`                                                                | `.data/s3-overflow`                             | Local directory served by `GET /internal/s3-overflow/{bucket}/{shard_file}` for emulator runs. |
 | `IDLE_TIMEOUT_OVERRIDE_SEC`                                                              | unset                                           | Overrides per-deployment `idleTimeoutSec` (used in fast scale-to-zero E2E tests).              |
 | `AWS_ENDPOINT_URL`                                                                       | unset                                           | Custom AWS EC2/S3 endpoint (e.g., `https://127.0.0.1:9297` for `aws/aws-emulator`).            |
 | `AWS_CA_BUNDLE`                                                                          | Auto-detects `.data/aws-emulator/9297/ca.pem`   | Custom PEM CA bundle path for self-signed S3/EC2 endpoints.                                    |

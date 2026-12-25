@@ -362,6 +362,7 @@ mod tests {
             s3_access_key_id: Some("r2-id".to_string()),
             s3_secret_access_key: Some("r2-sec".to_string()),
             engine: EngineKind::LlamaServer,
+            vram_required_mb: 4096,
             engine_config: ModelEngineConfig {
                 context_length: 32768,
                 tool_call_grammar: true,

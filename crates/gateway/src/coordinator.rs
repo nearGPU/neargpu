@@ -926,6 +926,7 @@ impl ScaleToZeroCoordinator {
                 s3_access_key_id,
                 s3_secret_access_key,
                 engine: topo.model.engine.clone(),
+                vram_required_mb: topo.model.vram_required_mb,
                 engine_config: topo.model.engine_config.clone(),
                 lora_adapters: topo.lora_adapters.clone(),
                 gang: None,

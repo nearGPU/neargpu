@@ -111,10 +111,13 @@ pub fn build_llama_server_args(
                     args.push(n_min.to_string().into());
                 }
             }
-            SpeculativeDecodingMode::DraftSimple | SpeculativeDecodingMode::DraftEagle3 => {
+            SpeculativeDecodingMode::DraftSimple
+            | SpeculativeDecodingMode::DraftEagle3
+            | SpeculativeDecodingMode::DraftDflash2 => {
                 let mode_str = match spec.mode {
                     SpeculativeDecodingMode::DraftSimple => "draft-simple",
                     SpeculativeDecodingMode::DraftEagle3 => "draft-eagle3",
+                    SpeculativeDecodingMode::DraftDflash2 => "draft-dflash2",
                     _ => unreachable!(),
                 };
                 let draft_path = draft_weights_path.ok_or_else(|| {
@@ -904,6 +907,7 @@ mod tests {
                 n_max: Some(48),
                 n_match: Some(12),
                 draft_model_s3_uri: None,
+                draft_sampling: None,
             }),
             extra_args: vec!["--metrics".to_string()],
         };
@@ -958,6 +962,7 @@ mod tests {
                 n_max: Some(16),
                 n_match: None,
                 draft_model_s3_uri: Some("s3://inference-weights/draft.gguf".to_string()),
+                draft_sampling: None,
             }),
             extra_args: vec![],
         };
@@ -1006,6 +1011,7 @@ mod tests {
                 node_id: "mac-1".to_string(),
                 peer_addr: "169.254.10.2".to_string(),
                 collective_port: 34101,
+                vram_mb: 65536,
                 rdma_device: Some("rdma_en3".to_string()),
             },
             GangPeerSpec {
@@ -1013,6 +1019,7 @@ mod tests {
                 node_id: "mac-0".to_string(),
                 peer_addr: "169.254.10.1".to_string(),
                 collective_port: 34100,
+                vram_mb: 65536,
                 rdma_device: Some("rdma_en2".to_string()),
             },
         ];
@@ -1069,6 +1076,7 @@ mod tests {
                     node_id: "m0".to_string(),
                     peer_addr: "169.254.10.1".to_string(),
                     collective_port: 35000,
+                    vram_mb: 32768,
                     rdma_device: None,
                 },
                 GangPeerSpec {
@@ -1076,6 +1084,7 @@ mod tests {
                     node_id: "m1".to_string(),
                     peer_addr: "169.254.10.2".to_string(),
                     collective_port: 35001,
+                    vram_mb: 32768,
                     rdma_device: None,
                 },
                 GangPeerSpec {
@@ -1083,6 +1092,7 @@ mod tests {
                     node_id: "m2".to_string(),
                     peer_addr: "169.254.10.3".to_string(),
                     collective_port: 35002,
+                    vram_mb: 32768,
                     rdma_device: None,
                 },
             ],
@@ -1169,6 +1179,7 @@ mod tests {
                     node_id: "mac-0".to_string(),
                     peer_addr: "169.254.10.1".to_string(),
                     collective_port: 36100,
+                    vram_mb: 65536,
                     rdma_device: Some("rdma_en2".to_string()),
                 },
                 GangPeerSpec {
@@ -1176,6 +1187,7 @@ mod tests {
                     node_id: "mac-1".to_string(),
                     peer_addr: "169.254.10.2".to_string(),
                     collective_port: 36101,
+                    vram_mb: 65536,
                     rdma_device: Some("rdma_en3".to_string()),
                 },
             ],
@@ -1252,6 +1264,7 @@ mod tests {
                 node_id: "local-0".to_string(),
                 peer_addr: "127.0.0.1".to_string(),
                 collective_port: port0,
+                vram_mb: 32768,
                 rdma_device: None,
             },
             GangPeerSpec {
@@ -1259,6 +1272,7 @@ mod tests {
                 node_id: "local-1".to_string(),
                 peer_addr: "127.0.0.1".to_string(),
                 collective_port: port1,
+                vram_mb: 32768,
                 rdma_device: None,
             },
         ];

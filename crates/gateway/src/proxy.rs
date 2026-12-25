@@ -982,6 +982,7 @@ mod tests {
                 s3_access_key_id: None,
                 s3_secret_access_key: None,
                 engine: EngineKind::LlamaServer,
+                vram_required_mb: 4096,
                 engine_config: ModelEngineConfig {
                     context_length: 8192,
                     tool_call_grammar: true,

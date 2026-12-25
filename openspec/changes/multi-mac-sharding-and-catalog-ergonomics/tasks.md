@@ -6,7 +6,7 @@
 
 ## 2. Protocol & Gateway Overflow Shard Streaming & Per-Peer Gang VRAM Metadata
 
-- [ ] 2.1 Add `SpeculativeDecodingMode::DraftDflash2`, `draft_sampling`, `WorkerBootstrapPayload::vram_required_mb`, and `GangPeerSpec::vram_mb` in `crates/protocol`, populate them in `crates/gateway` (`src/coordinator.rs`, `src/tunnel.rs`), implement `x-cluster-token`-authenticated `GET /internal/s3-overflow/{bucket}/{shard_file}` with path-traversal protection in `crates/gateway/src/main.rs`, add Rust unit and HTTP integration tests in `crates/protocol` and `crates/gateway`, and document `/internal/s3-overflow` and `GATEWAY_S3_OVERFLOW_DIR` in `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 2.1 Add `SpeculativeDecodingMode::DraftDflash2`, `draft_sampling`, `WorkerBootstrapPayload::vram_required_mb`, and `GangPeerSpec::vram_mb` in `crates/protocol`, populate them in `crates/gateway` (`src/coordinator.rs`, `src/tunnel.rs`), implement `x-cluster-token`-authenticated `GET /internal/s3-overflow/{bucket}/{shard_file}` with path-traversal protection in `crates/gateway/src/main.rs`, add Rust unit and HTTP integration tests in `crates/protocol` and `crates/gateway`, and document `/internal/s3-overflow` and `GATEWAY_S3_OVERFLOW_DIR` in `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 3. Worker Runtime Directory Tarball S3 Sync, Overflow Fallback, Turnkey MLX Sharding, OOM Guard & `mistral.rs` Ring Fix
 

@@ -387,6 +387,7 @@ impl TunnelRegistry {
                 node_id: node.node_id.clone(),
                 peer_addr: host,
                 collective_port: port,
+                vram_mb: node.vram_mb,
                 rdma_device: node.rdma_device.clone(),
             });
         }

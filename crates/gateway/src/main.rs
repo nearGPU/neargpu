@@ -7,11 +7,13 @@ use anyhow::Result;
 use auth_cache::AuthVerifier;
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
+use bytes::Bytes;
 use coordinator::ScaleToZeroCoordinator;
 use neargpu_protocol::{NodeHeartbeatRequest, NodeRegistrationRequest, NodeRegistrationResponse};
 use proxy::{
@@ -19,8 +21,9 @@ use proxy::{
     handle_chat_completions, handle_list_models,
 };
 use serde_json::json;
-use std::{sync::Arc, time::Duration};
-use tokio::net::TcpListener;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
 
 fn extract_cluster_token(headers: &HeaderMap) -> Option<&str> {
@@ -30,8 +33,118 @@ fn extract_cluster_token(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
+fn is_safe_overflow_bucket(bucket: &str) -> bool {
+    !bucket.is_empty()
+        && !bucket.starts_with('.')
+        && !bucket.ends_with('.')
+        && !bucket.contains("..")
+        && bucket
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn is_safe_overflow_shard_name(shard_file: &str) -> bool {
+    !shard_file.is_empty()
+        && !shard_file.starts_with('.')
+        && !shard_file.contains('/')
+        && !shard_file.contains('\\')
+        && !shard_file.contains("..")
+        && !shard_file.contains('\0')
+        && shard_file.contains(".part.")
+}
+
+async fn handle_get_overflow_shard(
+    coord: Arc<ScaleToZeroCoordinator>,
+    overflow_root: PathBuf,
+    headers: HeaderMap,
+    bucket: String,
+    shard_file: String,
+) -> Response {
+    if !coord.verify_cluster_token(extract_cluster_token(&headers)) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !is_safe_overflow_bucket(&bucket) || !is_safe_overflow_shard_name(&shard_file) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let Ok(canon_root) = tokio::fs::canonicalize(&overflow_root).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let candidate = overflow_root.join(&bucket).join(&shard_file);
+    let Ok(canon_file) = tokio::fs::canonicalize(&candidate).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canon_file.starts_with(&canon_root) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok(meta) = tokio::fs::metadata(&canon_file).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !meta.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(mut file) = tokio::fs::File::open(&canon_file).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+
+    let len = meta.len();
+    let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx
+                        .send(Ok(Bytes::copy_from_slice(&buf[..n])))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 pub fn build_worker_control_router(coordinator: Arc<ScaleToZeroCoordinator>) -> Router {
+    let overflow_dir = PathBuf::from(
+        std::env::var("GATEWAY_S3_OVERFLOW_DIR")
+            .unwrap_or_else(|_| ".data/s3-overflow".to_string()),
+    );
+    build_worker_control_router_with_overflow_dir(coordinator, overflow_dir)
+}
+
+pub fn build_worker_control_router_with_overflow_dir(
+    coordinator: Arc<ScaleToZeroCoordinator>,
+    overflow_dir: PathBuf,
+) -> Router {
     Router::new()
+        .route(
+            "/internal/s3-overflow/{bucket}/{shard_file}",
+            get(
+                move |State(coord): State<Arc<ScaleToZeroCoordinator>>,
+                      headers: HeaderMap,
+                      Path((bucket, shard_file)): Path<(String, String)>| {
+                    let root = overflow_dir.clone();
+                    async move {
+                        handle_get_overflow_shard(coord, root, headers, bucket, shard_file).await
+                    }
+                },
+            ),
+        )
         .route(
             "/internal/bootstrap/{join_token}",
             get(
@@ -219,6 +332,7 @@ mod tests {
                 s3_access_key_id: Some("r2-id".to_string()),
                 s3_secret_access_key: Some("r2-sec".to_string()),
                 engine: EngineKind::LlamaServer,
+                vram_required_mb: 4096,
                 engine_config: ModelEngineConfig {
                     context_length: 32768,
                     tool_call_grammar: true,
@@ -2230,6 +2344,8 @@ mod tests {
             assert_eq!(m0_spawns[0].peers.len(), 2);
             assert_eq!(m0_spawns[0].peers[0].peer_addr, "169.254.10.1");
             assert_eq!(m0_spawns[0].peers[1].peer_addr, "169.254.10.2");
+            assert_eq!(m0_spawns[0].peers[0].vram_mb, 32768);
+            assert_eq!(m0_spawns[0].peers[1].vram_mb, 32768);
             assert_eq!(
                 m0_spawns[0].peers[1].collective_port,
                 m0_spawns[0].peers[0].collective_port + 1
@@ -2321,5 +2437,114 @@ mod tests {
         cp_srv.abort();
         runpod_srv.abort();
         cloud_wrk_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn overflow_shard_route_enforces_cluster_token_streams_shards_and_blocks_traversal() {
+        let tmp_base =
+            std::env::temp_dir().join(format!("ngpu-gw-overflow-test-{}", uuid::Uuid::new_v4()));
+        let overflow_root = tmp_base.join("s3-overflow");
+        let bucket_dir = overflow_root.join("inference-weights");
+        tokio::fs::create_dir_all(&bucket_dir).await.unwrap();
+
+        let shard_bytes = b"SHARD_00016_BINARY_WEIGHT_PAYLOAD_OK";
+        tokio::fs::write(bucket_dir.join("qwen.gguf.part.00016"), shard_bytes)
+            .await
+            .unwrap();
+        tokio::fs::write(bucket_dir.join("qwen.gguf.manifest.json"), b"{}")
+            .await
+            .unwrap();
+
+        let outside_secret = tmp_base.join("outside.part.00016");
+        tokio::fs::write(&outside_secret, b"TOP_SECRET")
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_secret, bucket_dir.join("escape.part.00016")).unwrap();
+
+        let coord = ScaleToZeroCoordinator::new(
+            "http://127.0.0.1:3001".to_string(),
+            "internal-sec".to_string(),
+            "http://127.0.0.1:8080".to_string(),
+            Some("cluster-overflow-secret".to_string()),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_worker_control_router_with_overflow_dir(coord, overflow_root);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Missing or wrong x-cluster-token -> 401 Unauthorized
+        let unauth = client
+            .get(format!(
+                "http://{addr}/internal/s3-overflow/inference-weights/qwen.gguf.part.00016"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 2. Authenticated shard fetch -> 200 OK with exact binary content & Content-Length
+        let ok_res = client
+            .get(format!(
+                "http://{addr}/internal/s3-overflow/inference-weights/qwen.gguf.part.00016"
+            ))
+            .header("x-cluster-token", "cluster-overflow-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), reqwest::StatusCode::OK);
+        assert_eq!(ok_res.content_length(), Some(shard_bytes.len() as u64));
+        assert_eq!(ok_res.bytes().await.unwrap().as_ref(), shard_bytes);
+
+        // 3. Unknown shard -> 404 Not Found
+        let missing_res = client
+            .get(format!(
+                "http://{addr}/internal/s3-overflow/inference-weights/qwen.gguf.part.00999"
+            ))
+            .header("x-cluster-token", "cluster-overflow-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing_res.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 4. Non-.part. files, traversal segments, and symlinks outside overflow_root -> rejected (400)
+        for bad_path in [
+            "inference-weights/qwen.gguf.manifest.json",
+            "inference-weights/.hidden.part.00016",
+            "..%2Foutside/qwen.gguf.part.00016",
+            "inference-weights/..%2Foutside.part.00016",
+        ] {
+            let bad_res = client
+                .get(format!("http://{addr}/internal/s3-overflow/{bad_path}"))
+                .header("x-cluster-token", "cluster-overflow-secret")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                bad_res.status(),
+                reqwest::StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_path}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let symlink_res = client
+                .get(format!(
+                    "http://{addr}/internal/s3-overflow/inference-weights/escape.part.00016"
+                ))
+                .header("x-cluster-token", "cluster-overflow-secret")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(symlink_res.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+
+        srv.abort();
+        let _ = tokio::fs::remove_dir_all(&tmp_base).await;
     }
 }
