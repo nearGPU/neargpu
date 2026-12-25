@@ -4,6 +4,12 @@
 
 Every run automatically issues a dedicated per-run scoped `ngpu_sk_...` API key on the Control Plane (`POST /api/v1/keys`) and queries `GET /api/v1/usage?apiKeyId=<id>` on completion—joining ground-truth compiler/test outcomes (`% Resolved`) with exact **streamed prompt tokens, completion tokens, average TTFT (`ttftMs`), and cold-start latency (`coldStartMs`)**.
 
+To issue that key, a run signs up an account of its own. A hosted Control Plane creates no new accounts, so create the key yourself and pass it:
+
+```bash
+bun run ngpu keys create --name bench --models qwen3-coder-30b   # prints the key and its id
+```
+
 ---
 
 ## 1. Fast Offline Polyglot Suite (`--suite local-polyglot`)
@@ -43,6 +49,8 @@ bun run bench \
   --model qwen3-coder-30b \
   --gateway-url https://gw.example.com \
   --control-plane-url https://cp.example.com \
+  --api-key "<ngpu_sk_...>" \
+  --api-key-id "<id>" \
   --out-dir .data/bench/qwen3-30b-sweb25
 ```
 
@@ -134,6 +142,8 @@ When `--baseline` is provided, `@neargpu/bench` writes `comparison.json` and `co
 | `--provider`           | —                       | Optional target compute provider ID (pins the per-run scoped API key and records `providerId` in scorecards) |
 | `--gateway-url`        | `http://127.0.0.1:8080` | Scale-to-zero Gateway base URL                                                                               |
 | `--control-plane-url`  | `http://127.0.0.1:3001` | Control Plane base URL (for scoped key provisioning & `/api/v1/usage`)                                       |
+| `--api-key`            | —                       | Existing `ngpu_sk_...` key to use instead of issuing one, as a hosted Control Plane requires                 |
+| `--api-key-id`         | —                       | ID of that key, so that the scorecard counts only this key's usage                                           |
 | `--dataset`            | —                       | Path to SWE-bench `.jsonl` file (required when `--suite swebench`)                                           |
 | `--limit`              | all tasks               | Maximum number of tasks to evaluate                                                                          |
 | `--instance`           | —                       | Comma-separated `instance_id` allowlist                                                                      |

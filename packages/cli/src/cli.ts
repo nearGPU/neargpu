@@ -586,11 +586,20 @@ export async function runNgpuCli(
           body: JSON.stringify({ email, password }),
         });
         if (!authRes.ok && opts.name) {
-          authRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/sign-up/email`, {
+          const signUpRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/sign-up/email`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ name: displayName, email, password }),
           });
+          if (!signUpRes.ok) {
+            // The password may be mistyped or the account may be missing: only both answers tell.
+            const signInBody = JSON.stringify(await readJsonSafe(authRes));
+            const signUpBody = JSON.stringify(await readJsonSafe(signUpRes));
+            throw new Error(
+              `Authentication failed (${authRes.status}): ${signInBody}. Signing up failed too (${signUpRes.status}): ${signUpBody}`,
+            );
+          }
+          authRes = signUpRes;
         }
       }
 

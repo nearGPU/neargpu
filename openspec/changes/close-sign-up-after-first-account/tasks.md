@@ -7,7 +7,7 @@
 
 ## 2. Tools That Sign Up
 
-- [ ] 2.1 Give the benchmark runner's account a random password and name `--api-key` when sign-up is closed in `packages/bench/src/scorecard.ts`, report both refusals of `ngpu login --name` in `packages/cli/src/cli.ts`, add tests in both packages, and update the hosted example in `docs/benchmarks.md`, verifying `bun run check` passes
+- [x] 2.1 Give the benchmark runner's account a random password and name `--api-key` when sign-up is closed in `packages/bench/src/scorecard.ts`, report both refusals of `ngpu login --name` in `packages/cli/src/cli.ts`, add tests in both packages, and update the hosted example in `docs/benchmarks.md`, verifying `bun run check` passes
 
 ## Workflow follow-up
 

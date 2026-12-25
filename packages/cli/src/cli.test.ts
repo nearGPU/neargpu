@@ -189,6 +189,54 @@ describe("@neargpu/cli (`ngpu`)", () => {
     }
   });
 
+  test("login --name reports both refusals when the password is wrong and sign-up is closed", async () => {
+    const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-login-"));
+    const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+    try {
+      await bootstrapSchema(db, pglite);
+      const auth = createAuth(db, {
+        baseURL: "http://cp.local",
+        secret: "cli-test-secret-with-minimum-32-characters!!",
+        allowSignUp: false,
+      });
+      const app = createControlPlaneApp({ db, auth });
+      const login = async (password: string, ...flags: string[]) => {
+        const err: string[] = [];
+        const exitCode = await runNgpuCli(
+          [
+            "login",
+            "--control-plane-url=http://cp.local",
+            "--email=owner@example.com",
+            `--password=${password}`,
+            "--name=Owner",
+            ...flags,
+          ],
+          {
+            fetchImpl: (async (input, init) => app.request(String(input), init)) as typeof fetch,
+            configPath: join(tmp, "config.json"),
+            stdout: () => {},
+            stderr: (line) => err.push(line),
+            env: {},
+          },
+        );
+        return { exitCode, err: err.join("\n") };
+      };
+
+      expect(await login("StrongOperatorPassword123!", "--sign-up")).toEqual({
+        exitCode: 0,
+        err: "",
+      });
+      const mistyped = await login("StrongOperatorPassword124!");
+      expect(mistyped.exitCode).toBe(1);
+      expect(mistyped.err).toContain("Invalid email or password");
+      expect(mistyped.err).toContain("Sign-up is closed");
+      expect(await login("StrongOperatorPassword123!")).toEqual({ exitCode: 0, err: "" });
+    } finally {
+      await close();
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   test("manages providers, models push (seed-s3), fallback deployments, keys, node join, fleet, and usage", async () => {
     const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-ops-"));
     const configPath = join(tmp, "config.json");

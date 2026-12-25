@@ -34,7 +34,8 @@ export async function provisionScopedBenchmarkKey(
 ): Promise<ProvisionedBenchKey> {
   const baseUrl = controlPlaneUrl.replace(/\/+$/, "");
   const email = `bench-${runId}@local.inference`;
-  const password = `bench-pass-${runId}-secure!`;
+  // Nothing signs in again. The scorecard prints the run ID, so it can't be in here.
+  const password = crypto.randomUUID();
 
   const signUpRes = await fetch(`${baseUrl}/api/auth/sign-up/email`, {
     method: "POST",
@@ -46,6 +47,11 @@ export async function provisionScopedBenchmarkKey(
     }),
   });
 
+  if (signUpRes.status === 403) {
+    throw new Error(
+      `${baseUrl} creates no new accounts, so this run can't get its own API key. Create one with \`ngpu keys create --models ${modelId}\` and pass it with --api-key <key> --api-key-id <id>.`,
+    );
+  }
   if (!signUpRes.ok) {
     const txt = await signUpRes.text().catch(() => "");
     throw new Error(`Failed creating benchmark auth session (${signUpRes.status}): ${txt}`);
