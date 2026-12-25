@@ -9,7 +9,7 @@ import {
 } from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { type ControlPlaneAuth, createAuth } from "./auth.ts";
-import { issueInferenceApiKey } from "./keys.ts";
+import { ensureBootstrapInferenceApiKey } from "./keys.ts";
 
 export interface SeedDefaultsOptions {
   awsEmulatorEndpoint?: string;
@@ -128,19 +128,15 @@ export async function seedDefaultLocalCatalog(
     }
 
     if (userId) {
-      try {
-        await issueInferenceApiKey(
-          db,
-          {
-            userId,
-            name: "default-local-harness-key",
-            allowedModels: ["*"],
-          },
-          opts.bootstrapDevApiKey,
-        );
-      } catch {
-        // Already seeded
-      }
+      await ensureBootstrapInferenceApiKey(
+        db,
+        {
+          userId,
+          name: "default-local-harness-key",
+          allowedModels: ["*"],
+        },
+        opts.bootstrapDevApiKey,
+      );
     }
   }
 }

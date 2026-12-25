@@ -69,6 +69,37 @@ export async function issueInferenceApiKey(
   };
 }
 
+export async function ensureBootstrapInferenceApiKey(
+  db: AppDatabase,
+  input: CreateInferenceKeyInput,
+  rawKey: string,
+) {
+  const hashed = await sha256Hex(rawKey);
+  const existing = await db
+    .select({
+      id: apikey.id,
+      enabled: apikey.enabled,
+    })
+    .from(apikey)
+    .where(eq(apikey.key, hashed))
+    .limit(1);
+
+  if (existing[0]) {
+    return {
+      id: existing[0].id,
+      created: false,
+      enabled: existing[0].enabled ?? true,
+    };
+  }
+
+  const issued = await issueInferenceApiKey(db, input, rawKey);
+  return {
+    id: issued.id,
+    created: true,
+    enabled: true,
+  };
+}
+
 export async function verifyInferenceApiKey(
   db: AppDatabase,
   rawToken: string,

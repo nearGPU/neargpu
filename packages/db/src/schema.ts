@@ -148,7 +148,9 @@ export type ProviderKind =
 export type EngineKind = "llama-server" | "mistral-rs" | "mlx";
 
 export type SpeculativeDecodingMode =
-  "ngram-mod" | "ngram-simple" | "ngram-cache" | "draft-simple" | "draft-eagle3";
+  "ngram-mod" | "ngram-simple" | "ngram-cache" | "draft-simple" | "draft-eagle3" | "draft-dflash2";
+
+export type SpeculativeDraftSampling = "greedy" | "probabilistic";
 
 export interface SpeculativeDecodingConfig {
   mode: SpeculativeDecodingMode;
@@ -156,6 +158,7 @@ export interface SpeculativeDecodingConfig {
   nMax?: number;
   nMatch?: number;
   draftModelS3Uri?: string;
+  draftSampling?: SpeculativeDraftSampling;
 }
 
 export interface ModelEngineConfig {

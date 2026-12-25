@@ -1,5 +1,6 @@
 import {
   type AppDatabase,
+  type ModelEngineConfig,
   adaptationJobs,
   and,
   computeProviders,
@@ -294,14 +295,27 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
 
   const speculativeDecodingSchema = z
     .object({
-      mode: z.enum(["ngram-mod", "ngram-simple", "ngram-cache", "draft-simple", "draft-eagle3"]),
+      mode: z.enum([
+        "ngram-mod",
+        "ngram-simple",
+        "ngram-cache",
+        "draft-simple",
+        "draft-eagle3",
+        "draft-dflash2",
+      ]),
       nMin: z.number().int().positive().optional(),
       nMax: z.number().int().positive().optional(),
       nMatch: z.number().int().positive().optional(),
       draftModelS3Uri: z.string().startsWith("s3://").optional(),
+      draftSampling: z.enum(["greedy", "probabilistic"]).optional(),
     })
     .superRefine((val, ctx) => {
-      if ((val.mode === "draft-simple" || val.mode === "draft-eagle3") && !val.draftModelS3Uri) {
+      if (
+        (val.mode === "draft-simple" ||
+          val.mode === "draft-eagle3" ||
+          val.mode === "draft-dflash2") &&
+        !val.draftModelS3Uri
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["draftModelS3Uri"],
@@ -346,6 +360,93 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       },
     });
     return c.json({ id: parsed.data.id }, 201);
+  });
+
+  app.patch("/api/v1/models/:id", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+
+    const patchSchema = z.object({
+      displayName: z.string().min(1).optional(),
+      hfRepo: z.string().min(1).optional(),
+      s3Uri: z.string().startsWith("s3://").optional(),
+      format: z.enum(["gguf", "safetensors"]).optional(),
+      engine: z.enum(["llama-server", "mistral-rs", "mlx"]).optional(),
+      vramRequiredMb: z.number().int().positive().optional(),
+      engineConfig: z
+        .object({
+          contextLength: z.number().int().positive().optional(),
+          toolCallGrammar: z.boolean().optional(),
+          cacheReuseTokens: z.number().int().nonnegative().optional(),
+          speculativeDecoding: speculativeDecodingSchema.nullable().optional(),
+          extraArgs: z.array(z.string()).max(MAX_MODEL_EXTRA_ARGS).nullable().optional(),
+        })
+        .optional(),
+    });
+    const parsed = patchSchema.safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.flatten() }, 400);
+    }
+
+    const modelId = c.req.param("id");
+    const [current] = await db.select().from(models).where(eq(models.id, modelId)).limit(1);
+    if (!current) {
+      return c.json({ error: "Model not found" }, 404);
+    }
+
+    const prevCfg = current.engineConfig;
+    const patchCfg = parsed.data.engineConfig;
+    const nextSpec =
+      patchCfg?.speculativeDecoding === undefined
+        ? prevCfg.speculativeDecoding
+        : (patchCfg.speculativeDecoding ?? undefined);
+    const nextExtraArgs =
+      patchCfg?.extraArgs === undefined ? prevCfg.extraArgs : (patchCfg.extraArgs ?? undefined);
+    const mergedEngineConfig: ModelEngineConfig = {
+      contextLength: patchCfg?.contextLength ?? prevCfg.contextLength,
+      toolCallGrammar: patchCfg?.toolCallGrammar ?? prevCfg.toolCallGrammar,
+      cacheReuseTokens: patchCfg?.cacheReuseTokens ?? prevCfg.cacheReuseTokens,
+      ...(nextSpec !== undefined ? { speculativeDecoding: nextSpec } : {}),
+      ...(nextExtraArgs !== undefined ? { extraArgs: nextExtraArgs } : {}),
+    };
+
+    const [updated] = await db
+      .update(models)
+      .set({
+        ...(parsed.data.displayName !== undefined ? { displayName: parsed.data.displayName } : {}),
+        ...(parsed.data.hfRepo !== undefined ? { hfRepo: parsed.data.hfRepo } : {}),
+        ...(parsed.data.s3Uri !== undefined ? { s3Uri: parsed.data.s3Uri } : {}),
+        ...(parsed.data.format !== undefined ? { format: parsed.data.format } : {}),
+        ...(parsed.data.engine !== undefined ? { engine: parsed.data.engine } : {}),
+        ...(parsed.data.vramRequiredMb !== undefined
+          ? { vramRequiredMb: parsed.data.vramRequiredMb }
+          : {}),
+        engineConfig: mergedEngineConfig,
+      })
+      .where(eq(models.id, modelId))
+      .returning();
+
+    return c.json({ id: modelId, model: updated });
+  });
+
+  app.delete("/api/v1/models/:id", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const modelId = c.req.param("id");
+    const [existing] = await db
+      .select({ id: models.id })
+      .from(models)
+      .where(eq(models.id, modelId))
+      .limit(1);
+    if (!existing) {
+      return c.json({ error: "Model not found" }, 404);
+    }
+    await db.delete(models).where(eq(models.id, modelId));
+    return c.json({ id: modelId, deleted: true });
   });
 
   app.get("/api/v1/adapters", async (c) => {
@@ -478,6 +579,24 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     });
 
     return c.json({ id: parsed.data.id }, 201);
+  });
+
+  app.delete("/api/v1/deployments/:id", async (c) => {
+    const session = await auth.api.getSession({ headers: c.req.raw.headers });
+    if (!session?.user) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    const deploymentId = c.req.param("id");
+    const [existing] = await db
+      .select({ id: deployments.id })
+      .from(deployments)
+      .where(eq(deployments.id, deploymentId))
+      .limit(1);
+    if (!existing) {
+      return c.json({ error: "Deployment not found" }, 404);
+    }
+    await db.delete(deployments).where(eq(deployments.id, deploymentId));
+    return c.json({ id: deploymentId, deleted: true });
   });
 
   app.get("/api/v1/jobs", async (c) => {

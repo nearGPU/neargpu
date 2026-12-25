@@ -173,9 +173,9 @@ Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentia
 
 ---
 
-### `GET /api/v1/models` & `POST /api/v1/models`
+### `GET /api/v1/models`, `POST /api/v1/models`, `PATCH /api/v1/models/:id` & `DELETE /api/v1/models/:id`
 
-Lists (`GET`) or registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) an Open-Weights model backed by S3/R2 sharded weights.
+Lists (`GET`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), updates in place (`PATCH /api/v1/models/:id`), or deletes (`DELETE /api/v1/models/:id`, cascading associated deployments while preserving `usage_events`) an Open-Weights model backed by S3/R2 sharded weights.
 
 - `format`: `"gguf"` (default) or `"safetensors"`
 - `engine`: `"llama-server"` (default), `"mistral-rs"`, or `"mlx"` (runs `llama-server` unless the worker sets `MLX_DISTRIBUTED_BIN`)
@@ -206,10 +206,12 @@ Lists (`GET`) or registers (`POST`, requires `Authorization: Bearer <SESSION_TOK
 }
 ```
 
-- Optional `engineConfig.speculativeDecoding.mode`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"`, `"draft-simple"`, or `"draft-eagle3"` (`draftModelS3Uri` starting with `s3://` is required for `"draft-simple"` and `"draft-eagle3"`).
+- Optional `engineConfig.speculativeDecoding.mode`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"`, `"draft-simple"`, `"draft-eagle3"`, or `"draft-dflash2"` (`draftModelS3Uri` starting with `s3://` is required for `"draft-simple"`, `"draft-eagle3"`, and `"draft-dflash2"`; optional `draftSampling` accepts `"greedy"` or `"probabilistic"`).
 - Optional `engineConfig.extraArgs`: up to 512 strings appended to the `llama-server` command line after the generated arguments, for example `["--reasoning-effort", "low"]`.
+- `PATCH /api/v1/models/:id`: Accepts partial model fields (`displayName`, `hfRepo`, `s3Uri`, `format`, `engine`, `vramRequiredMb`) and partial `engineConfig` updates (`contextLength`, `toolCallGrammar`, `cacheReuseTokens`, `speculativeDecoding` or `null` to clear, and `extraArgs` or `null` to clear), returning `{"id": "<id>", "model": { ... }}` (`200 OK`, or `404` when absent).
+- `DELETE /api/v1/models/:id`: Deletes the model (`{"id": "<id>", "deleted": true}`, or `404` when absent).
 
-**Response (`201 Created`):** `{"id": "qwen-coder"}`
+**Response (`201 Created` on `POST`):** `{"id": "qwen-coder"}`
 
 ---
 
@@ -233,9 +235,9 @@ Lists (`GET`, optional `?baseModelId=<id>`), registers (`POST`, requires `Author
 
 ---
 
-### `GET /api/v1/deployments` & `POST /api/v1/deployments`
+### `GET /api/v1/deployments`, `POST /api/v1/deployments` & `DELETE /api/v1/deployments/:id`
 
-Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds` and `loraAdapters` bindings). Multiple deployments can be registered for the same `modelId` across different `providerId` backends so callers can target a specific GPU provider on demand.
+Lists (`GET`), creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), or deletes (`DELETE /api/v1/deployments/:id`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds` and `loraAdapters` bindings). Multiple deployments can be registered for the same `modelId` across different `providerId` backends so callers can target a specific GPU provider on demand.
 
 **`POST /api/v1/deployments` Request:**
 
@@ -254,7 +256,7 @@ Lists (`GET`) or creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
 }
 ```
 
-**Response (`201 Created`):** `{"id": "dep-qwen-coder"}`
+**Response (`201 Created` on `POST`):** `{"id": "dep-qwen-coder"}` (`DELETE /api/v1/deployments/:id` returns `{"id": "<id>", "deleted": true}` or `404`).
 
 ---
 
@@ -436,20 +438,20 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 
 ### Control Plane (`apps/control-plane`)
 
-| Variable                   | Default (Dev)                                               | Description                                                                                             |
-| :------------------------- | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------ |
-| `DATABASE_URL`             | `../../.data/pglite` (`memory://` on Fluid Compute)         | `postgresql://...` (Neon Serverless) or filesystem path / `memory://` (PGlite).                         |
-| `CONTROL_PLANE_HOST`       | `127.0.0.1` (`0.0.0.0` in container)                        | Bind address for standalone Bun server (`src/server.ts`).                                               |
-| `CONTROL_PLANE_PORT`       | `3001`                                                      | Listen port for standalone Bun server (`src/server.ts`).                                                |
-| `BETTER_AUTH_SECRET`       | Dev fallback                                                | Secret used by Better Auth to sign sessions and tokens (`32+` chars in prod).                           |
-| `BETTER_AUTH_URL`          | `http://127.0.0.1:3001` (or request origin)                 | Canonical public URL of the Control Plane.                                                              |
-| `PROVIDER_CREDENTIALS_KEY` | Falls back to `BETTER_AUTH_SECRET`                          | Secret used to derive the WebCrypto AES-256-GCM key encrypting provider/S3 credentials.                 |
-| `INTERNAL_CONTROL_SECRET`  | `dev-internal-gateway-secret`                               | Shared secret verifying Gateway → Control Plane `/internal/*` requests.                                 |
-| `AUTO_BOOTSTRAP_SCHEMA`    | unset                                                       | Set to `"1"` on Vercel Fluid Compute or Cloudflare Workers to run idempotent DDL migrations on startup. |
-| `SEED_LOCAL_DEFAULTS`      | enabled (`"0"` in container)                                | Set to `"0"` to skip seeding the local catalog, operator account and dev key (redone on every start).   |
-| `BOOTSTRAP_DEV_API_KEY`    | `ngpu_sk_local_dev_harness_key_0001`                        | Deterministic local harness key seeded when `SEED_LOCAL_DEFAULTS != "0"`.                               |
-| `DEFAULT_MODEL_S3_URI`     | `s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | Default `s3Uri` seeded for `qwen-coder` in local mode.                                                  |
-| `DEFAULT_IDLE_TIMEOUT_SEC` | `600`                                                       | Default `idleTimeoutSec` seeded for `dep-qwen-coder-local`.                                             |
+| Variable                   | Default (Dev)                                               | Description                                                                                                                                        |
+| :------------------------- | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`             | `../../.data/pglite` (`memory://` on Fluid Compute)         | `postgresql://...` (Neon Serverless) or filesystem path / `memory://` (PGlite).                                                                    |
+| `CONTROL_PLANE_HOST`       | `127.0.0.1` (`0.0.0.0` in container)                        | Bind address for standalone Bun server (`src/server.ts`).                                                                                          |
+| `CONTROL_PLANE_PORT`       | `3001`                                                      | Listen port for standalone Bun server (`src/server.ts`).                                                                                           |
+| `BETTER_AUTH_SECRET`       | Dev fallback                                                | Secret used by Better Auth to sign sessions and tokens (`32+` chars in prod).                                                                      |
+| `BETTER_AUTH_URL`          | `http://127.0.0.1:3001` (or request origin)                 | Canonical public URL of the Control Plane.                                                                                                         |
+| `PROVIDER_CREDENTIALS_KEY` | Falls back to `BETTER_AUTH_SECRET`                          | Secret used to derive the WebCrypto AES-256-GCM key encrypting provider/S3 credentials.                                                            |
+| `INTERNAL_CONTROL_SECRET`  | `dev-internal-gateway-secret`                               | Shared secret verifying Gateway → Control Plane `/internal/*` requests.                                                                            |
+| `AUTO_BOOTSTRAP_SCHEMA`    | unset                                                       | Set to `"1"` on Vercel Fluid Compute or Cloudflare Workers to run idempotent DDL migrations on startup.                                            |
+| `SEED_LOCAL_DEFAULTS`      | enabled (`"0"` in container)                                | Set to `"0"` to skip seeding the local catalog, operator account, and bootstrap dev key (preserves existing key revocation state across restarts). |
+| `BOOTSTRAP_DEV_API_KEY`    | `ngpu_sk_local_dev_harness_key_0001`                        | Deterministic local harness key seeded when `SEED_LOCAL_DEFAULTS != "0"`.                                                                          |
+| `DEFAULT_MODEL_S3_URI`     | `s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | Default `s3Uri` seeded for `qwen-coder` in local mode.                                                                                             |
+| `DEFAULT_IDLE_TIMEOUT_SEC` | `600`                                                       | Default `idleTimeoutSec` seeded for `dep-qwen-coder-local`.                                                                                        |
 
 ### Gateway & Provisioner (`crates/gateway`, `crates/provisioner`)
 

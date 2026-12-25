@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bootstrapSchema, computeProviders, createDatabase, eq } from "@neargpu/db";
+import { apikey, bootstrapSchema, computeProviders, createDatabase, eq } from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
 import { decryptProviderCredentials, encryptProviderCredentials } from "./crypto.ts";
@@ -942,6 +942,250 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(resolvedGangTopo.provider.endpointUrl).toBe(
         "gang://mac-studio-0,mac-studio-1?transport=auto",
       );
+
+      // 13. Catalog PATCH/DELETE routes & draft-dflash2 validation (preserving usage_events)
+      const missingDflashUriRes = await app.request(
+        "http://localhost:3001/api/v1/models/qwen-coder",
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({
+            engineConfig: {
+              speculativeDecoding: {
+                mode: "draft-dflash2",
+              },
+            },
+          }),
+        },
+      );
+      expect(missingDflashUriRes.status).toBe(400);
+
+      const unknownPatchRes = await app.request(
+        "http://localhost:3001/api/v1/models/does-not-exist",
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({ vramRequiredMb: 8192 }),
+        },
+      );
+      expect(unknownPatchRes.status).toBe(404);
+
+      const patchQwenRes = await app.request("http://localhost:3001/api/v1/models/qwen-coder", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
+        },
+        body: JSON.stringify({
+          vramRequiredMb: 6144,
+          engineConfig: {
+            contextLength: 65536,
+            speculativeDecoding: {
+              mode: "draft-dflash2",
+              draftModelS3Uri: "s3://inference-weights/dflash2-draft.gguf",
+              nMax: 7,
+              draftSampling: "probabilistic",
+            },
+            extraArgs: ["--reasoning-effort", "low"],
+          },
+        }),
+      });
+      expect(patchQwenRes.status).toBe(200);
+
+      const resolvedPatchedQwen = (await (
+        await app.request("http://localhost:3001/internal/deployments/qwen-coder", {
+          headers: { "x-internal-secret": "test-gateway-secret" },
+        })
+      ).json()) as {
+        model: {
+          vramRequiredMb: number;
+          engineConfig: {
+            contextLength: number;
+            toolCallGrammar: boolean;
+            cacheReuseTokens: number;
+            speculativeDecoding?: {
+              mode: string;
+              draftModelS3Uri?: string;
+              nMax?: number;
+              draftSampling?: string;
+            };
+            extraArgs?: string[];
+          };
+        };
+      };
+      expect(resolvedPatchedQwen.model.vramRequiredMb).toBe(6144);
+      expect(resolvedPatchedQwen.model.engineConfig.contextLength).toBe(65536);
+      expect(resolvedPatchedQwen.model.engineConfig.toolCallGrammar).toBe(true);
+      expect(resolvedPatchedQwen.model.engineConfig.cacheReuseTokens).toBe(256);
+      expect(resolvedPatchedQwen.model.engineConfig.speculativeDecoding).toEqual({
+        mode: "draft-dflash2",
+        draftModelS3Uri: "s3://inference-weights/dflash2-draft.gguf",
+        nMax: 7,
+        draftSampling: "probabilistic",
+      });
+      expect(resolvedPatchedQwen.model.engineConfig.extraArgs).toEqual([
+        "--reasoning-effort",
+        "low",
+      ]);
+
+      // Clearing speculativeDecoding via `null` preserves remaining engineConfig fields
+      const clearSpecRes = await app.request("http://localhost:3001/api/v1/models/qwen-coder", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${bearerToken}`,
+        },
+        body: JSON.stringify({
+          engineConfig: {
+            speculativeDecoding: null,
+          },
+        }),
+      });
+      expect(clearSpecRes.status).toBe(200);
+      const clearedBody = (await clearSpecRes.json()) as {
+        model: {
+          engineConfig: {
+            contextLength: number;
+            speculativeDecoding?: unknown;
+            extraArgs?: string[];
+          };
+        };
+      };
+      expect(clearedBody.model.engineConfig.contextLength).toBe(65536);
+      expect(clearedBody.model.engineConfig.speculativeDecoding).toBeUndefined();
+      expect(clearedBody.model.engineConfig.extraArgs).toEqual(["--reasoning-effort", "low"]);
+
+      // Delete deployment (`DELETE /api/v1/deployments/:id`) and model (`DELETE /api/v1/models/:id`)
+      const delDepRes = await app.request(
+        "http://localhost:3001/api/v1/deployments/dep-qwen-coder-mac",
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        },
+      );
+      expect(delDepRes.status).toBe(200);
+      const delDepRepeatRes = await app.request(
+        "http://localhost:3001/api/v1/deployments/dep-qwen-coder-mac",
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        },
+      );
+      expect(delDepRepeatRes.status).toBe(404);
+
+      // Deleting a model cascades its deployments while preserving historical usage_events
+      const delModelRes = await app.request("http://localhost:3001/api/v1/models/qwen3-coder-30b", {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      expect(delModelRes.status).toBe(200);
+      const delModelRepeatRes = await app.request(
+        "http://localhost:3001/api/v1/models/qwen3-coder-30b",
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${bearerToken}` },
+        },
+      );
+      expect(delModelRepeatRes.status).toBe(404);
+      const deletedTopoRes = await app.request(
+        "http://localhost:3001/internal/deployments/qwen3-coder-30b",
+        { headers: { "x-internal-secret": "test-gateway-secret" } },
+      );
+      expect(deletedTopoRes.status).toBe(404);
+
+      const preservedUsageRes = (await (
+        await app.request("http://localhost:3001/api/v1/usage?modelId=qwen3-coder-30b")
+      ).json()) as { usage: Array<{ modelId: string; promptTokens: number }> };
+      expect(preservedUsageRes.usage.length).toBe(1);
+      expect(preservedUsageRes.usage[0]?.promptTokens).toBe(1024);
+    } finally {
+      await close();
+    }
+  });
+
+  test("seedDefaultLocalCatalog idempotently seeds bootstrap dev key and preserves revoked state across restarts", async () => {
+    const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+    try {
+      await bootstrapSchema(db, pglite);
+      const auth = createAuth(db, {
+        baseURL: "http://localhost:3001",
+        secret: "test-secret-with-at-least-32-characters-long!!",
+      });
+      const rawDevKey = "ngpu_sk_local_dev_harness_key_0001";
+
+      // 1. Two startup passes create only a single `apikey` row
+      await seedDefaultLocalCatalog(db, auth, { bootstrapDevApiKey: rawDevKey });
+      await seedDefaultLocalCatalog(db, auth, { bootstrapDevApiKey: rawDevKey });
+
+      const app = createControlPlaneApp({
+        db,
+        auth,
+        internalSharedSecret: "test-gateway-secret",
+        credentialsEncryptionSecret: "test-provider-encryption-secret!!",
+      });
+
+      const initialRows = await db.select().from(apikey);
+      expect(initialRows.length).toBe(1);
+      expect(initialRows[0]?.enabled).toBe(true);
+
+      const verifyBefore = (await (
+        await app.request("http://localhost:3001/internal/verify-key", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-internal-secret": "test-gateway-secret",
+          },
+          body: JSON.stringify({ token: rawDevKey }),
+        })
+      ).json()) as { valid: boolean };
+      expect(verifyBefore.valid).toBe(true);
+
+      // 2. Sign in as seeded operator and revoke the dev key
+      const signInRes = await app.request("http://localhost:3001/api/auth/sign-in/email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: "operator@local.inference",
+          password: "local-operator-password-123!",
+        }),
+      });
+      expect(signInRes.status).toBe(200);
+      const signInBody = (await signInRes.json()) as { token: string };
+      const operatorToken = signInRes.headers.get("set-auth-token") ?? signInBody.token;
+
+      const revokeRes = await app.request(
+        `http://localhost:3001/api/v1/keys/${initialRows[0]!.id}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${operatorToken}` },
+        },
+      );
+      expect(revokeRes.status).toBe(200);
+
+      // 3. Re-running `seedDefaultLocalCatalog` on restart must NOT resurrect or duplicate the key
+      await seedDefaultLocalCatalog(db, auth, { bootstrapDevApiKey: rawDevKey });
+
+      const rowsAfterRestart = await db.select().from(apikey);
+      expect(rowsAfterRestart.length).toBe(1);
+      expect(rowsAfterRestart[0]?.enabled).toBe(false);
+
+      const verifyAfterRestart = (await (
+        await app.request("http://localhost:3001/internal/verify-key", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-internal-secret": "test-gateway-secret",
+          },
+          body: JSON.stringify({ token: rawDevKey }),
+        })
+      ).json()) as { valid: boolean };
+      expect(verifyAfterRestart.valid).toBe(false);
     } finally {
       await close();
     }

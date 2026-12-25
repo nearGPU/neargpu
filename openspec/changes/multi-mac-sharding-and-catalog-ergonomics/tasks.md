@@ -2,7 +2,7 @@
 
 ## 1. Control Plane Idempotent Dev-Key Seeding, Catalog `PATCH`/`DELETE` & `"draft-dflash2"`
 
-- [ ] 1.1 Extend `SpeculativeDecodingConfig` (`"draft-dflash2"` and `draftSampling`) in `packages/db` (`src/schema.ts`), implement `ensureBootstrapInferenceApiKey` in `apps/control-plane` (`src/keys.ts`, `src/server.ts`) so `SEED_LOCAL_DEFAULTS` preserves existing key state across restarts without duplicate rows, add `PATCH /api/v1/models/:id`, `DELETE /api/v1/models/:id`, and `DELETE /api/v1/deployments/:id` in `apps/control-plane/src/app.ts`, add unit tests in `apps/control-plane/src/control-plane.test.ts`, and document the new endpoints and `"draft-dflash2"` fields in `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 1.1 Extend `SpeculativeDecodingConfig` (`"draft-dflash2"` and `draftSampling`) in `packages/db` (`src/schema.ts`), implement `ensureBootstrapInferenceApiKey` in `apps/control-plane` (`src/keys.ts`, `src/server.ts`) so `SEED_LOCAL_DEFAULTS` preserves existing key state across restarts without duplicate rows, add `PATCH /api/v1/models/:id`, `DELETE /api/v1/models/:id`, and `DELETE /api/v1/deployments/:id` in `apps/control-plane/src/app.ts`, add unit tests in `apps/control-plane/src/control-plane.test.ts`, and document the new endpoints and `"draft-dflash2"` fields in `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 2. Protocol & Gateway Overflow Shard Streaming & Per-Peer Gang VRAM Metadata
 

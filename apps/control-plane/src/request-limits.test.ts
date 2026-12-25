@@ -123,7 +123,7 @@ const deploymentBody = (id: string, extra: Record<string, unknown>) => ({
 
 describe("Control Plane request limits", () => {
   test("rejects an oversized array in each capped field with a single size issue", async () => {
-    await withSignedInApp(async ({ postJson }) => {
+    await withSignedInApp(async ({ app, bearerToken, postJson }) => {
       const oversized = Array.from({ length: OVERSIZED_LENGTH }, () => 0);
 
       await expectSingleSizeIssue(
@@ -137,6 +137,19 @@ describe("Control Plane request limits", () => {
 
       await expectSingleSizeIssue(
         await postJson("/api/v1/models", modelBody("oversized-model", oversized)),
+        "engineConfig",
+        ARRAY_CAPS.extraArgs,
+      );
+
+      await expectSingleSizeIssue(
+        await app.request(`${BASE_URL}/api/v1/models/qwen-coder`, {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${bearerToken}`,
+          },
+          body: JSON.stringify({ engineConfig: { extraArgs: oversized } }),
+        }),
         "engineConfig",
         ARRAY_CAPS.extraArgs,
       );
