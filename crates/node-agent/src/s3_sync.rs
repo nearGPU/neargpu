@@ -314,6 +314,9 @@ pub async fn seed_file_to_s3_with_credentials(
     let seed_res = async {
         let total_bytes = tokio::fs::metadata(&upload_source_path).await?.len();
 
+        let local_overflow_check_dir = std::env::current_dir()?
+            .join(".data/s3-overflow")
+            .join(&bucket);
         let manifest_key = manifest_key_for(&key);
         if let Ok(existing_obj) = client
             .get_object()
@@ -326,14 +329,26 @@ pub async fn seed_file_to_s3_with_credentials(
             && m.total_bytes == total_bytes
             && m.archive_format == archive_format
         {
-            info!(
-                s3_uri = %s3_uri,
-                total_bytes = total_bytes,
-                s3_shards = m.s3_shard_count,
-                total_shards = m.shard_count,
-                "sharded model weights already present in S3"
-            );
-            return Ok(());
+            let mut overflow_complete = true;
+            if is_local_emu && m.s3_shard_count < m.shard_count {
+                for idx in m.s3_shard_count..m.shard_count {
+                    let safe_shard = shard_key_for(&key, idx).replace('/', "__");
+                    if !local_overflow_check_dir.join(safe_shard).exists() {
+                        overflow_complete = false;
+                        break;
+                    }
+                }
+            }
+            if overflow_complete {
+                info!(
+                    s3_uri = %s3_uri,
+                    total_bytes = total_bytes,
+                    s3_shards = m.s3_shard_count,
+                    total_shards = m.shard_count,
+                    "sharded model weights already present in S3"
+                );
+                return Ok(());
+            }
         }
 
         let shard_count = total_bytes.div_ceil(SHARD_SIZE_BYTES);

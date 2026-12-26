@@ -118,7 +118,7 @@ async function main() {
   });
 
   try {
-    console.log("==> [1/14] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
+    console.log("==> [1/15] Seeding Qwen3-4B GGUF into aws/aws-emulator S3...");
     const seedProc = spawn({
       cmd: ["./target/debug/neargpu-node-agent", "seed-s3", MODEL_LOCAL_PATH, MODEL_S3_URI],
       env: {
@@ -133,7 +133,7 @@ async function main() {
     assert(seedExit === 0, `seed-s3 exited with code ${seedExit}`);
 
     console.log(
-      "==> [2/14] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...",
+      "==> [2/15] Starting Portable Control Plane (Bun + Hono + Better Auth + Drizzle/PGlite)...",
     );
     const cpProc = spawn({
       cmd: ["bun", "apps/control-plane/src/server.ts"],
@@ -152,7 +152,7 @@ async function main() {
     children.push(cpProc);
     await waitForHttpOk(`${CONTROL_PLANE_URL}/health`);
 
-    console.log("==> [3/14] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
+    console.log("==> [3/15] Starting Rust Gateway (:8080/:8081) & Local EC2 Reconciler...");
     const gwProc = spawn({
       cmd: ["./target/debug/neargpu-gateway"],
       env: {
@@ -185,7 +185,7 @@ async function main() {
     children.push(recProc);
 
     console.log(
-      "==> [4/14] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first, Thunderbolt gang, & speculative topologies...",
+      "==> [4/15] Authenticating `ngpu` CLI (`0600` config), verifying key lifecycle, and configuring standby-first, Thunderbolt gang, & speculative topologies...",
     );
     const unauthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`);
     assert(unauthRes.status === 401, `Expected 401 without key, got ${unauthRes.status}`);
@@ -221,7 +221,7 @@ async function main() {
       "--name",
       "e2e-opencode-key",
       "--models",
-      "qwen-coder,qwen-hybrid,qwen-ngram,qwen-gang-mlx,qwen-gang-sharded-dir",
+      "qwen-coder,qwen-hybrid,qwen-ngram,qwen-gang-mlx,qwen-gang-sharded-dir,qwen-splash-e2e",
     ]);
     console.log(`    Issued key via ngpu CLI: ${apiKey.slice(0, 14)}... (id=${apiKeyId})`);
 
@@ -477,7 +477,7 @@ async function main() {
     console.log("    Verified initial scale = 0 (zero active GPU workers).");
 
     console.log(
-      "==> [5/14] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...",
+      "==> [5/15] Sending Cold-Start Streaming Tool-Call Request (Scale 0 -> 1 via aws-emulator EC2 + S3)...",
     );
     const t0 = performance.now();
     const streamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
@@ -570,7 +570,7 @@ async function main() {
       `    Active Worker: ${fleetWarm.workers[0]!.workerId} (EC2 ${fleetWarm.workers[0]!.providerInstanceId})`,
     );
 
-    console.log("==> [6/14] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
+    console.log("==> [6/15] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
     const tWarm = performance.now();
     const warmRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
       method: "POST",
@@ -599,7 +599,7 @@ async function main() {
       `    Warm response in ${warmMs}ms: "${warmJson.choices[0]?.message.content.trim()}"`,
     );
 
-    console.log("==> [7/14] Running real `opencode` CLI harness against private gateway...");
+    console.log("==> [7/15] Running real `opencode` CLI harness against private gateway...");
     const ocTmpHome = "/tmp/neargpu-opencode-home";
     const ocWorkdir = "/tmp/neargpu-opencode-work";
     await Bun.$`mkdir -p ${ocTmpHome} ${ocWorkdir}`.quiet();
@@ -642,7 +642,7 @@ async function main() {
     assert(ocExit === 0 && ocStdout.toUpperCase().includes("PONG"), "OpenCode CLI run failed");
 
     console.log(
-      "==> [8/14] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
+      "==> [8/15] Running offline `@neargpu/bench` (`local-polyglot`, TS + Rust) baseline against live Metal worker...",
     );
     const baselineScorecardPath = join(cliTmpDir, "baseline-scorecard.json");
     const benchOutDir = await mkdtemp(join(tmpdir(), "neargpu-e2e-bench-"));
@@ -690,7 +690,7 @@ async function main() {
     }
 
     console.log(
-      `==> [9/14] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
+      `==> [9/15] Waiting ${IDLE_TIMEOUT_SEC + 4}s for primary EC2 Idle Scale-to-Zero Reaper...`,
     );
     await Bun.sleep((IDLE_TIMEOUT_SEC + 4) * 1000);
 
@@ -701,7 +701,7 @@ async function main() {
     );
 
     console.log(
-      "==> [10/14] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel), streaming Metal inference & N-gram speculative decoding...",
+      "==> [10/15] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel), streaming Metal inference & N-gram speculative decoding...",
     );
     const standbyProc = spawn({
       cmd: [
@@ -876,7 +876,7 @@ async function main() {
     );
 
     console.log(
-      "==> [11/14] Verifying explicit multi-provider targeting (`GET /v1/models`, `model@provider`, `x-ngpu-provider`, and provider-pinned `ngpu_sk_...` key)...",
+      "==> [11/15] Verifying explicit multi-provider targeting (`GET /v1/models`, `model@provider`, `x-ngpu-provider`, and provider-pinned `ngpu_sk_...` key)...",
     );
     const modelsListRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/models`, {
       headers: { Authorization: `Bearer ${apiKey}` },
@@ -1054,7 +1054,7 @@ async function main() {
     );
 
     console.log(
-      "==> [12/14] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
+      "==> [12/15] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
     );
     standbyProc.kill("SIGTERM");
     await standbyProc.exited;
@@ -1181,7 +1181,7 @@ async function main() {
     );
 
     console.log(
-      "==> [13/14] Verifying Rank 0 single-node VRAM OOM-guard failover, directory tar `seed-s3` + networked `/internal/s3-overflow` pull without local `.data/s3-overflow/` access, two-node sharded `gang://` execution, atomic idle unload & follower disconnect fencing...",
+      "==> [13/15] Verifying Rank 0 single-node VRAM OOM-guard failover, directory tar `seed-s3` + networked `/internal/s3-overflow` pull without local `.data/s3-overflow/` access, two-node sharded `gang://` execution, atomic idle unload & follower disconnect fencing...",
     );
     // 13A. First join two 32 GiB (`32768` MiB) gang nodes WITHOUT `MLX_DISTRIBUTED_BIN` and request
     //      48 GiB (`49152` MiB) unsharded GGUF `qwen-gang-mlx` -> Rank 0's VRAM OOM guard must refuse
@@ -1831,7 +1831,405 @@ Bun.serve({
     );
 
     console.log(
-      "==> [14/14] Executing offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) into `aws/aws-emulator` S3 & `ngpu adapt gate` promotion...",
+      "==> [14/15] Verifying opt-in `--engine splash` standby supervision (`0700` persistent cache, `/v1/chat/completions` & `/v1/messages` streaming, tool-schema key order, mid-stream `CancelHttpRequest` disconnect abort, and `SPLASH_SOFT_RELEASE=1` + graceful `SIGTERM` cache flush)...",
+    );
+    await execNgpuJson([
+      "providers",
+      "add",
+      "--id",
+      "splash-mac-e2e",
+      "--name",
+      "E2E Single-Mac Splash Standby",
+      "--kind",
+      "remote-node",
+      "--endpoint-url",
+      "node://e2e-splash-mac",
+    ]);
+    await execNgpuJson([
+      "models",
+      "push",
+      "--id",
+      "qwen-splash-e2e",
+      "--name",
+      "Qwen4 Splash Supervised Standby",
+      "--engine",
+      "splash",
+      "--s3-uri",
+      SHARDED_DIR_MODEL_S3_URI,
+      "--vram-mb",
+      "16384",
+      "--context-length",
+      "65536",
+      "--extra-arg",
+      "--ane-ffn-share",
+      "--extra-arg",
+      "0.54",
+      "--skip-seed",
+    ]);
+    await execNgpuJson([
+      "deployments",
+      "create",
+      "--id",
+      "dep-qwen-splash-e2e",
+      "--model",
+      "qwen-splash-e2e",
+      "--provider",
+      "splash-mac-e2e",
+      "--max-replicas",
+      "1",
+      "--max-concurrent",
+      "2",
+      "--idle-timeout",
+      String(IDLE_TIMEOUT_SEC),
+    ]);
+
+    const splashStubPath = join(cliTmpDir, "e2e-splash-stub.mjs");
+    const splashStubSource = `#!${process.execPath}
+import { readFile, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const argv = process.argv.slice(2);
+if (argv[0] !== "serve") {
+  throw new Error(\`Expected first argument "serve", got \${JSON.stringify(argv)}\`);
+}
+const argVal = (flag) => {
+  const idx = argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
+};
+const modelPath = argVal("--model");
+const servedName = argVal("--served-model-name");
+const host = argVal("--host") ?? "127.0.0.1";
+const port = Number(argVal("--port") ?? "0");
+const maxContext = argVal("--max-context");
+const decodeGap = argVal("--decode-gap");
+const strictThinking = argVal("--strict-thinking");
+const aneShare = argVal("--ane-ffn-share");
+
+if (
+  servedName !== "qwen-splash-e2e" ||
+  maxContext !== "65536" ||
+  !argv.includes("--persistent-cache") ||
+  decodeGap !== "5000" ||
+  strictThinking !== "auto" ||
+  aneShare !== "0.54"
+) {
+  throw new Error(\`Unexpected splash serve CLI args: \${JSON.stringify(argv)}\`);
+}
+
+const cacheDir = process.env.SPLASH_CACHE_DIR;
+if (!cacheDir || process.env.XDG_CACHE_HOME !== cacheDir) {
+  throw new Error("Missing SPLASH_CACHE_DIR / XDG_CACHE_HOME env on splash serve");
+}
+const cacheMode = (await stat(cacheDir)).mode & 0o777;
+if (cacheMode !== 0o700) {
+  throw new Error(\`Expected 0700 on SPLASH_CACHE_DIR, got \${cacheMode.toString(8)}\`);
+}
+const modelCfg = JSON.parse(await readFile(join(modelPath, "config.json"), "utf8"));
+await writeFile(
+  join(cacheDir, "boot_verified.json"),
+  JSON.stringify({ argv, cacheModeOctal: cacheMode.toString(8), marker: modelCfg.e2e_marker }),
+  "utf8",
+);
+
+const server = Bun.serve({
+  hostname: host,
+  port,
+  async fetch(req) {
+    const u = new URL(req.url);
+    if (u.pathname === "/health") {
+      return Response.json({ status: "ok", engine: "splash" });
+    }
+    if (u.pathname === "/v1/memory/release" && req.method === "POST") {
+      await writeFile(join(cacheDir, "memory_release.marker"), "released\\n", "utf8");
+      return Response.json({ status: "released" });
+    }
+    if (u.pathname === "/v1/chat/completions" && req.method === "POST") {
+      const rawText = await req.text();
+      const body = JSON.parse(rawText);
+      const userPrompt = String(body.messages?.[0]?.content ?? "");
+      if (userPrompt.includes("HOLD_STREAM_FOR_CANCEL")) {
+        let timer = null;
+        const markAborted = async () => {
+          if (timer) clearInterval(timer);
+          timer = null;
+          await writeFile(join(cacheDir, "stream_aborted.marker"), "aborted\\n", "utf8");
+        };
+        req.signal.addEventListener("abort", () => {
+          void markAborted();
+        });
+        const enc = new TextEncoder();
+        const stream = new ReadableStream({
+          start(controller) {
+            const first = JSON.stringify({
+              id: "chatcmpl-splash-cancel",
+              object: "chat.completion.chunk",
+              model: servedName,
+              choices: [{ index: 0, delta: { content: "SPLASH_CANCEL_CHUNK_1 " }, finish_reason: null }],
+            });
+            controller.enqueue(enc.encode(\`data: \${first}\\n\\n\`));
+            timer = setInterval(() => {
+              try {
+                controller.enqueue(enc.encode(": splash-generating\\n\\n"));
+              } catch {
+                void markAborted();
+              }
+            }, 60);
+          },
+          async cancel() {
+            await markAborted();
+          },
+        });
+        return new Response(stream, {
+          headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" },
+        });
+      }
+
+      const zIdx = rawText.indexOf('"zebra":');
+      const bIdx = rawText.indexOf('"beta":');
+      const aIdx = rawText.indexOf('"alpha":');
+      const orderTag =
+        zIdx >= 0 && zIdx < bIdx && bIdx < aIdx ? "KEY_ORDER_ZEBRA_BETA_ALPHA" : "KEY_ORDER_BROKEN";
+      const text = \`SPLASH_OPENAI_STREAM_OK \${orderTag}\`;
+      const chunk = JSON.stringify({
+        id: "chatcmpl-splash",
+        object: "chat.completion.chunk",
+        model: servedName,
+        choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+      });
+      const usage = JSON.stringify({
+        id: "chatcmpl-splash",
+        object: "chat.completion.chunk",
+        model: servedName,
+        choices: [],
+        usage: { prompt_tokens: 42, completion_tokens: 9, total_tokens: 51 },
+      });
+      return new Response(\`data: \${chunk}\\n\\ndata: \${usage}\\n\\ndata: [DONE]\\n\\n\`, {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    }
+    if (u.pathname === "/v1/messages" && req.method === "POST") {
+      const sse = [
+        'event: message_start',
+        'data: {"type":"message_start","message":{"id":"msg_splash_1","type":"message","role":"assistant","model":"qwen-splash-e2e","usage":{"input_tokens":55,"output_tokens":1}}}',
+        '',
+        'event: content_block_start',
+        'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
+        '',
+        'event: content_block_delta',
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"SPLASH_ANTHROPIC_STREAM_OK"}}',
+        '',
+        'event: message_delta',
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":11}}',
+        '',
+        'event: message_stop',
+        'data: {"type":"message_stop"}',
+        '',
+        '',
+      ].join("\\n");
+      return new Response(sse, { headers: { "Content-Type": "text/event-stream" } });
+    }
+    return new Response("Not Found", { status: 404 });
+  },
+});
+
+process.on("SIGTERM", async () => {
+  await writeFile(join(cacheDir, "sigterm_cache_flush.marker"), "flushed\\n", "utf8");
+  server.stop(true);
+  process.exit(0);
+});
+`;
+    await writeFile(splashStubPath, splashStubSource, "utf8");
+    await chmod(splashStubPath, 0o755);
+
+    const splashWorkerCacheDir = join(cliTmpDir, "splash-worker-cache");
+    const splashStandbyProc = spawn({
+      cmd: [
+        "bun",
+        "packages/cli/src/cli.ts",
+        "--config",
+        cliConfigPath,
+        "node",
+        "join",
+        "--node-id",
+        "e2e-splash-mac",
+        "--vram-mb",
+        "32768",
+        "--cache-dir",
+        splashWorkerCacheDir,
+        "--once",
+      ],
+      env: {
+        ...process.env,
+        AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
+        SPLASH_BIN: splashStubPath,
+        SPLASH_SOFT_RELEASE: "1",
+      },
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    children.push(splashStandbyProc);
+
+    for (let i = 0; i < 40; i += 1) {
+      const snap = await execNgpuJson<{
+        standbyNodes: Array<{ nodeId: string }>;
+      }>(["fleet"]);
+      if (snap.standbyNodes.some((n) => n.nodeId === "e2e-splash-mac")) {
+        break;
+      }
+      await Bun.sleep(200);
+    }
+
+    // 14A. OpenAI `/v1/chat/completions` streaming + nested tool-schema JSON key order preservation
+    const splashOpenAiBody =
+      '{"model":"qwen-splash-e2e@splash-mac-e2e","stream":true,"tools":[{"type":"function","function":{"name":"edit_file","parameters":{"type":"object","properties":{"zebra":{"type":"string"},"beta":{"type":"number"},"alpha":{"type":"boolean"}}}}}],"messages":[{"role":"user","content":"Verify Splash OpenAI SSE and key ordering"}]}';
+    const splashOpenAiRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: splashOpenAiBody,
+    });
+    assert(splashOpenAiRes.ok, `Splash /v1/chat/completions failed: ${splashOpenAiRes.status}`);
+    const splashOpenAiText = collectSseTextContent(await splashOpenAiRes.text());
+    console.log(`    Splash OpenAI streamed response: "${splashOpenAiText.trim()}"`);
+    assert(
+      splashOpenAiText.includes("SPLASH_OPENAI_STREAM_OK") &&
+        splashOpenAiText.includes("KEY_ORDER_ZEBRA_BETA_ALPHA"),
+      `Expected SPLASH_OPENAI_STREAM_OK + KEY_ORDER_ZEBRA_BETA_ALPHA, got "${splashOpenAiText}"`,
+    );
+
+    const splashCacheDir = join(splashWorkerCacheDir, "splash-cache");
+    const splashCacheStat = await stat(splashCacheDir);
+    assert(
+      (splashCacheStat.mode & 0o777) === 0o700,
+      `Expected 0700 on ${splashCacheDir}, got ${(splashCacheStat.mode & 0o777).toString(8)}`,
+    );
+    assert(
+      await Bun.file(join(splashCacheDir, "boot_verified.json")).exists(),
+      "Expected boot_verified.json written by SPLASH_BIN stub",
+    );
+
+    // 14B. Anthropic `/v1/messages` streaming through the same warm Splash worker
+    const splashAnthRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": apiKey,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: "qwen-splash-e2e",
+        max_tokens: 128,
+        stream: true,
+        system: "You are a concise Apple Silicon systems engineer.",
+        messages: [{ role: "user", content: "Verify Anthropic SSE on Splash" }],
+      }),
+    });
+    assert(splashAnthRes.ok, `Splash /v1/messages failed: ${splashAnthRes.status}`);
+    const splashAnthSse = await splashAnthRes.text();
+    assert(
+      splashAnthSse.includes("SPLASH_ANTHROPIC_STREAM_OK"),
+      `Expected SPLASH_ANTHROPIC_STREAM_OK in Anthropic SSE stream, got "${splashAnthSse}"`,
+    );
+
+    // 14C. Mid-stream client disconnect (`AbortController.abort()`) -> `CancelHttpRequest` aborts Splash stream immediately!
+    const cancelAc = new AbortController();
+    const cancelStreamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: "qwen-splash-e2e",
+        stream: true,
+        messages: [{ role: "user", content: "HOLD_STREAM_FOR_CANCEL" }],
+      }),
+      signal: cancelAc.signal,
+    });
+    assert(cancelStreamRes.ok && cancelStreamRes.body !== null, "Expected cancel stream 200 OK");
+    const cancelReader = cancelStreamRes.body.getReader();
+    const textDecoder = new TextDecoder();
+    let cancelAccum = "";
+    while (true) {
+      const { value, done } = await cancelReader.read();
+      if (done) break;
+      cancelAccum += textDecoder.decode(value, { stream: true });
+      if (cancelAccum.includes("SPLASH_CANCEL_CHUNK_1")) {
+        break;
+      }
+    }
+    assert(
+      cancelAccum.includes("SPLASH_CANCEL_CHUNK_1"),
+      `Expected initial chunk before abort, got "${cancelAccum}"`,
+    );
+    cancelAc.abort();
+
+    const streamAbortedMarker = join(splashCacheDir, "stream_aborted.marker");
+    for (let i = 0; i < 40; i += 1) {
+      const snap = await execNgpuJson<{
+        workers: Array<{ modelId: string; inFlight: number }>;
+      }>(["fleet"]);
+      const splashWrk = snap.workers.find((w) => w.modelId === "qwen-splash-e2e");
+      if ((await Bun.file(streamAbortedMarker).exists()) && splashWrk?.inFlight === 0) {
+        break;
+      }
+      await Bun.sleep(100);
+    }
+    assert(
+      await Bun.file(streamAbortedMarker).exists(),
+      "Expected CancelHttpRequest to abort local Splash HTTP stream immediately upon client disconnect",
+    );
+    const afterCancelSnap = await execNgpuJson<{
+      workers: Array<{ modelId: string; inFlight: number }>;
+    }>(["fleet"]);
+    assert(
+      afterCancelSnap.workers.find((w) => w.modelId === "qwen-splash-e2e")?.inFlight === 0,
+      `Expected inFlight=0 on Splash worker after client disconnect, got ${JSON.stringify(afterCancelSnap)}`,
+    );
+
+    // 14D. Wait for idle StopEngine -> verify `POST /v1/memory/release` (`SPLASH_SOFT_RELEASE=1`) + graceful `SIGTERM` cache flush!
+    console.log(
+      `    Waiting ${IDLE_TIMEOUT_SEC + 3}s for Splash idle StopEngine soft-release & graceful SIGTERM cache flush...`,
+    );
+    await Bun.sleep((IDLE_TIMEOUT_SEC + 3) * 1000);
+    const afterSplashIdle = await execNgpuJson<{
+      workers: unknown[];
+      standbyNodes: Array<{ nodeId: string; busy: boolean }>;
+    }>(["fleet"]);
+    assert(
+      afterSplashIdle.workers.length === 0 &&
+        afterSplashIdle.standbyNodes.some((n) => n.nodeId === "e2e-splash-mac" && !n.busy),
+      `Expected Splash worker unloaded and e2e-splash-mac idle, got ${JSON.stringify(afterSplashIdle)}`,
+    );
+    assert(
+      await Bun.file(join(splashCacheDir, "memory_release.marker")).exists(),
+      "Expected SPLASH_SOFT_RELEASE=1 to invoke POST /v1/memory/release before stopping Splash",
+    );
+    assert(
+      await Bun.file(join(splashCacheDir, "sigterm_cache_flush.marker")).exists(),
+      "Expected graceful SIGTERM handler to flush Splash persistent cache before exit",
+    );
+
+    const splashUsage = await execNgpuJson<{
+      events: number;
+      promptTokens: number;
+      completionTokens: number;
+    }>(["usage", "--model", "qwen-splash-e2e"]);
+    assert(
+      splashUsage.events >= 2 &&
+        splashUsage.promptTokens >= 97 &&
+        splashUsage.completionTokens >= 20,
+      `Expected OpenAI + Anthropic telemetry events for qwen-splash-e2e, got ${JSON.stringify(splashUsage)}`,
+    );
+
+    splashStandbyProc.kill("SIGTERM");
+    await splashStandbyProc.exited;
+    await rm(splashWorkerCacheDir, { recursive: true, force: true });
+
+    console.log(
+      "==> [15/15] Executing offline `ngpu adapt quantize` (`llama-imatrix` + `llama-quantize`) into `aws/aws-emulator` S3 & `ngpu adapt gate` promotion...",
     );
     const calibrationCorpusPath = join(cliTmpDir, "repo-calibration.txt");
     const calibrationText = [
@@ -1928,7 +2326,7 @@ Bun.serve({
     ).json()) as { usage: unknown[] };
 
     console.log(
-      `\n✅ ALL 14 OFFLINE END-TO-END, STANDBY TUNNEL, THUNDERBOLT GANG CLUSTERING, EXPLICIT PROVIDER TARGETING, FAILOVER, SPECULATIVE & ADAPTATION STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
+      `\n✅ ALL 15 OFFLINE END-TO-END, STANDBY TUNNEL, THUNDERBOLT GANG CLUSTERING, SPLASH SUPERVISION, STREAM CANCELLATION, EXPLICIT PROVIDER TARGETING, FAILOVER, SPECULATIVE & ADAPTATION STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,
     );
   } finally {
     await cleanup();

@@ -18,7 +18,7 @@
 
 ## 5. Offline End-to-End Splash Supervision, Graceful Cache Flush & Stream Cancellation Verification
 
-- [ ] 5.1 Extend `scripts/e2e-offline.ts` to verify `--engine splash` standby execution (using a deterministic offline `SPLASH_BIN` stub verifying `0700` persistent cache permissions, supervised flags, streaming `/v1/chat/completions` & `/v1/messages`, and graceful `SIGTERM` cache flush on idle unload) and mid-stream client disconnect `CancelHttpRequest` propagation, verifying `bun run check` and `bun run e2e:offline` pass
+- [x] 5.1 Extend `scripts/e2e-offline.ts` to verify `--engine splash` standby execution (using a deterministic offline `SPLASH_BIN` stub verifying `0700` persistent cache permissions, supervised flags, streaming `/v1/chat/completions` & `/v1/messages`, and graceful `SIGTERM` cache flush on idle unload) and mid-stream client disconnect `CancelHttpRequest` propagation, verifying `bun run check` and `bun run e2e:offline` pass
 
 ## Workflow follow-up
 
