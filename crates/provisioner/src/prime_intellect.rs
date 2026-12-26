@@ -36,6 +36,7 @@ impl ComputeProvider for PrimeIntellectProvider {
                 "gpuCount": 1,
                 "image": req.container_image,
                 "envVars": [
+                    { "key": "WORKER_USE_TUNNEL", "value": "1" },
                     { "key": "WORKER_BOOTSTRAP_JSON", "value": bootstrap_str }
                 ]
             }

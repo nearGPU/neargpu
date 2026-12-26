@@ -420,6 +420,7 @@ async fn run_single_standby_session(
                                     });
                                 }
                             }
+                            GatewayToNodeFrame::CancelHttpRequest { .. } => {}
                         }
                     }
                     Some(Ok(Message::Ping(p))) => {

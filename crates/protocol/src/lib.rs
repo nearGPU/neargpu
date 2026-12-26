@@ -21,6 +21,7 @@ pub enum EngineKind {
     LlamaServer,
     MistralRs,
     Mlx,
+    Splash,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -373,6 +374,8 @@ pub enum GatewayToNodeFrame {
         headers: Vec<(String, String)>,
         body_b64: String,
     },
+    #[serde(rename_all = "camelCase")]
+    CancelHttpRequest { stream_id: String },
 }
 
 #[cfg(test)]
@@ -481,5 +484,30 @@ mod tests {
             dflash_spec.draft_sampling,
             Some(SpeculativeDraftSampling::Probabilistic)
         );
+
+        let splash_json = serde_json::to_string(&EngineKind::Splash).unwrap();
+        assert_eq!(splash_json, "\"splash\"");
+        let parsed_splash: EngineKind = serde_json::from_str(&splash_json).unwrap();
+        assert_eq!(parsed_splash, EngineKind::Splash);
+
+        let cancel_frame = GatewayToNodeFrame::CancelHttpRequest {
+            stream_id: "stream-99".to_string(),
+        };
+        let cancel_raw = serde_json::to_string(&cancel_frame).unwrap();
+        assert_eq!(
+            cancel_raw,
+            r#"{"type":"cancelHttpRequest","streamId":"stream-99"}"#
+        );
+        match serde_json::from_str::<GatewayToNodeFrame>(&cancel_raw).unwrap() {
+            GatewayToNodeFrame::CancelHttpRequest { stream_id } => {
+                assert_eq!(stream_id, "stream-99");
+            }
+            _ => panic!("expected CancelHttpRequest"),
+        }
+
+        // Verify workspace serde_json `preserve_order` retains exact client JSON object key order
+        let ordered_raw = r#"{"zebra":1,"alpha":2,"tools":[{"function":{"parameters":{"z_arg":{},"a_arg":{}}}}]}"#;
+        let ordered_val: serde_json::Value = serde_json::from_str(ordered_raw).unwrap();
+        assert_eq!(serde_json::to_string(&ordered_val).unwrap(), ordered_raw);
     }
 }

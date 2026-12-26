@@ -93,10 +93,11 @@ Run with `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `INTERNAL_CONT
 
 ## 4. Build & Push the CUDA GPU Worker Image
 
-Build the worker image (`neargpu-node-agent` + CUDA `llama-server`, zero inbound ports) for `linux/amd64` GPU hosts and push it to a container registry reachable by your GPU providers:
+Build the worker image (`neargpu-node-agent` + pinned CUDA `llama-server` `ARG LLAMA_CPP_TAG=b13597`, zero inbound ports, `WORKER_USE_TUNNEL=1`) for `linux/amd64` GPU hosts and push it to a container registry reachable by your GPU providers:
 
 ```bash
 docker buildx build --platform linux/amd64 \
+  --build-arg LLAMA_CPP_TAG=b13597 \
   -f infra/containers/worker-cuda.Dockerfile \
   -t ghcr.io/<org>/neargpu-worker-cuda:latest \
   --push .
@@ -180,12 +181,12 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
      --name "Remote Apple Silicon Standby Pool" \
      --kind remote-node
 
-   # Cloud burst/failover provider (RunPod + zero-egress Cloudflare R2)
+   # Cloud burst/failover provider (RunPod REST v2 + zero-egress Cloudflare R2)
    bun run ngpu providers add \
      --id runpod-prod \
      --name "RunPod Secure Cloud" \
      --kind runpod \
-     --endpoint-url https://rest.runpod.io/v1 \
+     --endpoint-url https://api.runpod.io/v2 \
      --region global \
      --api-key "<RUNPOD_API_KEY>" \
      --s3-endpoint-url "https://<acct>.r2.cloudflarestorage.com" \

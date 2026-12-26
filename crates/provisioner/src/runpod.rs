@@ -4,8 +4,9 @@ use async_trait::async_trait;
 use neargpu_protocol::ProviderKind;
 use serde_json::json;
 
-/// Dedicated RunPod GPU Pod REST v1 Provider (`https://rest.runpod.io/v1`).
-/// Provisions secure GPU container pods with `WORKER_BOOTSTRAP_JSON` injected and zero inbound ports.
+/// Dedicated RunPod GPU Pod REST v2 Provider (`https://api.runpod.io/v2`).
+/// Provisions secure GPU container pods with `WORKER_BOOTSTRAP_JSON` and `WORKER_USE_TUNNEL=1`
+/// injected and zero inbound ports.
 pub struct RunPodProvider {
     http: reqwest::Client,
     base_url: String,
@@ -36,15 +37,15 @@ impl ComputeProvider for RunPodProvider {
 
         let body = json!({
             "name": format!("ngpu-{}-{}", req.bootstrap.model_id, req.bootstrap.deployment_id),
-            "cloudType": "SECURE",
-            "computeType": "GPU",
-            "gpuCount": 1,
-            "gpuTypeIds": [req.instance_type],
-            "imageName": req.container_image,
-            "containerDiskInGb": disk_gb,
-            "ports": [],
+            "image": req.container_image,
+            "gpu": {
+                "id": req.instance_type,
+                "count": 1
+            },
+            "disk": disk_gb,
             "env": {
-                "WORKER_BOOTSTRAP_JSON": bootstrap_str
+                "WORKER_BOOTSTRAP_JSON": bootstrap_str,
+                "WORKER_USE_TUNNEL": "1"
             }
         });
 

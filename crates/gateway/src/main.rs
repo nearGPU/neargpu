@@ -641,6 +641,7 @@ mod tests {
                                     let _ = tx.send(worker_id);
                                 }
                             }
+                            GatewayToNodeFrame::CancelHttpRequest { .. } => {}
                         }
                     }
                     Message::Ping(p) => {
@@ -1048,6 +1049,7 @@ mod tests {
                             let _ = ws_sink.send(Message::Text(chunk.into())).await;
                             let _ = ws_sink.send(Message::Text(end.into())).await;
                         }
+                        GatewayToNodeFrame::CancelHttpRequest { .. } => {}
                     }
                 }
             }
@@ -1687,6 +1689,7 @@ mod tests {
                                     .unwrap();
                                 let _ = ws_sink.send(Message::Text(stopped.into())).await;
                             }
+                            GatewayToNodeFrame::CancelHttpRequest { .. } => {}
                         }
                     }
                 }
@@ -2225,6 +2228,7 @@ mod tests {
                                     .unwrap();
                                 let _ = ws_sink.send(Message::Text(stopped.into())).await;
                             }
+                            GatewayToNodeFrame::CancelHttpRequest { .. } => {}
                         }
                     }
                 }

@@ -6,7 +6,7 @@
 
 ## 2. Protocol, RunPod REST v2, Cloud Tunnel Environment & Pinned CUDA Container
 
-- [ ] 2.1 Enable `serde_json` `preserve_order` in workspace `Cargo.toml`, add `EngineKind::Splash` and `GatewayToNodeFrame::CancelHttpRequest` in `crates/protocol/src/lib.rs`, migrate `RunPodProvider` (`crates/provisioner/src/runpod.rs`, `crates/provisioner/src/lib.rs`) to `https://api.runpod.io/v2`, inject `WORKER_USE_TUNNEL=1` across cloud container launch specs (`RunPodProvider`, `AkashProvider`, `PrimeIntellectProvider`, `AwsEc2Provider` Docker `cloud-init`) and `infra/containers/worker-cuda.Dockerfile` (pinning `ARG LLAMA_CPP_TAG=b13597`), add Rust unit tests in `crates/protocol` and `crates/provisioner`, and update `docs/cloud-deployment.md` and `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 2.1 Enable `serde_json` `preserve_order` in workspace `Cargo.toml`, add `EngineKind::Splash` and `GatewayToNodeFrame::CancelHttpRequest` in `crates/protocol/src/lib.rs`, migrate `RunPodProvider` (`crates/provisioner/src/runpod.rs`, `crates/provisioner/src/lib.rs`) to `https://api.runpod.io/v2`, inject `WORKER_USE_TUNNEL=1` across cloud container launch specs (`RunPodProvider`, `AkashProvider`, `PrimeIntellectProvider`, `AwsEc2Provider` Docker `cloud-init`) and `infra/containers/worker-cuda.Dockerfile` (pinning `ARG LLAMA_CPP_TAG=b13597`), add Rust unit tests in `crates/protocol` and `crates/provisioner`, and update `docs/cloud-deployment.md` and `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 3. Worker Runtime `SplashBackend`, Graceful `SIGTERM` Drain, Per-Chunk Idle Timeout & Stream Cancellation
 

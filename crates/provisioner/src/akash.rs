@@ -33,6 +33,7 @@ services:
   inference-worker:
     image: "{image}"
     env:
+      - WORKER_USE_TUNNEL=1
       - WORKER_BOOTSTRAP_JSON={bootstrap_escaped}
 profiles:
   compute:

@@ -30,7 +30,7 @@ export WORKER_BOOTSTRAP_JSON\n\
 if command -v neargpu-node-agent >/dev/null 2>&1; then\n\
   exec neargpu-node-agent\n\
 else\n\
-  exec docker run --rm --gpus all -e WORKER_BOOTSTRAP_JSON \"{container_image}\"\n\
+  exec docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 -e WORKER_BOOTSTRAP_JSON \"{container_image}\"\n\
 fi\n"
     ))
 }

@@ -1199,7 +1199,7 @@ impl EngineBackend for MlxBackend {
 
 pub fn build_engine_backend(kind: &EngineKind) -> Box<dyn EngineBackend> {
     match kind {
-        EngineKind::LlamaServer => Box::new(LlamaServerBackend::new()),
+        EngineKind::LlamaServer | EngineKind::Splash => Box::new(LlamaServerBackend::new()),
         EngineKind::MistralRs => Box::new(MistralRsBackend::new()),
         EngineKind::Mlx => Box::new(MlxBackend::new()),
     }

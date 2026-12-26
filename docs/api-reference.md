@@ -120,7 +120,7 @@ curl http://127.0.0.1:3001/api/v1/providers
       "organizationId": null,
       "name": "RunPod Secure Cloud",
       "kind": "runpod",
-      "endpointUrl": "https://rest.runpod.io/v1",
+      "endpointUrl": "https://api.runpod.io/v2",
       "region": "global",
       "enabled": true,
       "createdAt": "2026-12-06T12:00:00.000Z",
@@ -487,6 +487,7 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 | Variable                       | Default                                                     | Description                                                                                                                                    |
 | :----------------------------- | :---------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------- |
 | `WORKER_BOOTSTRAP_JSON`        | _(required in daemon mode)_                                 | Serialized `WorkerBootstrapPayload` injected by the GPU provider or `cloud-init`.                                                              |
+| `WORKER_USE_TUNNEL`            | unset (`"1"` in cloud GPU containers)                       | Set to `"1"` to connect ephemeral cloud workers outbound over `/internal/tunnel` instead of registering a direct HTTP callback URL.            |
 | `WORKER_CACHE_DIR`             | `.data/worker-cache`                                        | Local NVMe/disk directory caching reassembled model weights + `.manifest.json`.                                                                |
 | `LLAMA_SERVER_BIN`             | `/opt/homebrew/bin/llama-server` or `llama-server`          | Path to the `llama.cpp` server binary.                                                                                                         |
 | `LLAMA_IMATRIX_BIN`            | `/opt/homebrew/bin/llama-imatrix` or `/app/llama-imatrix`   | Path to `llama-imatrix` used by `neargpu-node-agent run-job` (`imatrix-quantize`).                                                             |

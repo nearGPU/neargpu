@@ -88,7 +88,7 @@ pub async fn build_provider_from_record(
             record
                 .endpoint_url
                 .clone()
-                .unwrap_or_else(|| "https://rest.runpod.io/v1".to_string()),
+                .unwrap_or_else(|| "https://api.runpod.io/v2".to_string()),
             resolve_api_key(record, "RUNPOD_API_KEY"),
         ))),
         ProviderKind::RemoteNode => Err(anyhow::anyhow!(
@@ -140,7 +140,9 @@ mod tests {
             render_cloud_init_script("ghcr.io/org/worker-cuda:latest", &bootstrap).unwrap();
 
         assert!(script.starts_with("#!/usr/bin/env bash\n"));
-        assert!(script.contains("docker run --rm --gpus all -e WORKER_BOOTSTRAP_JSON"));
+        assert!(script.contains(
+            "docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 -e WORKER_BOOTSTRAP_JSON"
+        ));
 
         let decoded = decode_bootstrap_from_user_data_bytes(script.as_bytes()).unwrap();
         assert_eq!(decoded, bootstrap);
@@ -165,6 +167,7 @@ mod tests {
         };
         let sdl = provider.render_sdl(&req).unwrap();
         assert!(sdl.contains("ram: 24Gi"));
+        assert!(sdl.contains("WORKER_USE_TUNNEL=1"));
         assert!(sdl.contains("WORKER_BOOTSTRAP_JSON="));
         assert!(!sdl.contains("expose:"));
     }
@@ -212,8 +215,18 @@ mod tests {
                     .to_ascii_lowercase()
                     .contains("authorization: bearer rp_per_provider_secret")
             );
-            assert!(req_str.contains("NVIDIA RTX A6000"));
-            assert!(req_str.contains("WORKER_BOOTSTRAP_JSON"));
+            let (_, body_part) = req_str.split_once("\r\n\r\n").unwrap();
+            let parsed_body: serde_json::Value = serde_json::from_str(body_part).unwrap();
+            assert_eq!(parsed_body["image"], "ghcr.io/org/worker-cuda:latest");
+            assert_eq!(parsed_body["gpu"]["id"], "NVIDIA RTX A6000");
+            assert_eq!(parsed_body["gpu"]["count"], 1);
+            assert_eq!(parsed_body["disk"], 48);
+            assert_eq!(parsed_body["env"]["WORKER_USE_TUNNEL"], "1");
+            assert!(
+                parsed_body["env"]["WORKER_BOOTSTRAP_JSON"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
             let resp_body = r#"{"id":"pod_abc123"}"#;
             let http_resp = format!(
                 "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
