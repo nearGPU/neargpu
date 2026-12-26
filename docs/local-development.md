@@ -305,6 +305,24 @@ Thunderbolt 5 RDMA has to be turned on once on each Mac: start up in Recovery, r
 
 For `--engine mistral-rs`, the worker writes a rank-specific `RING_CONFIG` JSON file (`master_ip`, `master_port`, `port`, `right_ip`, `right_port`, `rank`, `world_size`, offsetting `port` by `world_size` so Mac 0's ring data port never collides with `master_port`) and sets `MISTRALRS_NO_NCCL=1`.
 
+### Opt-in Splash engine on a single Apple Silicon Mac (`--engine splash`)
+
+`llama-server` remains the default cross-platform engine, and you can opt into Splash (`incoai/splash` on M3 and newer Macs, or its M1/M2 port on M1 and M2 Macs) per model on a single-Mac standby worker by passing `--engine splash` on `ngpu models push` or `ngpu models update`.
+
+When a request wakes an `--engine splash` deployment, `neargpu-node-agent` resolves `SPLASH_BIN` (defaulting to `/opt/homebrew/bin/splash` or `splash`), creates `<WORKER_CACHE_DIR>/splash-cache` with `0700` permissions, exports `SPLASH_CACHE_DIR` and `XDG_CACHE_HOME`, and starts `splash serve` with `--persistent-cache`, `--decode-gap 5000`, `--strict-thinking auto`, `--max-context`, any S3-synced `--draft-model`, and any custom `--extra-arg` values.
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> First startup after a macOS or Splash update compiles Metal pipelines and can calibrate Neural Engine splits, so `neargpu-node-agent` waits up to `ENGINE_READY_TIMEOUT_SEC` (default `300` seconds for `splash`, `180` seconds for other engines) for `GET /health`. On idle scale-to-zero, the worker optionally calls `POST /v1/memory/release` when `SPLASH_SOFT_RELEASE=1` is set, then sends `SIGTERM` and waits up to `ENGINE_STOP_GRACE_SEC` (default `12` seconds) before `SIGKILL` so persistent prefix checkpoints flush cleanly to disk. Active tunnelled streams reset `UPSTREAM_STREAM_IDLE_TIMEOUT_SEC` (default `300` seconds of silence) on every chunk rather than cutting off after five minutes of wall-clock generation.
+
+```bash
+# Push or switch a single-Mac GGUF or MLX checkpoint folder to the opt-in Splash backend
+SPLASH_BIN=/opt/homebrew/bin/splash \
+  bun run ngpu models update qwen-coder-4b \
+  --engine splash \
+  --context-length 65536
+```
+
 ### Speculative decoding, LoRA mounting & `imatrix` adaptation (`ngpu adapt`)
 
 Enable zero-draft N-gram speculative decoding (`ngram-mod`), attach S3-backed LoRA `.gguf` adapters, or run domain-calibrated importance-matrix quantization (`llama-imatrix` + `llama-quantize`) gated on `@neargpu/bench` scorecards.

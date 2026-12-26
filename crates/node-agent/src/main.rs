@@ -255,8 +255,9 @@ async fn main() -> Result<()> {
         std::env::var("WORKER_CACHE_DIR").unwrap_or_else(|_| ".data/worker-cache".to_string()),
     );
 
-    // 1. Pull base/draft/LoRA weights from S3 and boot local inference engine (`llama-server` or `mistral.rs`)
-    let mut running = sync_and_start_engine(&bootstrap, &cache_dir).await?;
+    // 1. Pull base/draft/LoRA weights from S3 and boot local inference engine (`llama-server`, `splash`, `mistral.rs`, or `mlx`)
+    let running = sync_and_start_engine(&bootstrap, &cache_dir).await?;
+    let mut spawned = SpawnedLocalEngine::from_running(running);
 
     // Optional zero-inbound-port reverse WebSocket tunnel mode (`WORKER_USE_TUNNEL=1`)
     if std::env::var("WORKER_USE_TUNNEL").as_deref() == Ok("1") {
@@ -272,11 +273,7 @@ async fn main() -> Result<()> {
             &bootstrap.gateway_control_url,
             bootstrap.cluster_token.as_deref(),
             registration,
-            SpawnedLocalEngine {
-                base_url: running.base_url,
-                child: Some(running.child),
-                companion_child: running.companion_child,
-            },
+            spawned,
         )
         .await;
     }
@@ -292,7 +289,7 @@ async fn main() -> Result<()> {
         provider_instance_id: provider_instance_id.clone(),
         deployment_id: bootstrap.deployment_id.clone(),
         model_id: bootstrap.model_id.clone(),
-        inference_base_url: running.base_url.clone(),
+        inference_base_url: spawned.base_url.clone(),
         join_token: bootstrap.join_token.clone(),
     });
     if let Some(ref cluster_tok) = bootstrap.cluster_token {
@@ -310,7 +307,7 @@ async fn main() -> Result<()> {
         worker_id = %worker_id,
         instance_id = %provider_instance_id,
         model_id = %bootstrap.model_id,
-        inference_base_url = %running.base_url,
+        inference_base_url = %spawned.base_url,
         "registered READY worker with gateway"
     );
 
@@ -322,19 +319,22 @@ async fn main() -> Result<()> {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                info!(worker_id = %worker_id, "received shutdown signal, stopping engine");
-                let _ = running.child.kill().await;
-                if let Some(ref mut comp) = running.companion_child {
-                    let _ = comp.kill().await;
-                }
+            _ = tunnel::wait_for_shutdown_signal() => {
+                info!(worker_id = %worker_id, "received shutdown signal, gracefully stopping engine");
+                spawned.stop().await;
                 break;
             }
-            status = running.child.wait() => {
+            status = async {
+                spawned
+                    .child
+                    .as_mut()
+                    .expect("active engine child process")
+                    .wait()
+                    .await
+            } => {
                 warn!(worker_id = %worker_id, ?status, "inference engine exited");
-                if let Some(ref mut comp) = running.companion_child {
-                    let _ = comp.kill().await;
-                }
+                spawned.child = None;
+                spawned.stop().await;
                 break;
             }
             _ = interval.tick() => {
@@ -430,6 +430,7 @@ mod tests {
                     base_url: "gang-follower://rank-1".to_string(),
                     child: None,
                     companion_child: None,
+                    soft_release_on_stop: false,
                 })
             }
         }

@@ -23,6 +23,118 @@ pub struct RunningEngine {
     pub base_url: String,
     pub child: Child,
     pub companion_child: Option<Child>,
+    pub soft_release_on_stop: bool,
+}
+
+pub fn resolve_engine_ready_timeout(default_secs: u64) -> Duration {
+    let secs = std::env::var("ENGINE_READY_TIMEOUT_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_secs);
+    Duration::from_secs(secs)
+}
+
+fn extra_args_has_flag(extra_args: &[String], flag: &str) -> bool {
+    let eq_prefix = format!("{flag}=");
+    extra_args
+        .iter()
+        .any(|arg| arg == flag || arg.starts_with(&eq_prefix))
+}
+
+pub fn build_splash_serve_args(
+    model_id: &str,
+    weights_path: &Path,
+    port: u16,
+    cfg: &ModelEngineConfig,
+    draft_weights_path: Option<&Path>,
+) -> Result<Vec<OsString>> {
+    let mut args: Vec<OsString> = vec![
+        "serve".into(),
+        "--model".into(),
+        weights_path.as_os_str().to_os_string(),
+        "--served-model-name".into(),
+        model_id.into(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string().into(),
+        "--max-context".into(),
+        cfg.context_length.to_string().into(),
+    ];
+
+    if !extra_args_has_flag(&cfg.extra_args, "--persistent-cache")
+        && !extra_args_has_flag(&cfg.extra_args, "--no-persistent-cache")
+    {
+        args.push("--persistent-cache".into());
+    }
+    if !extra_args_has_flag(&cfg.extra_args, "--decode-gap") {
+        args.push("--decode-gap".into());
+        args.push("5000".into());
+    }
+    if !extra_args_has_flag(&cfg.extra_args, "--strict-thinking") {
+        args.push("--strict-thinking".into());
+        args.push("auto".into());
+    }
+
+    if let Some(ref spec) = cfg.speculative_decoding
+        && matches!(
+            spec.mode,
+            SpeculativeDecodingMode::DraftSimple
+                | SpeculativeDecodingMode::DraftEagle3
+                | SpeculativeDecodingMode::DraftDflash2
+        )
+        && draft_weights_path.is_none()
+        && !extra_args_has_flag(&cfg.extra_args, "--draft-model")
+    {
+        let mode_str = match spec.mode {
+            SpeculativeDecodingMode::DraftSimple => "draft-simple",
+            SpeculativeDecodingMode::DraftEagle3 => "draft-eagle3",
+            SpeculativeDecodingMode::DraftDflash2 => "draft-dflash2",
+            _ => unreachable!(),
+        };
+        return Err(anyhow!(
+            "speculative mode '{mode_str}' requires synced draft model weights"
+        ));
+    }
+
+    if let Some(draft_path) = draft_weights_path
+        && !extra_args_has_flag(&cfg.extra_args, "--draft-model")
+    {
+        args.push("--draft-model".into());
+        args.push(draft_path.as_os_str().to_os_string());
+    }
+
+    for extra in &cfg.extra_args {
+        args.push(extra.into());
+    }
+
+    Ok(args)
+}
+
+pub async fn ensure_splash_persistent_cache_dir(cache_dir: &Path) -> Result<PathBuf> {
+    let splash_cache_dir = cache_dir.join("splash-cache");
+    tokio::fs::create_dir_all(&splash_cache_dir)
+        .await
+        .with_context(|| {
+            format!(
+                "failed creating Splash persistent cache directory '{}'",
+                splash_cache_dir.display()
+            )
+        })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&splash_cache_dir, std::fs::Permissions::from_mode(0o700))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed setting 0700 permissions on Splash persistent cache directory '{}'",
+                    splash_cache_dir.display()
+                )
+            })?;
+    }
+    Ok(splash_cache_dir)
 }
 
 #[async_trait]
@@ -653,6 +765,7 @@ impl EngineBackend for LlamaServerBackend {
                     base_url: format!("gang-follower://rank-{}", g.rank),
                     child: ring_child,
                     companion_child: None,
+                    soft_release_on_stop: false,
                 });
             }
 
@@ -708,7 +821,7 @@ impl LlamaServerBackend {
         wait_for_http_ready(
             &format!("{base_url}/health"),
             &mut child,
-            Duration::from_secs(90),
+            resolve_engine_ready_timeout(180),
         )
         .await?;
 
@@ -717,6 +830,7 @@ impl LlamaServerBackend {
             base_url,
             child,
             companion_child: None,
+            soft_release_on_stop: false,
         })
     }
 }
@@ -778,6 +892,7 @@ impl EngineBackend for MistralRsBackend {
                 base_url: format!("gang-follower://rank-{rank}"),
                 child,
                 companion_child: None,
+                soft_release_on_stop: false,
             });
         }
 
@@ -785,7 +900,7 @@ impl EngineBackend for MistralRsBackend {
         wait_for_http_ready(
             &format!("{base_url}/v1/models"),
             &mut child,
-            Duration::from_secs(120),
+            resolve_engine_ready_timeout(180),
         )
         .await?;
 
@@ -793,6 +908,7 @@ impl EngineBackend for MistralRsBackend {
             base_url,
             child,
             companion_child: None,
+            soft_release_on_stop: false,
         })
     }
 }
@@ -1033,6 +1149,7 @@ impl EngineBackend for MlxBackend {
                         base_url: format!("gang-follower://rank-{}", g.rank),
                         child,
                         companion_child: None,
+                        soft_release_on_stop: false,
                     });
                 }
             }
@@ -1049,13 +1166,14 @@ impl EngineBackend for MlxBackend {
             wait_for_http_ready(
                 &format!("{base_url}/health"),
                 &mut child,
-                Duration::from_secs(120),
+                resolve_engine_ready_timeout(180),
             )
             .await?;
             return Ok(RunningEngine {
                 base_url,
                 child,
                 companion_child: None,
+                soft_release_on_stop: false,
             });
         }
 
@@ -1103,6 +1221,7 @@ impl EngineBackend for MlxBackend {
                         base_url: format!("gang-follower://rank-{}", g.rank),
                         child,
                         companion_child: None,
+                        soft_release_on_stop: false,
                     });
                 }
             }
@@ -1119,13 +1238,14 @@ impl EngineBackend for MlxBackend {
             wait_for_http_ready(
                 &format!("{base_url}/health"),
                 &mut child,
-                Duration::from_secs(120),
+                resolve_engine_ready_timeout(180),
             )
             .await?;
             return Ok(RunningEngine {
                 base_url,
                 child,
                 companion_child: None,
+                soft_release_on_stop: false,
             });
         }
 
@@ -1171,6 +1291,7 @@ impl EngineBackend for MlxBackend {
                     base_url: format!("gang-follower://rank-{}", g.rank),
                     child: ring_child,
                     companion_child: None,
+                    soft_release_on_stop: false,
                 });
             }
 
@@ -1197,11 +1318,108 @@ impl EngineBackend for MlxBackend {
     }
 }
 
+/// Opt-in Apple Silicon `Splash` (`splash serve`) backend supporting `.gguf` files and unpacked
+/// MLX checkpoint directories with `0700` persistent SSD prefix caching (`--persistent-cache`),
+/// multi-stream `--decode-gap 5000`, `--strict-thinking auto`, S3-synced `--draft-model`, and
+/// optional `SPLASH_SOFT_RELEASE=1` (`POST /v1/memory/release`) before graceful `SIGTERM` stop.
+pub struct SplashBackend {
+    pub binary_path: PathBuf,
+    pub ready_timeout: Duration,
+    pub soft_release_on_stop: bool,
+}
+
+impl SplashBackend {
+    pub fn new() -> Self {
+        let bin = std::env::var("SPLASH_BIN").unwrap_or_else(|_| {
+            if Path::new("/opt/homebrew/bin/splash").exists() {
+                "/opt/homebrew/bin/splash".to_string()
+            } else {
+                "splash".to_string()
+            }
+        });
+        let soft_release_on_stop = std::env::var("SPLASH_SOFT_RELEASE").as_deref() == Ok("1");
+        Self {
+            binary_path: PathBuf::from(bin),
+            ready_timeout: resolve_engine_ready_timeout(300),
+            soft_release_on_stop,
+        }
+    }
+}
+
+#[async_trait]
+impl EngineBackend for SplashBackend {
+    async fn start(
+        &self,
+        model_id: &str,
+        weights_path: &Path,
+        _vram_required_mb: u32,
+        cfg: &ModelEngineConfig,
+        draft_weights_path: Option<&Path>,
+        lora_mounts: &[(PathBuf, f64)],
+        gang: Option<&GangBootstrapConfig>,
+        cache_dir: &Path,
+    ) -> Result<RunningEngine> {
+        if gang.is_some() {
+            return Err(anyhow!(
+                "engine 'splash' does not support multi-node gang:// deployments; use a single-node provider or engine 'mlx'"
+            ));
+        }
+        if !lora_mounts.is_empty() {
+            warn!(
+                lora_count = lora_mounts.len(),
+                "engine 'splash' does not consume GGUF LoRA mounts; pass Splash flags via extraArgs if needed"
+            );
+        }
+
+        let splash_cache_dir = ensure_splash_persistent_cache_dir(cache_dir).await?;
+        let port = find_free_local_port()?;
+        let args = build_splash_serve_args(model_id, weights_path, port, cfg, draft_weights_path)?;
+
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.args(&args)
+            .env("SPLASH_CACHE_DIR", &splash_cache_dir)
+            .env("XDG_CACHE_HOME", &splash_cache_dir)
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+
+        info!(
+            bin = %self.binary_path.display(),
+            port = port,
+            weights = %weights_path.display(),
+            cache_dir = %splash_cache_dir.display(),
+            ready_timeout_sec = self.ready_timeout.as_secs(),
+            "spawning splash serve on Apple Silicon"
+        );
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed spawning {}", self.binary_path.display()))?;
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        wait_for_http_ready(
+            &format!("{base_url}/health"),
+            &mut child,
+            self.ready_timeout,
+        )
+        .await?;
+
+        info!(base_url = %base_url, "splash serve passed /health check");
+        Ok(RunningEngine {
+            base_url,
+            child,
+            companion_child: None,
+            soft_release_on_stop: self.soft_release_on_stop,
+        })
+    }
+}
+
 pub fn build_engine_backend(kind: &EngineKind) -> Box<dyn EngineBackend> {
     match kind {
-        EngineKind::LlamaServer | EngineKind::Splash => Box::new(LlamaServerBackend::new()),
+        EngineKind::LlamaServer => Box::new(LlamaServerBackend::new()),
         EngineKind::MistralRs => Box::new(MistralRsBackend::new()),
         EngineKind::Mlx => Box::new(MlxBackend::new()),
+        EngineKind::Splash => Box::new(SplashBackend::new()),
     }
 }
 
@@ -1842,6 +2060,264 @@ mod tests {
             .expect("Rank 0 ring worker should exit promptly when Rank 1 closes TCP ring")
             .unwrap();
         assert!(rank0_exit.is_ok());
+
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[test]
+    fn builds_splash_serve_args_with_supervised_defaults_draft_model_and_extra_arg_overrides() {
+        let cfg = ModelEngineConfig {
+            context_length: 65536,
+            tool_call_grammar: true,
+            cache_reuse_tokens: 256,
+            speculative_decoding: Some(SpeculativeDecodingConfig {
+                mode: SpeculativeDecodingMode::DraftDflash2,
+                n_min: None,
+                n_max: Some(7),
+                n_match: None,
+                draft_model_s3_uri: Some("s3://inference-weights/qwen4-dflash2.gguf".to_string()),
+                draft_sampling: None,
+            }),
+            extra_args: vec!["--ane-ffn-share".to_string(), "0.54".to_string()],
+        };
+
+        // Missing draft_weights_path when draft mode is configured returns an error
+        assert!(
+            build_splash_serve_args(
+                "qwen4-coder",
+                Path::new("/cache/qwen4.gguf"),
+                18090,
+                &cfg,
+                None,
+            )
+            .is_err()
+        );
+
+        let args = to_strings(
+            build_splash_serve_args(
+                "qwen4-coder",
+                Path::new("/cache/qwen4.gguf"),
+                18090,
+                &cfg,
+                Some(Path::new("/cache/qwen4-dflash2.gguf")),
+            )
+            .unwrap(),
+        );
+        assert_eq!(args.first().map(String::as_str), Some("serve"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--model", "/cache/qwen4.gguf"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--served-model-name", "qwen4-coder"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--max-context", "65536"]));
+        assert!(args.iter().any(|a| a == "--persistent-cache"));
+        assert!(args.windows(2).any(|w| w == ["--decode-gap", "5000"]));
+        assert!(args.windows(2).any(|w| w == ["--strict-thinking", "auto"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--draft-model", "/cache/qwen4-dflash2.gguf"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--ane-ffn-share", "0.54"]));
+
+        // Explicit extra_args overrides avoid duplicate --decode-gap / --strict-thinking flags
+        let override_cfg = ModelEngineConfig {
+            context_length: 32768,
+            tool_call_grammar: true,
+            cache_reuse_tokens: 256,
+            speculative_decoding: None,
+            extra_args: vec![
+                "--decode-gap".to_string(),
+                "2000".to_string(),
+                "--strict-thinking".to_string(),
+                "off".to_string(),
+            ],
+        };
+        let override_args = to_strings(
+            build_splash_serve_args(
+                "qwen4-coder",
+                Path::new("/cache/qwen4.gguf"),
+                18091,
+                &override_cfg,
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            override_args
+                .iter()
+                .filter(|a| a.as_str() == "--decode-gap")
+                .count(),
+            1
+        );
+        assert_eq!(
+            override_args
+                .iter()
+                .filter(|a| a.as_str() == "--strict-thinking")
+                .count(),
+            1
+        );
+        assert!(
+            override_args
+                .windows(2)
+                .any(|w| w == ["--decode-gap", "2000"])
+        );
+        assert!(
+            override_args
+                .windows(2)
+                .any(|w| w == ["--strict-thinking", "off"])
+        );
+    }
+
+    #[tokio::test]
+    async fn splash_backend_enforces_0700_persistent_cache_dir_and_flushes_on_soft_release_and_sigterm()
+     {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ngpu-splash-backend-test-{}", uuid::Uuid::new_v4()));
+        // Pre-create splash-cache with 0755 to verify ensure_splash_persistent_cache_dir tightens it to 0700
+        let pre_cache = tmp_dir.join("splash-cache");
+        tokio::fs::create_dir_all(&pre_cache).await.unwrap();
+        #[cfg(unix)]
+        tokio::fs::set_permissions(&pre_cache, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let boot_dump = tmp_dir.join("splash_boot.json");
+        let release_marker = tmp_dir.join("memory_released.marker");
+        let sigterm_marker = tmp_dir.join("sigterm_flushed.marker");
+        let mock_splash = tmp_dir.join("mock-splash.py");
+
+        let py_stub = format!(
+            r#"#!/usr/bin/env python3
+import json, os, signal, sys, threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+argv = sys.argv[1:]
+port = int(argv[argv.index("--port") + 1])
+with open({boot_dump:?}, "w", encoding="utf-8") as f:
+    json.dump({{
+        "argv": argv,
+        "splash_cache_dir": os.environ.get("SPLASH_CACHE_DIR"),
+        "xdg_cache_home": os.environ.get("XDG_CACHE_HOME"),
+    }}, f)
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *a):
+        return
+    def do_GET(self):
+        if self.path.startswith("/health"):
+            b = b'{{"status":"ok"}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        else:
+            self.send_error(404)
+    def do_POST(self):
+        if self.path.startswith("/v1/memory/release"):
+            with open({release_marker:?}, "w", encoding="utf-8") as f:
+                f.write("released\n")
+            b = b'{{"status":"released"}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+        else:
+            self.send_error(404)
+
+srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+
+def on_sigterm(signum, frame):
+    with open({sigterm_marker:?}, "w", encoding="utf-8") as f:
+        f.write("flushed\n")
+    threading.Thread(target=srv.shutdown, daemon=True).start()
+
+signal.signal(signal.SIGTERM, on_sigterm)
+srv.serve_forever()
+sys.exit(0)
+"#,
+            boot_dump = boot_dump.display().to_string(),
+            release_marker = release_marker.display().to_string(),
+            sigterm_marker = sigterm_marker.display().to_string(),
+        );
+        tokio::fs::write(&mock_splash, py_stub.as_bytes())
+            .await
+            .unwrap();
+        #[cfg(unix)]
+        tokio::fs::set_permissions(&mock_splash, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+
+        let backend = SplashBackend {
+            binary_path: mock_splash,
+            ready_timeout: Duration::from_secs(10),
+            soft_release_on_stop: true,
+        };
+        let cfg = ModelEngineConfig {
+            context_length: 65536,
+            tool_call_grammar: true,
+            cache_reuse_tokens: 256,
+            speculative_decoding: Some(SpeculativeDecodingConfig {
+                mode: SpeculativeDecodingMode::DraftDflash2,
+                n_min: None,
+                n_max: Some(7),
+                n_match: None,
+                draft_model_s3_uri: Some("s3://inference-weights/draft.gguf".to_string()),
+                draft_sampling: None,
+            }),
+            extra_args: vec!["--cache-history-spacing".to_string(), "8192".to_string()],
+        };
+
+        let running = backend
+            .start(
+                "qwen4-35b-splash",
+                Path::new("/tmp/qwen4-mlx-dir"),
+                24576,
+                &cfg,
+                Some(Path::new("/tmp/qwen4-draft.gguf")),
+                &[],
+                None,
+                &tmp_dir,
+            )
+            .await
+            .unwrap();
+        assert!(running.soft_release_on_stop);
+
+        #[cfg(unix)]
+        {
+            let mode = tokio::fs::metadata(&pre_cache)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "Splash persistent cache dir must enforce 0700");
+        }
+
+        let boot_info: Value =
+            serde_json::from_slice(&tokio::fs::read(&boot_dump).await.unwrap()).unwrap();
+        let expected_cache_str = pre_cache.display().to_string();
+        assert_eq!(boot_info["splash_cache_dir"], expected_cache_str);
+        assert_eq!(boot_info["xdg_cache_home"], expected_cache_str);
+
+        let mut spawned = crate::tunnel::SpawnedLocalEngine::from_running(running);
+        spawned.stop_with_grace(Duration::from_secs(5)).await;
+
+        assert!(
+            release_marker.exists(),
+            "expected POST /v1/memory/release before stop when SPLASH_SOFT_RELEASE=1"
+        );
+        assert!(
+            sigterm_marker.exists(),
+            "expected graceful SIGTERM handler to flush state before process exit"
+        );
 
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
