@@ -967,6 +967,28 @@ def render_prompt(messages):
         return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     return "\n".join(f"{m.get('role','user')}: {m.get('content','')}" for m in messages) + "\nassistant:"
 
+# Every rank must leave this loop on the same token. A rank that stops alone leaves the others in
+# the middle of the reply, and the next request then mixes with what they are still computing.
+# So with every token the ranks add up a stop flag, and all of them act on the previous token's sum.
+# That sum is already there, so reading it does not hold up the token that is being computed.
+def generate(prompt, max_tokens, on_token=None):
+    stop, error, agreed = False, None, None
+    for resp in mlx_lm.stream_generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens):
+        if on_token is not None and not stop:
+            try:
+                stop = not on_token(resp)
+            except Exception as e:
+                stop, error = True, e
+        if world > 1:
+            previous, agreed = agreed, mx.distributed.all_sum(mx.array(int(stop)), group=group)
+            mx.async_eval(agreed)
+            if previous is not None and previous.item() > 0:
+                break
+        elif stop:
+            break
+    if error is not None:
+        raise error
+
 if args.headless_worker or rank > 0:
     while True:
         try:
@@ -981,8 +1003,7 @@ if args.headless_worker or rank > 0:
         req = json.loads(line)
         if req.get("cmd") == "stop":
             break
-        for _ in mlx_lm.stream_generate(model, tokenizer, prompt=req["prompt"], max_tokens=req.get("max_tokens", 512)):
-            pass
+        generate(req["prompt"], req.get("max_tokens", 512))
     sys.exit(0)
 
 followers = []
@@ -1000,7 +1021,10 @@ gen_lock = threading.Lock()
 def broadcast_cmd(payload):
     raw = (json.dumps(payload) + "\n").encode("utf-8")
     for c in followers:
-        c.sendall(raw)
+        try:
+            c.sendall(raw)
+        except OSError as e:
+            raise RuntimeError("lost the connection to a gang follower") from e
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):
@@ -1030,45 +1054,58 @@ class Handler(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(n) or b"{}")
         prompt = render_prompt(req.get("messages", []))
         max_tokens = int(req.get("max_tokens") or 512)
-        stream = bool(req.get("stream", False))
         with gen_lock:
-            broadcast_cmd({"cmd": "gen", "prompt": prompt, "max_tokens": max_tokens})
+            try:
+                if not self.client_left():
+                    self.reply(prompt, max_tokens, bool(req.get("stream", False)))
+            except ConnectionError:
+                pass
+    def client_left(self):
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+    def send_event(self, event):
+        self.wfile.write(f"data: {event}\n\n".encode("utf-8"))
+        self.wfile.flush()
+    def reply(self, prompt, max_tokens, stream):
+        pieces = []
+        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        def on_token(resp):
+            p_toks = getattr(resp, "prompt_tokens", usage["prompt_tokens"])
+            c_toks = getattr(resp, "generation_tokens", usage["completion_tokens"] + 1)
+            usage.update(prompt_tokens=p_toks, completion_tokens=c_toks, total_tokens=p_toks + c_toks)
             if stream:
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                p_toks = 0
-                c_toks = 0
-                for resp in mlx_lm.stream_generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens):
-                    p_toks = getattr(resp, "prompt_tokens", p_toks)
-                    c_toks = getattr(resp, "generation_tokens", c_toks + 1)
-                    chunk = {"id": "chatcmpl-mlx", "object": "chat.completion.chunk", "model": args.alias, "choices": [{"index": 0, "delta": {"content": resp.text}, "finish_reason": None}]}
-                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
-                    self.wfile.flush()
-                usage_chunk = {"id": "chatcmpl-mlx", "object": "chat.completion.chunk", "model": args.alias, "choices": [], "usage": {"prompt_tokens": p_toks, "completion_tokens": c_toks, "total_tokens": p_toks + c_toks}}
-                self.wfile.write(f"data: {json.dumps(usage_chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
-                self.wfile.flush()
+                self.send_event(json.dumps({"id": "chatcmpl-mlx", "object": "chat.completion.chunk", "model": args.alias, "choices": [{"index": 0, "delta": {"content": resp.text}, "finish_reason": None}]}))
             else:
-                pieces = []
-                p_toks = 0
-                c_toks = 0
-                for resp in mlx_lm.stream_generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens):
-                    pieces.append(resp.text)
-                    p_toks = getattr(resp, "prompt_tokens", p_toks)
-                    c_toks = getattr(resp, "generation_tokens", c_toks + 1)
-                body = json.dumps({
-                    "id": "chatcmpl-mlx",
-                    "object": "chat.completion",
-                    "model": args.alias,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(pieces)}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": p_toks, "completion_tokens": c_toks, "total_tokens": p_toks + c_toks}
-                }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                pieces.append(resp.text)
+            return not self.client_left()
+        if stream:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+        # Nothing may fail between these two lines, or the followers would generate alone.
+        broadcast_cmd({"cmd": "gen", "prompt": prompt, "max_tokens": max_tokens})
+        generate(prompt, max_tokens, on_token)
+        if stream:
+            self.send_event(json.dumps({"id": "chatcmpl-mlx", "object": "chat.completion.chunk", "model": args.alias, "choices": [], "usage": usage}))
+            self.send_event("[DONE]")
+            return
+        body = json.dumps({
+            "id": "chatcmpl-mlx",
+            "object": "chat.completion",
+            "model": args.alias,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(pieces)}, "finish_reason": "stop"}],
+            "usage": usage
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
 "#;
@@ -2266,6 +2303,39 @@ def stream_generate(model, tokenizer, prompt, max_tokens):
             "the follower must stay while no request arrives"
         );
         assert_eq!(gang.ask("after the gap").await, "t0 t1 t2 ");
+        gang.stop().await;
+    }
+
+    #[tokio::test]
+    async fn mlx_driver_stops_every_rank_together_when_a_client_leaves() {
+        // At 2 ms per token this reply would take over three minutes, so the ranks have to cut it short
+        const TOO_LONG: u32 = 100_000;
+        let gang = FakeGang::start(MLX_LM_SHARDED_DRIVER_PY).await;
+
+        // A client that leaves in the middle of a streamed reply
+        let mut streamed = gang.post("streamed", TOO_LONG, true).await;
+        for _ in 0..3 {
+            assert!(streamed.chunk().await.unwrap().is_some());
+        }
+
+        // Another client gives up while it waits for that reply to finish
+        let give_up = Duration::from_millis(300);
+        let queued = tokio::time::timeout(give_up, gang.post("queued", TOO_LONG, false)).await;
+        assert!(queued.is_err());
+        drop(streamed);
+        assert_eq!(gang.ask("after streamed").await, "t0 t1 t2 ");
+
+        // A client that leaves before a reply that is not streamed
+        let whole = tokio::time::timeout(give_up, gang.post("whole", TOO_LONG, false)).await;
+        assert!(whole.is_err());
+        assert_eq!(gang.ask("after whole").await, "t0 t1 t2 ");
+
+        // Both ranks worked on the same requests, and nobody started the one whose client had left
+        let started = "user: streamed\nuser: after streamed\nuser: whole\nuser: after whole\n";
+        for rank in 0..2 {
+            let log = gang.dir.join(format!("rank-{rank}.log"));
+            assert_eq!(tokio::fs::read_to_string(log).await.unwrap(), started);
+        }
         gang.stop().await;
     }
 

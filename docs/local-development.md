@@ -290,7 +290,7 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
 
 #### Supply the MLX runner
 
-For unpacked MLX checkpoint directories (`ngpu models push --engine mlx --file <dir>`), `neargpu-node-agent` probes `MLX_PYTHON_BIN` (default `python3`) for `mlx.core` and `mlx_lm`. When present, it launches a built-in sharded driver that calls `mx.distributed.init()`, shards the model across all gang ranks, coordinates lockstep token generation over the local interconnect, and serves `/health`, `/v1/models`, and `/v1/chat/completions` on Mac 0.
+For unpacked MLX checkpoint directories (`ngpu models push --engine mlx --file <dir>`), `neargpu-node-agent` probes `MLX_PYTHON_BIN` (default `python3`) for `mlx.core` and `mlx_lm`. When present, it launches a built-in sharded driver that calls `mx.distributed.init()`, shards the model across all gang ranks, coordinates lockstep token generation over the local interconnect, and serves `/health`, `/v1/models`, and `/v1/chat/completions` on Mac 0. When a client leaves in the middle of a reply, all ranks stop on the same token and the gang is free for the next request.
 
 To override the built-in driver with your own binary or script, set `MLX_DISTRIBUTED_BIN` on every Mac in the shell that runs `ngpu node join`. When a request wakes the gang, the worker on each Mac starts `MLX_DISTRIBUTED_BIN` with `--model <weights path> --alias <model id>`, then the model's `extraArgs`, then:
 
