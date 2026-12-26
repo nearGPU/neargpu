@@ -2,7 +2,7 @@
 
 ## 1. Splash launch
 
-- [ ] 1.1 Start Splash with `--model-dir`, a valid `--model` label, `--served-model-name`, `--announce-served-name` and `--cache-dir` in `crates/node-agent/src/engine.rs`, stop setting `SPLASH_CACHE_DIR` and `XDG_CACHE_HOME`, refuse a single-file draft model, and keep `--no-persistent-cache` from reaching Splash. Make the stand-ins in the unit test and in `scripts/e2e-offline.ts` refuse unknown flags and a path as `--model`. Update `docs/local-development.md`, `docs/api-reference.md` and `AGENTS.md`, verifying `bun run check` passes
+- [x] 1.1 Start Splash with `--model-dir`, a valid `--model` label, `--served-model-name`, `--announce-served-name` and `--cache-dir` in `crates/node-agent/src/engine.rs`, stop setting `SPLASH_CACHE_DIR` and `XDG_CACHE_HOME`, refuse a single-file draft model, and keep `--no-persistent-cache` from reaching Splash. Make the stand-ins in the unit test and in `scripts/e2e-offline.ts` refuse unknown flags and a path as `--model`. Update `docs/local-development.md`, `docs/api-reference.md` and `AGENTS.md`, verifying `bun run check` passes
 
 ## 2. MLX gang
 

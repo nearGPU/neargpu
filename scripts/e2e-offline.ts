@@ -1861,9 +1861,9 @@ Bun.serve({
       "--context-length",
       "65536",
       "--extra-arg",
-      "--ane-ffn-share",
+      "--max-concurrent-requests",
       "--extra-arg",
-      "0.54",
+      "2",
       "--skip-seed",
     ]);
     await execNgpuJson([
@@ -1896,33 +1896,56 @@ const argVal = (flag) => {
   const idx = argv.indexOf(flag);
   return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
 };
-const modelPath = argVal("--model");
+const modelPath = argVal("--model-dir");
 const servedName = argVal("--served-model-name");
 const host = argVal("--host") ?? "127.0.0.1";
 const port = Number(argVal("--port") ?? "0");
 const maxContext = argVal("--max-context");
 const decodeGap = argVal("--decode-gap");
 const strictThinking = argVal("--strict-thinking");
-const aneShare = argVal("--ane-ffn-share");
+const maxRequests = argVal("--max-concurrent-requests");
+const cacheDir = argVal("--cache-dir");
+
+// Splash refuses flags it does not know, and anything but an OWNER/REPO name as --model
+const knownFlags = [
+  "--model",
+  "--model-dir",
+  "--draft-model",
+  "--served-model-name",
+  "--announce-served-name",
+  "--host",
+  "--port",
+  "--max-context",
+  "--max-concurrent-requests",
+  "--persistent-cache",
+  "--cache-dir",
+  "--decode-gap",
+  "--strict-thinking",
+];
+const unknownFlags = argv.filter((a) => a.startsWith("--") && !knownFlags.includes(a));
+if (unknownFlags.length > 0) {
+  throw new Error(\`splash serve: error: unrecognized arguments: \${unknownFlags.join(" ")}\`);
+}
+if (!/^\\w([\\w.-]*\\w)?\\/\\w([\\w.-]{0,94}\\w)?$/.test(argVal("--model") ?? "")) {
+  throw new Error("splash serve: error: model must be a full repository ID (owner/repo)");
+}
 
 if (
   servedName !== "qwen-splash-e2e" ||
+  !argv.includes("--announce-served-name") ||
   maxContext !== "65536" ||
   !argv.includes("--persistent-cache") ||
+  !cacheDir ||
   decodeGap !== "5000" ||
   strictThinking !== "auto" ||
-  aneShare !== "0.54"
+  maxRequests !== "2"
 ) {
   throw new Error(\`Unexpected splash serve CLI args: \${JSON.stringify(argv)}\`);
 }
 
-const cacheDir = process.env.SPLASH_CACHE_DIR;
-if (!cacheDir || process.env.XDG_CACHE_HOME !== cacheDir) {
-  throw new Error("Missing SPLASH_CACHE_DIR / XDG_CACHE_HOME env on splash serve");
-}
 const cacheMode = (await stat(cacheDir)).mode & 0o777;
 if (cacheMode !== 0o700) {
-  throw new Error(\`Expected 0700 on SPLASH_CACHE_DIR, got \${cacheMode.toString(8)}\`);
+  throw new Error(\`Expected 0700 on --cache-dir, got \${cacheMode.toString(8)}\`);
 }
 const modelCfg = JSON.parse(await readFile(join(modelPath, "config.json"), "utf8"));
 await writeFile(

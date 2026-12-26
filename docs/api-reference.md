@@ -206,8 +206,8 @@ Lists (`GET`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
 }
 ```
 
-- Optional `engineConfig.speculativeDecoding.mode`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"`, `"draft-simple"`, `"draft-eagle3"`, or `"draft-dflash2"` (`draftModelS3Uri` starting with `s3://` is required for `"draft-simple"`, `"draft-eagle3"`, and `"draft-dflash2"`; optional `draftSampling` accepts `"greedy"` or `"probabilistic"`).
-- Optional `engineConfig.extraArgs`: up to 512 strings appended to the `llama-server`, `splash serve`, or `mlx` runner command line after the generated arguments, for example `["--reasoning-effort", "low"]`.
+- Optional `engineConfig.speculativeDecoding.mode`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"`, `"draft-simple"`, `"draft-eagle3"`, or `"draft-dflash2"` (`draftModelS3Uri` starting with `s3://` is required for `"draft-simple"`, `"draft-eagle3"`, and `"draft-dflash2"`, and has to be an uploaded folder of `.safetensors` weights for `engine: "splash"`; optional `draftSampling` accepts `"greedy"` or `"probabilistic"`).
+- Optional `engineConfig.extraArgs`: up to 512 strings appended to the `llama-server`, `splash serve`, or `mlx` runner command line after the generated arguments, for example `["--reasoning-effort", "low"]`. With `engine: "splash"`, `"--no-persistent-cache"` makes the worker leave out `--persistent-cache` and `--cache-dir`.
 - `PATCH /api/v1/models/:id`: Accepts partial model fields (`displayName`, `hfRepo`, `s3Uri`, `format`, `engine`, `vramRequiredMb`) and partial `engineConfig` updates (`contextLength`, `toolCallGrammar`, `cacheReuseTokens`, `speculativeDecoding` or `null` to clear, and `extraArgs` or `null` to clear), returning `{"id": "<id>", "model": { ... }}` (`200 OK`, or `404` when absent).
 - `DELETE /api/v1/models/:id`: Deletes the model (`{"id": "<id>", "deleted": true}`, or `404` when absent).
 

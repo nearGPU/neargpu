@@ -42,19 +42,37 @@ fn extra_args_has_flag(extra_args: &[String], flag: &str) -> bool {
         .any(|arg| arg == flag || arg.starts_with(&eq_prefix))
 }
 
+/// Extra argument that turns the persistent cache off. Splash has no such flag, so it is not passed on.
+const NO_PERSISTENT_CACHE_FLAG: &str = "--no-persistent-cache";
+
+/// Splash insists on an `OWNER/REPO` name for `--model`, with at most 96 characters after the slash.
+/// With `--model-dir` the name only labels its log, so any model ID is turned into one that passes.
+fn splash_model_label(model_id: &str) -> String {
+    let name: String = model_id
+        .chars()
+        .take(96)
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("local/{name}")
+}
+
 pub fn build_splash_serve_args(
     model_id: &str,
     weights_path: &Path,
     port: u16,
     cfg: &ModelEngineConfig,
     draft_weights_path: Option<&Path>,
+    persistent_cache_dir: &Path,
 ) -> Result<Vec<OsString>> {
     let mut args: Vec<OsString> = vec![
         "serve".into(),
         "--model".into(),
+        splash_model_label(model_id).into(),
+        "--model-dir".into(),
         weights_path.as_os_str().to_os_string(),
         "--served-model-name".into(),
         model_id.into(),
+        "--announce-served-name".into(),
         "--host".into(),
         "127.0.0.1".into(),
         "--port".into(),
@@ -63,10 +81,14 @@ pub fn build_splash_serve_args(
         cfg.context_length.to_string().into(),
     ];
 
-    if !extra_args_has_flag(&cfg.extra_args, "--persistent-cache")
-        && !extra_args_has_flag(&cfg.extra_args, "--no-persistent-cache")
-    {
-        args.push("--persistent-cache".into());
+    if !extra_args_has_flag(&cfg.extra_args, NO_PERSISTENT_CACHE_FLAG) {
+        if !extra_args_has_flag(&cfg.extra_args, "--persistent-cache") {
+            args.push("--persistent-cache".into());
+        }
+        if !extra_args_has_flag(&cfg.extra_args, "--cache-dir") {
+            args.push("--cache-dir".into());
+            args.push(persistent_cache_dir.as_os_str().to_os_string());
+        }
     }
     if !extra_args_has_flag(&cfg.extra_args, "--decode-gap") {
         args.push("--decode-gap".into());
@@ -106,7 +128,9 @@ pub fn build_splash_serve_args(
     }
 
     for extra in &cfg.extra_args {
-        args.push(extra.into());
+        if extra != NO_PERSISTENT_CACHE_FLAG {
+            args.push(extra.into());
+        }
     }
 
     Ok(args)
@@ -1371,14 +1395,28 @@ impl EngineBackend for SplashBackend {
             );
         }
 
+        if let Some(draft_path) = draft_weights_path
+            && draft_path.is_file()
+        {
+            return Err(anyhow!(
+                "engine 'splash' needs its draft model as a folder with config.json and .safetensors weights, but '{}' is a single file; upload the folder with --spec-draft-file <folder>",
+                draft_path.display()
+            ));
+        }
+
         let splash_cache_dir = ensure_splash_persistent_cache_dir(cache_dir).await?;
         let port = find_free_local_port()?;
-        let args = build_splash_serve_args(model_id, weights_path, port, cfg, draft_weights_path)?;
+        let args = build_splash_serve_args(
+            model_id,
+            weights_path,
+            port,
+            cfg,
+            draft_weights_path,
+            &splash_cache_dir,
+        )?;
 
         let mut cmd = Command::new(&self.binary_path);
         cmd.args(&args)
-            .env("SPLASH_CACHE_DIR", &splash_cache_dir)
-            .env("XDG_CACHE_HOME", &splash_cache_dir)
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
@@ -2075,11 +2113,12 @@ mod tests {
                 n_min: None,
                 n_max: Some(7),
                 n_match: None,
-                draft_model_s3_uri: Some("s3://inference-weights/qwen4-dflash2.gguf".to_string()),
+                draft_model_s3_uri: Some("s3://inference-weights/qwen4-dflash2".to_string()),
                 draft_sampling: None,
             }),
-            extra_args: vec!["--ane-ffn-share".to_string(), "0.54".to_string()],
+            extra_args: vec!["--max-concurrent-requests".to_string(), "2".to_string()],
         };
+        let cache_dir = Path::new("/cache/splash-cache");
 
         // Missing draft_weights_path when draft mode is configured returns an error
         assert!(
@@ -2089,6 +2128,7 @@ mod tests {
                 18090,
                 &cfg,
                 None,
+                cache_dir,
             )
             .is_err()
         );
@@ -2099,28 +2139,42 @@ mod tests {
                 Path::new("/cache/qwen4.gguf"),
                 18090,
                 &cfg,
-                Some(Path::new("/cache/qwen4-dflash2.gguf")),
+                Some(Path::new("/cache/qwen4-dflash2")),
+                cache_dir,
             )
             .unwrap(),
         );
         assert_eq!(args.first().map(String::as_str), Some("serve"));
+        // The weights go in --model-dir; Splash refuses a path as --model
         assert!(
             args.windows(2)
-                .any(|w| w == ["--model", "/cache/qwen4.gguf"])
+                .any(|w| w == ["--model", "local/qwen4_coder"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--model-dir", "/cache/qwen4.gguf"])
         );
         assert!(
             args.windows(2)
                 .any(|w| w == ["--served-model-name", "qwen4-coder"])
         );
+        assert!(args.iter().any(|a| a == "--announce-served-name"));
         assert!(args.windows(2).any(|w| w == ["--max-context", "65536"]));
         assert!(args.iter().any(|a| a == "--persistent-cache"));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--cache-dir", "/cache/splash-cache"])
+        );
         assert!(args.windows(2).any(|w| w == ["--decode-gap", "5000"]));
         assert!(args.windows(2).any(|w| w == ["--strict-thinking", "auto"]));
         assert!(
             args.windows(2)
-                .any(|w| w == ["--draft-model", "/cache/qwen4-dflash2.gguf"])
+                .any(|w| w == ["--draft-model", "/cache/qwen4-dflash2"])
         );
-        assert!(args.windows(2).any(|w| w == ["--ane-ffn-share", "0.54"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--max-concurrent-requests", "2"])
+        );
 
         // Explicit extra_args overrides avoid duplicate --decode-gap / --strict-thinking flags
         let override_cfg = ModelEngineConfig {
@@ -2133,6 +2187,7 @@ mod tests {
                 "2000".to_string(),
                 "--strict-thinking".to_string(),
                 "off".to_string(),
+                "--no-persistent-cache".to_string(),
             ],
         };
         let override_args = to_strings(
@@ -2142,9 +2197,14 @@ mod tests {
                 18091,
                 &override_cfg,
                 None,
+                cache_dir,
             )
             .unwrap(),
         );
+        // Splash has no --no-persistent-cache, so the worker drops it with the flags it turns off
+        assert!(!override_args.iter().any(|a| {
+            ["--persistent-cache", "--cache-dir", "--no-persistent-cache"].contains(&a.as_str())
+        }));
         assert_eq!(
             override_args
                 .iter()
@@ -2171,6 +2231,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn splash_model_label_is_a_repository_name_for_any_model_id() {
+        assert_eq!(
+            splash_model_label("muse-glimmer-1.5-128k"),
+            "local/muse_glimmer_1_5_128k"
+        );
+        // Each of these would break Splash's name rules if it were copied as is
+        for id in [
+            "org/model:Q4",
+            "a--b",
+            "x..y",
+            "repo.git",
+            "-lead",
+            "caf\u{e9} 4",
+            &"m".repeat(200),
+        ] {
+            let label = splash_model_label(id);
+            let name = label.strip_prefix("local/").unwrap();
+            assert!((1..=96).contains(&name.len()), "{label}");
+            assert!(
+                name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "{label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn splash_backend_refuses_a_single_file_draft_before_spawning() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ngpu-splash-draft-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&tmp_dir).await.unwrap();
+        let draft = tmp_dir.join("draft.gguf");
+        tokio::fs::write(&draft, b"GGUF").await.unwrap();
+
+        let backend = SplashBackend {
+            // Reaching the spawn would fail with a different error
+            binary_path: tmp_dir.join("not-a-program"),
+            ready_timeout: Duration::from_secs(1),
+            soft_release_on_stop: false,
+        };
+        let cfg = ModelEngineConfig {
+            context_length: 32768,
+            tool_call_grammar: true,
+            cache_reuse_tokens: 256,
+            speculative_decoding: None,
+            extra_args: vec![],
+        };
+        let err = backend
+            .start(
+                "qwen4-coder",
+                &tmp_dir,
+                16384,
+                &cfg,
+                Some(&draft),
+                &[],
+                None,
+                &tmp_dir,
+            )
+            .await
+            .err()
+            .expect("a .gguf draft must be refused");
+        assert!(
+            err.to_string().contains("--spec-draft-file <folder>"),
+            "{err}"
+        );
+
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
     #[tokio::test]
     async fn splash_backend_enforces_0700_persistent_cache_dir_and_flushes_on_soft_release_and_sigterm()
      {
@@ -2194,17 +2323,33 @@ mod tests {
 
         let py_stub = format!(
             r#"#!/usr/bin/env python3
-import json, os, signal, sys, threading
+import argparse, json, os, re, signal, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-argv = sys.argv[1:]
-port = int(argv[argv.index("--port") + 1])
+# Like Splash, refuse unknown flags, a path as --model, missing weights, and a draft that is no folder.
+def checked(ok, why):
+    def parse(value):
+        if not ok(value):
+            raise argparse.ArgumentTypeError(why)
+        return value
+    return parse
+REPO_ID = r"[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?/[A-Za-z0-9_](?:[A-Za-z0-9._-]{{0,94}}[A-Za-z0-9_])?"
+ap = argparse.ArgumentParser(prog="splash")
+serve = ap.add_subparsers(required=True).add_parser("serve", allow_abbrev=False)
+serve.add_argument("--model", required=True, type=checked(lambda v: re.fullmatch(REPO_ID, v), "must be OWNER/REPO"))
+serve.add_argument("--model-dir", required=True, type=checked(os.path.exists, "does not exist"))
+serve.add_argument("--draft-model", type=checked(os.path.isdir, "must be a folder"))
+for flag in ("--served-model-name", "--host", "--cache-dir", "--cache-history-spacing"):
+    serve.add_argument(flag)
+for flag in ("--port", "--max-context", "--decode-gap"):
+    serve.add_argument(flag, type=int)
+for flag in ("--announce-served-name", "--persistent-cache"):
+    serve.add_argument(flag, action="store_true")
+serve.add_argument("--strict-thinking", choices=("auto", "on", "off"))
+args = ap.parse_args()
+port = args.port
 with open({boot_dump:?}, "w", encoding="utf-8") as f:
-    json.dump({{
-        "argv": argv,
-        "splash_cache_dir": os.environ.get("SPLASH_CACHE_DIR"),
-        "xdg_cache_home": os.environ.get("XDG_CACHE_HOME"),
-    }}, f)
+    json.dump({{"args": vars(args), "xdg_cache_home": os.environ.get("XDG_CACHE_HOME")}}, f)
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):
@@ -2269,19 +2414,23 @@ sys.exit(0)
                 n_min: None,
                 n_max: Some(7),
                 n_match: None,
-                draft_model_s3_uri: Some("s3://inference-weights/draft.gguf".to_string()),
+                draft_model_s3_uri: Some("s3://inference-weights/draft".to_string()),
                 draft_sampling: None,
             }),
             extra_args: vec!["--cache-history-spacing".to_string(), "8192".to_string()],
         };
+        let weights = tmp_dir.join("qwen4.gguf");
+        tokio::fs::write(&weights, b"GGUF").await.unwrap();
+        let draft = tmp_dir.join("qwen4-draft");
+        tokio::fs::create_dir_all(&draft).await.unwrap();
 
         let running = backend
             .start(
                 "qwen4-35b-splash",
-                Path::new("/tmp/qwen4-mlx-dir"),
+                &weights,
                 24576,
                 &cfg,
-                Some(Path::new("/tmp/qwen4-draft.gguf")),
+                Some(&draft),
                 &[],
                 None,
                 &tmp_dir,
@@ -2303,9 +2452,24 @@ sys.exit(0)
 
         let boot_info: Value =
             serde_json::from_slice(&tokio::fs::read(&boot_dump).await.unwrap()).unwrap();
-        let expected_cache_str = pre_cache.display().to_string();
-        assert_eq!(boot_info["splash_cache_dir"], expected_cache_str);
-        assert_eq!(boot_info["xdg_cache_home"], expected_cache_str);
+        assert_eq!(
+            boot_info["args"]["cache_dir"],
+            pre_cache.display().to_string()
+        );
+        assert_eq!(
+            boot_info["args"]["model_dir"],
+            weights.display().to_string()
+        );
+        assert_eq!(
+            boot_info["args"]["draft_model"],
+            draft.display().to_string()
+        );
+        assert_eq!(boot_info["args"]["served_model_name"], "qwen4-35b-splash");
+        // Setting this would move the Hugging Face cache Splash looks in for a draft
+        assert_eq!(
+            boot_info["xdg_cache_home"].as_str().map(str::to_string),
+            std::env::var("XDG_CACHE_HOME").ok()
+        );
 
         let mut spawned = crate::tunnel::SpawnedLocalEngine::from_running(running);
         spawned.stop_with_grace(Duration::from_secs(5)).await;

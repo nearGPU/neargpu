@@ -309,19 +309,30 @@ For `--engine mistral-rs`, the worker writes a rank-specific `RING_CONFIG` JSON 
 
 `llama-server` remains the default cross-platform engine, and you can opt into Splash (`incoai/splash` on M3 and newer Macs, or its M1/M2 port on M1 and M2 Macs) per model on a single-Mac standby worker by passing `--engine splash` on `ngpu models push` or `ngpu models update`.
 
-When a request wakes an `--engine splash` deployment, `neargpu-node-agent` resolves `SPLASH_BIN` (defaulting to `/opt/homebrew/bin/splash` or `splash`), creates `<WORKER_CACHE_DIR>/splash-cache` with `0700` permissions, exports `SPLASH_CACHE_DIR` and `XDG_CACHE_HOME`, and starts `splash serve` with `--persistent-cache`, `--decode-gap 5000`, `--strict-thinking auto`, `--max-context`, any S3-synced `--draft-model`, and any custom `--extra-arg` values.
+When a request wakes an `--engine splash` deployment, `neargpu-node-agent` resolves `SPLASH_BIN` (defaulting to `/opt/homebrew/bin/splash` or `splash`), creates `<WORKER_CACHE_DIR>/splash-cache` with `0700` permissions, and starts `splash serve` with the synced weights as `--model-dir`, the model ID as its served name, `--persistent-cache` with `--cache-dir` set to that folder, `--decode-gap 5000`, `--strict-thinking auto`, `--max-context`, any S3-synced `--draft-model`, and any custom `--extra-arg` values.
+
+Three things differ from `llama-server`:
+
+- **Splash needs a draft model for every model it serves, and it has to be a folder.** The folder holds `config.json` and `.safetensors` weights. A `.gguf` draft made for `llama-server` does not work, and the worker refuses it. Upload the folder with `--spec-draft-file <folder>`. If you attach no draft, Splash uses the one published for that model family, but only if it is already in the Hugging Face cache of the user who runs the worker.
+- **`llama-server` flags do not carry over.** Splash exits when it gets a flag it does not know, so clear or replace the model's `--extra-arg` values when you switch. `--reasoning-effort low` exists in both. To keep no prompt cache on disk, pass `--extra-arg=--no-persistent-cache`.
+- **`--context-length` is a limit per request,** not a pool that all requests share.
 
 <!-- prettier-ignore -->
 > [!NOTE]
-> First startup after a macOS or Splash update compiles Metal pipelines and can calibrate Neural Engine splits, so `neargpu-node-agent` waits up to `ENGINE_READY_TIMEOUT_SEC` (default `300` seconds for `splash`, `180` seconds for other engines) for `GET /health`. On idle scale-to-zero, the worker optionally calls `POST /v1/memory/release` when `SPLASH_SOFT_RELEASE=1` is set, then sends `SIGTERM` and waits up to `ENGINE_STOP_GRACE_SEC` (default `12` seconds) before `SIGKILL` so persistent prefix checkpoints flush cleanly to disk. Active tunnelled streams reset `UPSTREAM_STREAM_IDLE_TIMEOUT_SEC` (default `300` seconds of silence) on every chunk rather than cutting off after five minutes of wall-clock generation.
+> First startup after a macOS or Splash update compiles Metal pipelines and can calibrate Neural Engine splits, so `neargpu-node-agent` waits up to `ENGINE_READY_TIMEOUT_SEC` (default `300` seconds for `splash`, `180` seconds for other engines) for `GET /health`. If that calibration ran while the Mac was busy, Splash repeats it at a later start, which then takes about 45 seconds longer. On idle scale-to-zero, the worker optionally calls `POST /v1/memory/release` when `SPLASH_SOFT_RELEASE=1` is set, then sends `SIGTERM` and waits up to `ENGINE_STOP_GRACE_SEC` (default `12` seconds) before `SIGKILL` so persistent prefix checkpoints flush cleanly to disk. Active tunnelled streams reset `UPSTREAM_STREAM_IDLE_TIMEOUT_SEC` (default `300` seconds of silence) on every chunk rather than cutting off after five minutes of wall-clock generation.
 
 ```bash
-# Push or switch a single-Mac GGUF or MLX checkpoint folder to the opt-in Splash backend
-SPLASH_BIN=/opt/homebrew/bin/splash \
-  bun run ngpu models update qwen-coder-4b \
+# Switch a registered GGUF or MLX model to Splash, and upload the draft model folder it needs
+bun run ngpu models update muse-glimmer \
   --engine splash \
-  --context-length 65536
+  --context-length 65536 \
+  --clear-extra-args \
+  --spec-type draft-dflash2 \
+  --spec-draft-file .data/models/<draft-folder> \
+  --spec-draft-s3-uri s3://inference-weights/<draft-folder>
 ```
+
+`SPLASH_BIN` is read by the worker, so set it in the shell that runs `ngpu node join` if Splash is not in one of the default places.
 
 ### Speculative decoding, LoRA mounting & `imatrix` adaptation (`ngpu adapt`)
 
