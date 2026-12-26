@@ -974,6 +974,8 @@ if args.headless_worker or rank > 0:
             break
         except OSError:
             time.sleep(0.05)
+    # The timeout is for connecting only. Requests can be hours apart.
+    sock.settimeout(None)
     f = sock.makefile("r", encoding="utf-8")
     for line in f:
         req = json.loads(line)
@@ -2100,6 +2102,171 @@ mod tests {
         assert!(rank0_exit.is_ok());
 
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    /// Stand-ins for `mlx.core` and `mlx_lm` that let the built-in driver run as two ranks without
+    /// MLX or a GPU. Each collective swaps a label with the other rank. Ranks that are out of step
+    /// see different labels, and the reply then reads `GARBAGE`, as it would with real weights.
+    const FAKE_MLX_CORE_PY: &str = r#"import json, os, socket, time
+
+rank = int(os.environ["MLX_RANK"])
+address = ("127.0.0.1", int(os.environ["FAKE_RING_PORT"]))
+
+def connect():
+    if rank == 0:
+        return socket.create_server(address).accept()[0]
+    while True:
+        try:
+            return socket.create_connection(address)
+        except OSError:
+            time.sleep(0.02)
+
+peer = connect().makefile("rw")
+
+def swap(label, value=0):
+    peer.write(json.dumps([label, value]) + "\n")
+    peer.flush()
+    other_label, other_value = json.loads(peer.readline())
+    return label == other_label, value + other_value
+
+class array:
+    def __init__(self, value):
+        self.value = value
+    def item(self):
+        return self.value
+
+class Group:
+    def rank(self):
+        return rank
+    def size(self):
+        return 2
+
+class distributed:
+    @staticmethod
+    def init(backend):
+        return Group()
+    @staticmethod
+    def all_sum(x, group):
+        return array(swap("sum", x.item())[1])
+
+def eval(*arrays):
+    pass
+
+async_eval = eval
+"#;
+    const FAKE_MLX_LM_PY: &str = r#"import os, time
+from types import SimpleNamespace
+import mlx.core as mx
+
+def load(path):
+    model = SimpleNamespace(shard=lambda group: None, parameters=lambda: None)
+    return model, SimpleNamespace()
+
+def stream_generate(model, tokenizer, prompt, max_tokens):
+    with open(f"{os.path.dirname(__file__)}/rank-{mx.rank}.log", "a") as log:
+        log.write(prompt.splitlines()[0] + "\n")
+    for n in range(max_tokens):
+        in_step, _ = mx.swap(f"{prompt} token {n}")
+        time.sleep(0.002)
+        yield SimpleNamespace(text=f"t{n} " if in_step else "GARBAGE ", prompt_tokens=1, generation_tokens=n + 1)
+"#;
+
+    /// The built-in MLX driver running as Rank `0` and Rank `1` on this machine.
+    struct FakeGang {
+        dir: PathBuf,
+        base_url: String,
+        head: Child,
+        follower: Child,
+    }
+
+    impl FakeGang {
+        async fn start(driver: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("ngpu-mlx-gang-test-{}", uuid::Uuid::new_v4()));
+            tokio::fs::create_dir_all(dir.join("mlx")).await.unwrap();
+            for (name, source) in [
+                ("mlx/core.py", FAKE_MLX_CORE_PY),
+                ("mlx_lm.py", FAKE_MLX_LM_PY),
+                ("driver.py", driver),
+            ] {
+                tokio::fs::write(dir.join(name), source).await.unwrap();
+            }
+            let port = find_free_local_port().unwrap();
+            let coord_port = find_free_local_port().unwrap().to_string();
+            let ring_port = find_free_local_port().unwrap().to_string();
+            let spawn = |rank: &str, role: &[&str]| {
+                Command::new("python3")
+                    .arg(dir.join("driver.py"))
+                    .args(["--model", "m", "--alias", "m", "--coord-port", &coord_port])
+                    .args(role)
+                    .env("MLX_RANK", rank)
+                    .env("FAKE_RING_PORT", &ring_port)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap()
+            };
+            let mut head = spawn("0", &["--port", &port.to_string()]);
+            let follower = spawn("1", &["--headless-worker"]);
+            let base_url = format!("http://127.0.0.1:{port}");
+            wait_for_http_ready(
+                &format!("{base_url}/health"),
+                &mut head,
+                Duration::from_secs(20),
+            )
+            .await
+            .unwrap();
+            Self {
+                dir,
+                base_url,
+                head,
+                follower,
+            }
+        }
+
+        async fn post(&self, prompt: &str, max_tokens: u32, stream: bool) -> reqwest::Response {
+            reqwest::Client::new()
+                .post(format!("{}/v1/chat/completions", self.base_url))
+                .json(&json!({
+                    "messages": [{"role": "user", "content": prompt}],
+                    "max_tokens": max_tokens,
+                    "stream": stream,
+                }))
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+                .unwrap()
+        }
+
+        async fn ask(&self, prompt: &str) -> String {
+            let body: Value = self.post(prompt, 3, false).await.json().await.unwrap();
+            body["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+
+        async fn stop(mut self) {
+            let _ = self.head.kill().await;
+            let _ = self.follower.kill().await;
+            let _ = tokio::fs::remove_dir_all(&self.dir).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mlx_driver_answers_after_an_idle_gap() {
+        // Shorten the follower's connect timeout so that a short gap outlasts it
+        let driver = MLX_LM_SHARDED_DRIVER_PY.replace("timeout=5.0", "timeout=0.3");
+        assert_ne!(driver, MLX_LM_SHARDED_DRIVER_PY);
+        let mut gang = FakeGang::start(&driver).await;
+
+        assert_eq!(gang.ask("before the gap").await, "t0 t1 t2 ");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            gang.follower.try_wait().unwrap().is_none(),
+            "the follower must stay while no request arrives"
+        );
+        assert_eq!(gang.ask("after the gap").await, "t0 t1 t2 ");
+        gang.stop().await;
     }
 
     #[test]

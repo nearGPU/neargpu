@@ -6,7 +6,7 @@
 
 ## 2. MLX gang
 
-- [ ] 2.1 Clear the follower's socket timeout after it connects in the built-in MLX driver, and add a unit test that runs the driver as two ranks through an idle gap, verifying `bun run check` passes
+- [x] 2.1 Clear the follower's socket timeout after it connects in the built-in MLX driver, and add a unit test that runs the driver as two ranks through an idle gap, verifying `bun run check` passes
 - [ ] 2.2 Make all ranks stop on the same token when a client leaves or a write fails, skip requests whose client left while queued, and add unit tests for a streamed and a non-streamed disconnect, verifying `bun run check` passes
 
 ## Workflow follow-up
