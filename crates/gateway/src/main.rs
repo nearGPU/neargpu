@@ -257,7 +257,7 @@ async fn main() -> Result<()> {
         internal_secret.clone(),
     ));
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
+        .connect_timeout(Duration::from_secs(15))
         .build()?;
 
     let pub_state = PublicGatewayState {
@@ -410,16 +410,16 @@ mod tests {
 
     #[test]
     fn prefix_hash_is_deterministic_for_identical_conversation_prefixes() {
-        let p1 = json!({
+        // 1. OpenAI with system role: Turn 1 == Turn 2 == Turn 3
+        let oai_turn1 = json!({
             "model": "qwen-coder",
             "tools": [{ "name": "read_file" }],
             "messages": [
                 { "role": "system", "content": "You are a coding assistant." },
-                { "role": "user", "content": "Inspect Cargo.toml" },
-                { "role": "assistant", "content": "Turn 1" }
+                { "role": "user", "content": "Inspect Cargo.toml" }
             ]
         });
-        let p2 = json!({
+        let oai_turn2 = json!({
             "model": "qwen-coder",
             "tools": [{ "name": "read_file" }],
             "messages": [
@@ -429,7 +429,60 @@ mod tests {
                 { "role": "user", "content": "Turn 2 follow-up" }
             ]
         });
-        assert_eq!(compute_prefix_hash(&p1), compute_prefix_hash(&p2));
+        assert_eq!(
+            compute_prefix_hash(&oai_turn1),
+            compute_prefix_hash(&oai_turn2)
+        );
+
+        // 2. Anthropic /v1/messages (top-level `system`, `messages` starts with `"user"`): Turn 1 == Turn 2
+        let anth_turn1 = json!({
+            "model": "qwen-coder",
+            "system": "You are a coding assistant.",
+            "tools": [{ "name": "read_file" }],
+            "messages": [
+                { "role": "user", "content": "Inspect Cargo.toml" }
+            ]
+        });
+        let anth_turn2 = json!({
+            "model": "qwen-coder",
+            "system": "You are a coding assistant.",
+            "tools": [{ "name": "read_file" }],
+            "messages": [
+                { "role": "user", "content": "Inspect Cargo.toml" },
+                { "role": "assistant", "content": [{ "type": "text", "text": "Turn 1" }] },
+                { "role": "user", "content": [{ "type": "tool_result", "content": "ok" }] }
+            ]
+        });
+        assert_eq!(
+            compute_prefix_hash(&anth_turn1),
+            compute_prefix_hash(&anth_turn2)
+        );
+
+        // 3. Systemless OpenAI conversation: Turn 1 == Turn 2, while a different session task hashes differently
+        let no_sys_turn1 = json!({
+            "model": "qwen-coder",
+            "messages": [{ "role": "user", "content": "Write unit tests" }]
+        });
+        let no_sys_turn2 = json!({
+            "model": "qwen-coder",
+            "messages": [
+                { "role": "user", "content": "Write unit tests" },
+                { "role": "assistant", "content": "Sure" },
+                { "role": "user", "content": "Now run cargo test" }
+            ]
+        });
+        let other_session = json!({
+            "model": "qwen-coder",
+            "messages": [{ "role": "user", "content": "Refactor database schema" }]
+        });
+        assert_eq!(
+            compute_prefix_hash(&no_sys_turn1),
+            compute_prefix_hash(&no_sys_turn2)
+        );
+        assert_ne!(
+            compute_prefix_hash(&no_sys_turn1),
+            compute_prefix_hash(&other_session)
+        );
     }
 
     #[tokio::test]
@@ -2550,5 +2603,656 @@ mod tests {
 
         srv.abort();
         let _ = tokio::fs::remove_dir_all(&tmp_base).await;
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_emits_cancel_http_request_and_releases_worker_lease() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use futures_util::{SinkExt, StreamExt};
+        use neargpu_protocol::{
+            DeploymentRecord, GatewayToNodeFrame, ModelRecord, NodeToGatewayFrame, ProviderKind,
+            ProviderRecord, ResolvedDeploymentTopology,
+        };
+        use tokio::net::TcpStream;
+        use tokio_tungstenite::{
+            client_async,
+            tungstenite::{client::IntoClientRequest, protocol::Message},
+        };
+
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_app = Router::new()
+            .route(
+                "/internal/verify-key",
+                post(|| async {
+                    Json(json!({
+                        "valid": true,
+                        "keyId": "key-cancel-test",
+                        "allowedModels": ["qwen-cancel"]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/deployments/{model_id}",
+                get(|Path(model_id): Path<String>| async move {
+                    Json(ResolvedDeploymentTopology {
+                        deployment: DeploymentRecord {
+                            id: "dep-cancel".to_string(),
+                            model_id: model_id.clone(),
+                            provider_id: "mac-cancel".to_string(),
+                            fallback_provider_ids: vec![],
+                            instance_type: "apple-silicon".to_string(),
+                            min_replicas: 0,
+                            max_replicas: 1,
+                            max_concurrent_per_worker: 2,
+                            idle_timeout_sec: 60,
+                            status: "ready".to_string(),
+                        },
+                        model: ModelRecord {
+                            id: model_id,
+                            display_name: "Qwen Cancel".to_string(),
+                            hf_repo: "Qwen/Qwen3".to_string(),
+                            s3_uri: "s3://weights/qwen.gguf".to_string(),
+                            format: "gguf".to_string(),
+                            engine: EngineKind::Splash,
+                            vram_required_mb: 4096,
+                            engine_config: ModelEngineConfig {
+                                context_length: 32768,
+                                tool_call_grammar: true,
+                                cache_reuse_tokens: 256,
+                                speculative_decoding: None,
+                                extra_args: vec![],
+                            },
+                        },
+                        provider: ProviderRecord {
+                            id: "mac-cancel".to_string(),
+                            name: "Mac Cancel".to_string(),
+                            kind: ProviderKind::RemoteNode,
+                            endpoint_url: None,
+                            region: "local".to_string(),
+                            credentials: None,
+                            s3_endpoint_url: None,
+                        },
+                        fallback_providers: vec![],
+                        lora_adapters: vec![],
+                    })
+                }),
+            )
+            .route(
+                "/internal/usage",
+                post(|| async { (StatusCode::CREATED, Json(json!({ "id": "u-cancel" }))) }),
+            );
+        let cp_srv = tokio::spawn(async move {
+            let _ = axum::serve(cp_listener, cp_app).await;
+        });
+
+        let cp_url = format!("http://{cp_addr}");
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let coord = ScaleToZeroCoordinator::new(
+            cp_url.clone(),
+            "sec".to_string(),
+            format!("http://{gw_addr}"),
+            Some("cluster-cancel-tok".to_string()),
+        );
+        let pub_state = PublicGatewayState {
+            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
+            coordinator: Arc::clone(&coord),
+            http: reqwest::Client::new(),
+            control_plane_url: cp_url,
+            internal_secret: "sec".to_string(),
+        };
+        let gw_app = Router::new()
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .with_state(pub_state)
+            .merge(build_worker_control_router(Arc::clone(&coord)));
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        let ws_url = format!("ws://{gw_addr}/internal/tunnel");
+        let mut ws_req = ws_url.into_client_request().unwrap();
+        ws_req.headers_mut().insert(
+            "x-cluster-token",
+            axum::http::HeaderValue::from_static("cluster-cancel-tok"),
+        );
+        let tcp = TcpStream::connect(gw_addr).await.unwrap();
+        let (ws_stream, _) = client_async(ws_req, tcp).await.unwrap();
+        let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+        let hello = serde_json::to_string(&NodeToGatewayFrame::StandbyHello {
+            node_id: "mac-cancel".to_string(),
+            hostname: "mac-cancel.local".to_string(),
+            vram_mb: 32768,
+            peer_addr: None,
+            rdma_device: None,
+        })
+        .unwrap();
+        ws_sink.send(Message::Text(hello.into())).await.unwrap();
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+        let mut cancel_tx_opt = Some(cancel_tx);
+        let mut active_req_stream_id: Option<String> = None;
+
+        let node_task = tokio::spawn(async move {
+            while let Some(Ok(Message::Text(txt))) = ws_rx.next().await {
+                let Ok(frame) = serde_json::from_str::<GatewayToNodeFrame>(&txt) else {
+                    continue;
+                };
+                match frame {
+                    GatewayToNodeFrame::SpawnEngine {
+                        request_id,
+                        worker_id,
+                        bootstrap,
+                    } => {
+                        let ready = serde_json::to_string(&NodeToGatewayFrame::EngineReady {
+                            request_id,
+                            worker_id,
+                            model_id: bootstrap.model_id,
+                        })
+                        .unwrap();
+                        let _ = ws_sink.send(Message::Text(ready.into())).await;
+                    }
+                    GatewayToNodeFrame::HttpRequest { stream_id, .. } => {
+                        active_req_stream_id = Some(stream_id.clone());
+                        let head = serde_json::to_string(&NodeToGatewayFrame::HttpResponseHead {
+                            stream_id: stream_id.clone(),
+                            status: 200,
+                            content_type: "text/event-stream".to_string(),
+                        })
+                        .unwrap();
+                        let chunk = serde_json::to_string(&NodeToGatewayFrame::HttpResponseChunk {
+                            stream_id,
+                            chunk_b64: BASE64.encode(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"PARTIAL\"}}]}\n\n",
+                            ),
+                        })
+                        .unwrap();
+                        let _ = ws_sink.send(Message::Text(head.into())).await;
+                        let _ = ws_sink.send(Message::Text(chunk.into())).await;
+                        // Intentionally do NOT send HttpResponseEnd: simulate an active generation stream
+                    }
+                    GatewayToNodeFrame::CancelHttpRequest { stream_id } => {
+                        if let (Some(tx), Some(expected)) =
+                            (cancel_tx_opt.take(), active_req_stream_id.clone())
+                        {
+                            let _ = tx.send((expected, stream_id));
+                        }
+                    }
+                    GatewayToNodeFrame::StopEngine {
+                        request_id,
+                        worker_id,
+                    } => {
+                        let stopped = serde_json::to_string(&NodeToGatewayFrame::EngineStopped {
+                            request_id,
+                            worker_id,
+                        })
+                        .unwrap();
+                        let _ = ws_sink.send(Message::Text(stopped.into())).await;
+                    }
+                }
+            }
+        });
+
+        for _ in 0..20 {
+            if !coord.tunnels.standby_snapshot().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_cancel")
+            .json(&json!({
+                "model": "qwen-cancel",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "Start long stream then abort" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        // Read until "PARTIAL" arrives, then drop the client HTTP response stream immediately!
+        let mut body_stream = resp.bytes_stream();
+        let mut saw_partial = false;
+        while let Some(Ok(chunk)) = body_stream.next().await {
+            if String::from_utf8_lossy(&chunk).contains("PARTIAL") {
+                saw_partial = true;
+                break;
+            }
+        }
+        assert!(saw_partial);
+        drop(body_stream);
+
+        let (expected_stream_id, cancelled_stream_id) =
+            tokio::time::timeout(Duration::from_secs(3), cancel_rx)
+                .await
+                .expect("expected Gateway to send CancelHttpRequest upon client disconnect")
+                .unwrap();
+        assert_eq!(cancelled_stream_id, expected_stream_id);
+
+        for _ in 0..30 {
+            let fleet = coord.fleet_snapshot().await;
+            if fleet.len() == 1 && fleet[0].in_flight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(coord.fleet_snapshot().await[0].in_flight, 0);
+
+        node_task.abort();
+        gw_srv.abort();
+        cp_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_spawn_preserves_authoritative_instance_id_across_ephemeral_tunnel_and_early_register_race()
+     {
+        use axum::routing::delete;
+        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use futures_util::{SinkExt, StreamExt};
+        use neargpu_protocol::{
+            DeploymentRecord, GatewayToNodeFrame, ModelRecord, NodeToGatewayFrame,
+            PersistedWorkerLease, ProviderKind, ProviderRecord, ProviderRuntimeCredentials,
+            ResolvedDeploymentTopology,
+        };
+        use serde_json::Value;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpStream;
+        use tokio::sync::Mutex;
+        use tokio_tungstenite::{
+            client_async,
+            tungstenite::{client::IntoClientRequest, protocol::Message},
+        };
+
+        let cloud_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_http_addr = cloud_http_listener.local_addr().unwrap();
+        let cloud_http_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route("/health", get(|| async { StatusCode::OK }))
+                .route(
+                    "/v1/chat/completions",
+                    post(|| async {
+                        Json(json!({
+                            "choices": [{ "message": { "role": "assistant", "content": "HTTP_RACE_OK" } }],
+                            "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+                        }))
+                    }),
+                );
+            let _ = axum::serve(cloud_http_listener, app).await;
+        });
+
+        let spawned_count = Arc::new(AtomicUsize::new(0));
+        let terminated_pods: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawned_h = Arc::clone(&spawned_count);
+        let terminated_h = Arc::clone(&terminated_pods);
+
+        let runpod_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let runpod_addr = runpod_listener.local_addr().unwrap();
+        let runpod_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/pods",
+                    post(move |Json(payload): Json<Value>| {
+                        let idx = spawned_h.fetch_add(1, Ordering::SeqCst) + 1;
+                        let bootstrap_str = payload["env"]["WORKER_BOOTSTRAP_JSON"]
+                            .as_str()
+                            .unwrap()
+                            .to_string();
+                        assert_eq!(payload["env"]["WORKER_USE_TUNNEL"].as_str(), Some("1"));
+                        let bootstrap: WorkerBootstrapPayload =
+                            serde_json::from_str(&bootstrap_str).unwrap();
+
+                        async move {
+                            if idx == 1 {
+                                // Pod 1: Normal post-spawn EphemeralHello tunnel registration with synthetic `local-*` ID
+                                let real_pod_id = "pod_real_v2_999".to_string();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(40)).await;
+                                    let gw_ws = format!(
+                                        "{}/internal/tunnel",
+                                        bootstrap
+                                            .gateway_control_url
+                                            .replacen("http://", "ws://", 1)
+                                    );
+                                    let mut ws_req = gw_ws.into_client_request().unwrap();
+                                    if let Some(ref tok) = bootstrap.cluster_token {
+                                        ws_req.headers_mut().insert(
+                                            "x-cluster-token",
+                                            axum::http::HeaderValue::from_str(tok).unwrap(),
+                                        );
+                                    }
+                                    let host_port = bootstrap
+                                        .gateway_control_url
+                                        .trim_start_matches("http://");
+                                    let tcp = TcpStream::connect(host_port).await.unwrap();
+                                    let (ws_stream, _) = client_async(ws_req, tcp).await.unwrap();
+                                    let (mut ws_sink, mut ws_rx) = ws_stream.split();
+
+                                    let hello =
+                                        serde_json::to_string(&NodeToGatewayFrame::EphemeralHello {
+                                            registration: NodeRegistrationRequest {
+                                                worker_id: "wrk-ephemeral-1".to_string(),
+                                                provider_instance_id:
+                                                    "local-synthetic-container-uuid".to_string(),
+                                                deployment_id: bootstrap.deployment_id,
+                                                model_id: bootstrap.model_id,
+                                                inference_base_url: "tunnel://wrk-ephemeral-1"
+                                                    .to_string(),
+                                                join_token: bootstrap.join_token,
+                                            },
+                                        })
+                                        .unwrap();
+                                    ws_sink.send(Message::Text(hello.into())).await.unwrap();
+
+                                    while let Some(Ok(Message::Text(txt))) = ws_rx.next().await {
+                                        if let Ok(GatewayToNodeFrame::HttpRequest {
+                                            stream_id,
+                                            ..
+                                        }) = serde_json::from_str(&txt)
+                                        {
+                                            let head = serde_json::to_string(
+                                                &NodeToGatewayFrame::HttpResponseHead {
+                                                    stream_id: stream_id.clone(),
+                                                    status: 200,
+                                                    content_type: "application/json".to_string(),
+                                                },
+                                            )
+                                            .unwrap();
+                                            let body = json!({
+                                                "choices": [{ "message": { "role": "assistant", "content": "TUNNEL_CLOUD_OK" } }],
+                                                "usage": { "prompt_tokens": 10, "completion_tokens": 3 }
+                                            });
+                                            let chunk = serde_json::to_string(
+                                                &NodeToGatewayFrame::HttpResponseChunk {
+                                                    stream_id: stream_id.clone(),
+                                                    chunk_b64: BASE64
+                                                        .encode(serde_json::to_vec(&body).unwrap()),
+                                                },
+                                            )
+                                            .unwrap();
+                                            let end = serde_json::to_string(
+                                                &NodeToGatewayFrame::HttpResponseEnd {
+                                                    stream_id,
+                                                    error: None,
+                                                },
+                                            )
+                                            .unwrap();
+                                            let _ = ws_sink.send(Message::Text(head.into())).await;
+                                            let _ = ws_sink.send(Message::Text(chunk.into())).await;
+                                            let _ = ws_sink.send(Message::Text(end.into())).await;
+                                        }
+                                    }
+                                });
+                                (StatusCode::CREATED, Json(json!({ "id": real_pod_id })))
+                            } else {
+                                // Pod 2: Register with `local-race-uuid` BEFORE POST /pods returns `pod_real_race_777`!
+                                let mut req = reqwest::Client::new()
+                                    .post(format!(
+                                        "{}/internal/nodes/register",
+                                        bootstrap.gateway_control_url
+                                    ))
+                                    .json(&NodeRegistrationRequest {
+                                        worker_id: "wrk-race-2".to_string(),
+                                        provider_instance_id: "local-race-uuid".to_string(),
+                                        deployment_id: bootstrap.deployment_id,
+                                        model_id: bootstrap.model_id,
+                                        inference_base_url: format!("http://{cloud_http_addr}"),
+                                        join_token: bootstrap.join_token,
+                                    });
+                                if let Some(tok) = bootstrap.cluster_token {
+                                    req = req.header("x-cluster-token", tok);
+                                }
+                                let reg_res = req.send().await.unwrap();
+                                assert_eq!(reg_res.status(), reqwest::StatusCode::OK);
+                                (
+                                    StatusCode::CREATED,
+                                    Json(json!({ "id": "pod_real_race_777" })),
+                                )
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/pods/{pod_id}",
+                    delete(move |Path(pod_id): Path<String>| {
+                        let term = Arc::clone(&terminated_h);
+                        async move {
+                            term.lock().await.push(pod_id);
+                            StatusCode::NO_CONTENT
+                        }
+                    }),
+                );
+            let _ = axum::serve(runpod_listener, app).await;
+        });
+
+        let persisted_leases: Arc<Mutex<Vec<PersistedWorkerLease>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let leases_get = Arc::clone(&persisted_leases);
+        let leases_post = Arc::clone(&persisted_leases);
+        let leases_del = Arc::clone(&persisted_leases);
+
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_srv = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/internal/verify-key",
+                    post(|| async {
+                        Json(json!({
+                            "valid": true,
+                            "keyId": "key-cloud-id-test",
+                            "allowedModels": ["*"]
+                        }))
+                    }),
+                )
+                .route(
+                    "/internal/deployments/{model_id}",
+                    get(move |Path(model_id): Path<String>| async move {
+                        Json(ResolvedDeploymentTopology {
+                            deployment: DeploymentRecord {
+                                id: "dep-cloud-id".to_string(),
+                                model_id: model_id.clone(),
+                                provider_id: "runpod-v2".to_string(),
+                                fallback_provider_ids: vec![],
+                                instance_type: "NVIDIA L40S".to_string(),
+                                min_replicas: 0,
+                                max_replicas: 1,
+                                max_concurrent_per_worker: 2,
+                                idle_timeout_sec: 1,
+                                status: "ready".to_string(),
+                            },
+                            model: ModelRecord {
+                                id: model_id,
+                                display_name: "Qwen Cloud".to_string(),
+                                hf_repo: "Qwen/Qwen3".to_string(),
+                                s3_uri: "s3://weights/qwen.gguf".to_string(),
+                                format: "gguf".to_string(),
+                                engine: EngineKind::LlamaServer,
+                                vram_required_mb: 8192,
+                                engine_config: ModelEngineConfig {
+                                    context_length: 8192,
+                                    tool_call_grammar: true,
+                                    cache_reuse_tokens: 256,
+                                    speculative_decoding: None,
+                                    extra_args: vec![],
+                                },
+                            },
+                            provider: ProviderRecord {
+                                id: "runpod-v2".to_string(),
+                                name: "RunPod v2".to_string(),
+                                kind: ProviderKind::Runpod,
+                                endpoint_url: Some(format!("http://{runpod_addr}")),
+                                region: "global".to_string(),
+                                credentials: Some(ProviderRuntimeCredentials {
+                                    api_key: Some("rp_v2_key".to_string()),
+                                    ..Default::default()
+                                }),
+                                s3_endpoint_url: None,
+                            },
+                            fallback_providers: vec![],
+                            lora_adapters: vec![],
+                        })
+                    }),
+                )
+                .route(
+                    "/internal/leases",
+                    get(move || {
+                        let l = Arc::clone(&leases_get);
+                        async move { Json(json!({ "leases": l.lock().await.clone() })) }
+                    })
+                    .post(move |Json(payload): Json<PersistedWorkerLease>| {
+                        let l = Arc::clone(&leases_post);
+                        async move {
+                            let mut guard = l.lock().await;
+                            guard.retain(|x| x.worker_id != payload.worker_id);
+                            guard.push(payload);
+                            (StatusCode::CREATED, Json(json!({ "ok": true })))
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/leases/{worker_id}",
+                    delete(move |Path(worker_id): Path<String>| {
+                        let l = Arc::clone(&leases_del);
+                        async move {
+                            l.lock().await.retain(|x| x.worker_id != worker_id);
+                            Json(json!({ "workerId": worker_id, "deleted": true }))
+                        }
+                    }),
+                )
+                .route(
+                    "/internal/usage",
+                    post(|| async { (StatusCode::CREATED, Json(json!({ "id": "u-cloud" }))) }),
+                );
+            let _ = axum::serve(cp_listener, app).await;
+        });
+
+        let cp_url = format!("http://{cp_addr}");
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let coord = ScaleToZeroCoordinator::new(
+            cp_url.clone(),
+            "sec".to_string(),
+            format!("http://{gw_addr}"),
+            Some("cluster-cloud-id-tok".to_string()),
+        );
+        let pub_state = PublicGatewayState {
+            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
+            coordinator: Arc::clone(&coord),
+            http: reqwest::Client::new(),
+            control_plane_url: cp_url,
+            internal_secret: "sec".to_string(),
+        };
+        let gw_app = Router::new()
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .with_state(pub_state)
+            .merge(build_worker_control_router(Arc::clone(&coord)));
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Ephemeral tunnel cloud pod (`WORKER_USE_TUNNEL=1`) overrides `local-*` with `pod_real_v2_999`
+        let res1: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_cloud_id")
+            .json(&json!({
+                "model": "qwen-cloud-tunnel",
+                "messages": [{ "role": "user", "content": "Hello tunnel pod" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            res1["choices"][0]["message"]["content"].as_str(),
+            Some("TUNNEL_CLOUD_OK")
+        );
+
+        let fleet1 = coord.fleet_snapshot().await;
+        assert_eq!(fleet1.len(), 1);
+        assert_eq!(fleet1[0].provider_instance_id, "pod_real_v2_999");
+        {
+            let leases = persisted_leases.lock().await;
+            assert_eq!(leases.len(), 1);
+            assert_eq!(leases[0].provider_instance_id, "pod_real_v2_999");
+        }
+
+        // Wait for 1s idle reaper -> terminates `pod_real_v2_999` (never `local-synthetic-container-uuid`)!
+        for _ in 0..40 {
+            if !coord.has_warm_worker("qwen-cloud-tunnel").await
+                && persisted_leases.lock().await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert_eq!(
+            terminated_pods.lock().await.as_slice(),
+            &["pod_real_v2_999".to_string()]
+        );
+
+        // 2. Pre-spawn registration race reconciles `local-race-uuid` to `pod_real_race_777`
+        let res2: Value = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_cloud_id")
+            .json(&json!({
+                "model": "qwen-cloud-race",
+                "messages": [{ "role": "user", "content": "Hello early register pod" }]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            res2["choices"][0]["message"]["content"].as_str(),
+            Some("HTTP_RACE_OK")
+        );
+
+        for _ in 0..20 {
+            let fleet = coord.fleet_snapshot().await;
+            if fleet
+                .iter()
+                .any(|w| w.provider_instance_id == "pod_real_race_777")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let leases = persisted_leases.lock().await;
+            assert_eq!(leases.len(), 1);
+            assert_eq!(leases[0].provider_instance_id, "pod_real_race_777");
+        }
+
+        for _ in 0..40 {
+            if !coord.has_warm_worker("qwen-cloud-race").await
+                && persisted_leases.lock().await.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert_eq!(
+            terminated_pods.lock().await.as_slice(),
+            &[
+                "pod_real_v2_999".to_string(),
+                "pod_real_race_777".to_string()
+            ]
+        );
+
+        gw_srv.abort();
+        cp_srv.abort();
+        runpod_srv.abort();
+        cloud_http_srv.abort();
     }
 }

@@ -18,13 +18,71 @@ use neargpu_protocol::{
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, io, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    io,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context as TaskContext, Poll},
+    time::Duration,
+};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+fn env_timeout_ms(var_name: &str, default_secs: u64) -> u64 {
+    let secs = std::env::var(var_name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_secs);
+    secs.saturating_mul(1000)
+}
+
+struct TunnelStreamDropGuard {
+    session: Arc<TunnelSession>,
+    stream_id: String,
+    armed: bool,
+}
+
+impl Drop for TunnelStreamDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self
+            .session
+            .pending_streams
+            .remove(&self.stream_id)
+            .is_some()
+        {
+            let _ = self
+                .session
+                .send_frame(GatewayToNodeFrame::CancelHttpRequest {
+                    stream_id: self.stream_id.clone(),
+                });
+        }
+    }
+}
+
+pub struct CancellableTunnelBodyStream {
+    inner: ReceiverStream<Result<Bytes, io::Error>>,
+    _guard: TunnelStreamDropGuard,
+}
+
+impl futures_util::Stream for CancellableTunnelBodyStream {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
 
 struct PendingHttpStream {
     head_tx: Option<oneshot::Sender<(u16, String)>>,
@@ -279,17 +337,57 @@ pub struct StandbyNodeSnapshot {
     pub active_worker_id: Option<String>,
 }
 
-#[derive(Default)]
 pub struct TunnelRegistry {
     standby_nodes: DashMap<String, Arc<StandbyNodeRecord>>,
     worker_sessions: DashMap<String, Arc<TunnelSession>>,
     standby_members_by_worker: DashMap<String, Vec<String>>,
     claim_lock: Mutex<()>,
+    standby_spawn_timeout_ms: AtomicU64,
+    engine_stop_timeout_ms: AtomicU64,
+    upstream_header_timeout_ms: AtomicU64,
+}
+
+impl Default for TunnelRegistry {
+    fn default() -> Self {
+        Self {
+            standby_nodes: DashMap::new(),
+            worker_sessions: DashMap::new(),
+            standby_members_by_worker: DashMap::new(),
+            claim_lock: Mutex::new(()),
+            standby_spawn_timeout_ms: AtomicU64::new(env_timeout_ms(
+                "STANDBY_SPAWN_TIMEOUT_SEC",
+                300,
+            )),
+            engine_stop_timeout_ms: AtomicU64::new(env_timeout_ms("ENGINE_STOP_TIMEOUT_SEC", 20)),
+            upstream_header_timeout_ms: AtomicU64::new(env_timeout_ms(
+                "UPSTREAM_HEADER_TIMEOUT_SEC",
+                600,
+            )),
+        }
+    }
 }
 
 impl TunnelRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn standby_spawn_timeout(&self) -> Duration {
+        Duration::from_millis(self.standby_spawn_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn engine_stop_timeout(&self) -> Duration {
+        Duration::from_millis(self.engine_stop_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn upstream_header_timeout(&self) -> Duration {
+        Duration::from_millis(self.upstream_header_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub fn set_upstream_header_timeout_ms(&self, millis: u64) {
+        self.upstream_header_timeout_ms
+            .store(millis.max(1), Ordering::Relaxed);
     }
 
     pub async fn standby_snapshot(&self) -> Vec<StandbyNodeSnapshot> {
@@ -435,8 +533,9 @@ impl TunnelRegistry {
             return Err(err);
         }
 
+        let spawn_timeout = self.standby_spawn_timeout();
         let outcomes = join_all(waiters.into_iter().map(|(nid, req_id, rx)| async move {
-            let res = tokio::time::timeout(Duration::from_secs(120), rx).await;
+            let res = tokio::time::timeout(spawn_timeout, rx).await;
             (nid, req_id, res)
         }))
         .await;
@@ -578,7 +677,7 @@ impl TunnelRegistry {
             return Err(err);
         }
 
-        let wait_res = tokio::time::timeout(Duration::from_secs(120), rx).await;
+        let wait_res = tokio::time::timeout(self.standby_spawn_timeout(), rx).await;
         match wait_res {
             Ok(Ok(Ok(()))) => {
                 self.worker_sessions
@@ -611,6 +710,7 @@ impl TunnelRegistry {
             return Ok(());
         };
 
+        let stop_timeout = self.engine_stop_timeout();
         let mut stop_futs = Vec::with_capacity(member_ids.len());
         for node_id in member_ids {
             let Some(node) = self.standby_nodes.get(&node_id).map(|e| e.value().clone()) else {
@@ -630,7 +730,7 @@ impl TunnelRegistry {
                     })
                     .is_ok()
                 {
-                    let _ = tokio::time::timeout(Duration::from_secs(10), rx).await;
+                    let _ = tokio::time::timeout(stop_timeout, rx).await;
                 } else {
                     node.session.pending_control.remove(&request_id);
                 }
@@ -652,7 +752,7 @@ impl TunnelRegistry {
         path: &str,
         headers: Vec<(String, String)>,
         body: Bytes,
-    ) -> Result<(u16, String, ReceiverStream<Result<Bytes, io::Error>>)> {
+    ) -> Result<(u16, String, CancellableTunnelBodyStream)> {
         let session = self
             .worker_sessions
             .get(worker_id)
@@ -669,6 +769,11 @@ impl TunnelRegistry {
                 body_tx,
             },
         );
+        let mut drop_guard = TunnelStreamDropGuard {
+            session: Arc::clone(&session),
+            stream_id: stream_id.clone(),
+            armed: true,
+        };
 
         let body_b64 = BASE64.encode(&body);
         if let Err(err) = session.send_frame(GatewayToNodeFrame::HttpRequest {
@@ -677,16 +782,30 @@ impl TunnelRegistry {
             headers,
             body_b64,
         }) {
+            drop_guard.armed = false;
             session.pending_streams.remove(&stream_id);
             return Err(err);
         }
 
-        let (status, content_type) = tokio::time::timeout(Duration::from_secs(300), head_rx)
+        let header_timeout = self.upstream_header_timeout();
+        let (status, content_type) = tokio::time::timeout(header_timeout, head_rx)
             .await
-            .map_err(|_| anyhow!("timed out waiting for tunnel HTTP response headers"))?
+            .map_err(|_| {
+                anyhow!(
+                    "timed out waiting {:.1}s for tunnel HTTP response headers",
+                    header_timeout.as_secs_f64()
+                )
+            })?
             .map_err(|_| anyhow!("tunnel closed before sending HTTP response headers"))?;
 
-        Ok((status, content_type, ReceiverStream::new(body_rx)))
+        Ok((
+            status,
+            content_type,
+            CancellableTunnelBodyStream {
+                inner: ReceiverStream::new(body_rx),
+                _guard: drop_guard,
+            },
+        ))
     }
 }
 

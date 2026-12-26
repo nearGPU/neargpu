@@ -278,6 +278,9 @@ async fn proxy_inference_request(
 
             let lease = loop {
                 tokio::select! {
+                    _ = tx.closed() => {
+                        return;
+                    }
                     res = &mut acquire_fut => {
                         match res {
                             Ok(l) => break l,
@@ -301,33 +304,47 @@ async fn proxy_inference_request(
 
             let cold_start_ms = lease.cold_start_ms;
             let mut sse_observer = SseUsageObserver::new();
-            match dispatch_upstream_request(
-                &state_bg,
-                &lease.worker.inference_base_url,
-                upstream_path,
-                &headers,
-                upstream_body,
-            )
-            .await
-            {
+            let dispatch_res = tokio::select! {
+                _ = tx.closed() => {
+                    drop(lease);
+                    return;
+                }
+                res = dispatch_upstream_request(
+                    &state_bg,
+                    &lease.worker.inference_base_url,
+                    upstream_path,
+                    &headers,
+                    upstream_body,
+                ) => res,
+            };
+            match dispatch_res {
                 Ok((_status, _ct, mut byte_stream)) => {
-                    while let Some(chunk_res) = byte_stream.next().await {
-                        match chunk_res {
-                            Ok(chunk) => {
-                                sse_observer.observe_chunk(
-                                    &chunk,
-                                    request_start.elapsed().as_millis() as u64,
-                                );
-                                if tx.send(Ok(chunk)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Err(err) => {
-                                warn!(error = %err, "upstream SSE stream error");
+                    loop {
+                        tokio::select! {
+                            _ = tx.closed() => {
                                 break;
+                            }
+                            chunk_opt = byte_stream.next() => {
+                                match chunk_opt {
+                                    Some(Ok(chunk)) => {
+                                        sse_observer.observe_chunk(
+                                            &chunk,
+                                            request_start.elapsed().as_millis() as u64,
+                                        );
+                                        if tx.send(Ok(chunk)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some(Err(err)) => {
+                                        warn!(error = %err, "upstream SSE stream error");
+                                        break;
+                                    }
+                                    None => break,
+                                }
                             }
                         }
                     }
+                    drop(byte_stream);
                 }
                 Err(err) => {
                     let err_evt = format!(
@@ -395,16 +412,32 @@ async fn proxy_inference_request(
 
         tokio::spawn(async move {
             let mut sse_observer = SseUsageObserver::new();
-            while let Some(chunk_res) = byte_stream.next().await {
-                if let Ok(chunk) = chunk_res {
-                    sse_observer.observe_chunk(&chunk, request_start.elapsed().as_millis() as u64);
-                    if tx.send(Ok(chunk)).await.is_err() {
+            loop {
+                tokio::select! {
+                    _ = tx.closed() => {
                         break;
                     }
-                } else {
-                    break;
+                    chunk_opt = byte_stream.next() => {
+                        match chunk_opt {
+                            Some(Ok(chunk)) => {
+                                sse_observer.observe_chunk(
+                                    &chunk,
+                                    request_start.elapsed().as_millis() as u64,
+                                );
+                                if tx.send(Ok(chunk)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Err(err)) => {
+                                warn!(error = %err, "upstream SSE stream error");
+                                break;
+                            }
+                            None => break,
+                        }
+                    }
                 }
             }
+            drop(byte_stream);
             sse_observer.finish(request_start.elapsed().as_millis() as u64);
 
             record_usage_async(
@@ -490,6 +523,35 @@ async fn proxy_inference_request(
 
 pub type BoxedByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send>>;
 
+fn with_stream_idle_timeout<S>(inner: S, idle_timeout: Duration) -> BoxedByteStream
+where
+    S: Stream<Item = Result<Bytes, io::Error>> + Send + 'static,
+{
+    Box::pin(futures_util::stream::unfold(
+        (Box::pin(inner), false),
+        move |(mut stream, terminated)| async move {
+            if terminated {
+                return None;
+            }
+            match tokio::time::timeout(idle_timeout, stream.next()).await {
+                Ok(Some(Ok(chunk))) => Some((Ok(chunk), (stream, false))),
+                Ok(Some(Err(err))) => Some((Err(err), (stream, true))),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "upstream response stream stalled for {:.1}s without emitting bytes",
+                            idle_timeout.as_secs_f64()
+                        ),
+                    )),
+                    (stream, true),
+                )),
+            }
+        },
+    ))
+}
+
 async fn dispatch_upstream_request(
     state: &PublicGatewayState,
     inference_base_url: &str,
@@ -497,6 +559,7 @@ async fn dispatch_upstream_request(
     client_headers: &HeaderMap,
     body: Bytes,
 ) -> anyhow::Result<(StatusCode, String, BoxedByteStream)> {
+    let stream_idle_timeout = state.coordinator.upstream_stream_idle_timeout();
     if let Some(worker_id) = inference_base_url.strip_prefix("tunnel://") {
         let mut fwd_headers = vec![("content-type".to_string(), "application/json".to_string())];
         if let Some(anth_ver) = client_headers
@@ -511,7 +574,11 @@ async fn dispatch_upstream_request(
             .proxy_http(worker_id, upstream_path, fwd_headers, body)
             .await?;
         let status = StatusCode::from_u16(raw_status).unwrap_or(StatusCode::OK);
-        return Ok((status, content_type, Box::pin(rx_stream)));
+        return Ok((
+            status,
+            content_type,
+            with_stream_idle_timeout(rx_stream, stream_idle_timeout),
+        ));
     }
 
     let upstream_url = format!("{}{}", inference_base_url, upstream_path);
@@ -525,7 +592,15 @@ async fn dispatch_upstream_request(
         req_builder = req_builder.header("anthropic-version", anth_ver);
     }
 
-    let up_resp = req_builder.send().await?;
+    let header_timeout = state.coordinator.upstream_header_timeout();
+    let up_resp = tokio::time::timeout(header_timeout, req_builder.send())
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out waiting {:.1}s for upstream worker response headers",
+                header_timeout.as_secs_f64()
+            )
+        })??;
     let status = StatusCode::from_u16(up_resp.status().as_u16()).unwrap_or(StatusCode::OK);
     let content_type = up_resp
         .headers()
@@ -537,7 +612,11 @@ async fn dispatch_upstream_request(
     let mapped = up_resp
         .bytes_stream()
         .map(|res| res.map_err(io::Error::other));
-    Ok((status, content_type, Box::pin(mapped)))
+    Ok((
+        status,
+        content_type,
+        with_stream_idle_timeout(mapped, stream_idle_timeout),
+    ))
 }
 
 pub fn prepare_upstream_body(
@@ -1060,6 +1139,223 @@ mod tests {
             Some(12)
         );
         assert!(recorded.get("ttftMs").and_then(Value::as_u64).unwrap_or(0) >= 1);
+
+        gw_srv.abort();
+        up_srv.abort();
+        cp_srv.abort();
+    }
+
+    #[test]
+    fn prepare_upstream_body_preserves_nested_tool_schema_key_ordering() {
+        let raw = Bytes::from_static(
+            br#"{"zebra_top":1,"model":"qwen-coder@mac-studio","stream":true,"tools":[{"type":"function","function":{"name":"edit_file","description":"Edit file","parameters":{"type":"object","properties":{"zebra":{"type":"string"},"beta":{"type":"number"},"alpha":{"type":"boolean"}},"required":["zebra","alpha"]}}}],"messages":[{"role":"user","content":"hi"}],"alpha_top":2}"#,
+        );
+        let mut parsed: Value = serde_json::from_slice(&raw).unwrap();
+        let rewritten =
+            prepare_upstream_body(raw, &mut parsed, "qwen-coder", "/v1/chat/completions", true);
+        let out_str = std::str::from_utf8(&rewritten).unwrap();
+
+        assert!(out_str.contains(r#""model":"qwen-coder""#));
+        assert!(out_str.contains(r#""stream_options":{"include_usage":true}"#));
+
+        let idx_zebra_top = out_str.find(r#""zebra_top""#).unwrap();
+        let idx_alpha_top = out_str.find(r#""alpha_top""#).unwrap();
+        assert!(idx_zebra_top < idx_alpha_top);
+
+        let idx_zebra_prop = out_str.find(r#""zebra":"#).unwrap();
+        let idx_beta_prop = out_str.find(r#""beta":"#).unwrap();
+        let idx_alpha_prop = out_str.find(r#""alpha":"#).unwrap();
+        assert!(idx_zebra_prop < idx_beta_prop);
+        assert!(idx_beta_prop < idx_alpha_prop);
+
+        let idx_name = out_str.find(r#""name":"edit_file""#).unwrap();
+        let idx_desc = out_str.find(r#""description":"Edit file""#).unwrap();
+        let idx_params = out_str.find(r#""parameters":"#).unwrap();
+        assert!(idx_name < idx_desc);
+        assert!(idx_desc < idx_params);
+    }
+
+    #[tokio::test]
+    async fn proxy_allows_multi_chunk_stream_past_idle_window_and_terminates_stalled_stream() {
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let cp_app = Router::new()
+            .route(
+                "/internal/verify-key",
+                post(|| async {
+                    Json(json!({
+                        "valid": true,
+                        "keyId": "key-timeout-test",
+                        "allowedModels": ["qwen-coder"]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/usage",
+                post(|| async { (StatusCode::CREATED, Json(json!({ "id": "u-timeout" }))) }),
+            );
+        let cp_srv = tokio::spawn(async move {
+            let _ = axum::serve(cp_listener, cp_app).await;
+        });
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(req): Json<Value>| async move {
+                let mode = req
+                    .pointer("/messages/0/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("steady")
+                    .to_string();
+                let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+                tokio::spawn(async move {
+                    if mode == "steady" {
+                        // 4 chunks spaced 85ms apart (~340ms total > 200ms per-chunk silence limit)
+                        for idx in 0..4 {
+                            tokio::time::sleep(Duration::from_millis(85)).await;
+                            let line = format!(
+                                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"tok{idx}\"}}}}]}}\n\n"
+                            );
+                            if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                                return;
+                            }
+                        }
+                        let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                    } else {
+                        let _ = tx
+                            .send(Ok(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"start\"}}]}\n\n",
+                            )))
+                            .await;
+                        tokio::time::sleep(Duration::from_millis(650)).await;
+                    }
+                });
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from_stream(ReceiverStream::new(rx)))
+                    .unwrap()
+            }),
+        );
+        let up_srv = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let cp_url = format!("http://{cp_addr}");
+        let coord = ScaleToZeroCoordinator::new(
+            cp_url.clone(),
+            "sec".to_string(),
+            "http://127.0.0.1:8081".to_string(),
+            None,
+        );
+        coord.set_upstream_timeouts_for_test(Duration::from_secs(2), Duration::from_millis(200));
+        coord.seed_pending_join_for_test(
+            "join-timeout".to_string(),
+            WorkerBootstrapPayload {
+                deployment_id: "dep-timeout".to_string(),
+                model_id: "qwen-coder".to_string(),
+                s3_uri: "s3://w/m.gguf".to_string(),
+                s3_endpoint_url: None,
+                s3_region: "us-east-1".to_string(),
+                s3_access_key_id: None,
+                s3_secret_access_key: None,
+                engine: EngineKind::LlamaServer,
+                vram_required_mb: 4096,
+                engine_config: ModelEngineConfig {
+                    context_length: 8192,
+                    tool_call_grammar: true,
+                    cache_reuse_tokens: 256,
+                    speculative_decoding: None,
+                    extra_args: vec![],
+                },
+                lora_adapters: vec![],
+                gang: None,
+                gateway_control_url: "http://127.0.0.1:8081".to_string(),
+                join_token: "join-timeout".to_string(),
+                cluster_token: None,
+            },
+        );
+        assert!(
+            coord
+                .register_node(NodeRegistrationRequest {
+                    worker_id: "wrk-timeout-1".to_string(),
+                    provider_instance_id: "i-timeout-1".to_string(),
+                    deployment_id: "dep-timeout".to_string(),
+                    model_id: "qwen-coder".to_string(),
+                    inference_base_url: format!("http://{up_addr}"),
+                    join_token: "join-timeout".to_string(),
+                })
+                .await
+                .unwrap()
+        );
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_state = PublicGatewayState {
+            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
+            coordinator: Arc::clone(&coord),
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            control_plane_url: cp_url,
+            internal_secret: "sec".to_string(),
+        };
+        let gw_app = Router::new()
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .with_state(gw_state);
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Steady stream exceeds 200ms per-chunk window in total wall-clock time yet succeeds completely
+        let steady_resp = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_timeout")
+            .json(&json!({
+                "model": "qwen-coder",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "steady" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(steady_resp.status(), reqwest::StatusCode::OK);
+        let steady_text = steady_resp.text().await.unwrap();
+        assert!(steady_text.contains("tok3"));
+        assert!(steady_text.contains("[DONE]"));
+
+        // 2. Stalled stream ends once silence exceeds 200ms and releases worker in_flight lease
+        let stalled_started = Instant::now();
+        let stalled_resp = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_timeout")
+            .json(&json!({
+                "model": "qwen-coder",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "stall" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        let stalled_text = stalled_resp.text().await.unwrap();
+        assert!(stalled_text.contains("start"));
+        assert!(!stalled_text.contains("[DONE]"));
+        assert!(
+            stalled_started.elapsed() < Duration::from_millis(580),
+            "expected stalled stream to terminate around 200ms silence threshold"
+        );
+
+        for _ in 0..20 {
+            if coord.fleet_snapshot().await[0].in_flight == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(coord.fleet_snapshot().await[0].in_flight, 0);
 
         gw_srv.abort();
         up_srv.abort();

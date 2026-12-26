@@ -28,9 +28,29 @@ fn now_epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn env_timeout_ms(var_name: &str, default_secs: u64) -> u64 {
+    let secs = std::env::var(var_name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_secs);
+    secs.saturating_mul(1000)
+}
+
+#[derive(Default)]
+struct SpawnCorrelation {
+    state: std::sync::Mutex<SpawnCorrelationState>,
+}
+
+#[derive(Default)]
+struct SpawnCorrelationState {
+    spawned_instance_id: Option<String>,
+    registered_worker: Option<Arc<WarmWorker>>,
+}
+
 pub struct WarmWorker {
     pub worker_id: String,
-    pub provider_instance_id: String,
+    provider_instance_id: std::sync::RwLock<String>,
     pub deployment_id: String,
     pub model_id: String,
     pub inference_base_url: String,
@@ -45,6 +65,20 @@ pub struct WarmWorker {
 impl WarmWorker {
     pub fn mark_active(&self) {
         self.last_active_ms.store(now_epoch_ms(), Ordering::SeqCst);
+    }
+
+    pub fn provider_instance_id(&self) -> String {
+        self.provider_instance_id
+            .read()
+            .expect("provider_instance_id lock")
+            .clone()
+    }
+
+    pub fn set_provider_instance_id(&self, instance_id: String) {
+        *self
+            .provider_instance_id
+            .write()
+            .expect("provider_instance_id lock") = instance_id;
     }
 }
 
@@ -67,6 +101,7 @@ struct PendingJoin {
     idle_timeout_sec: u64,
     bootstrap: WorkerBootstrapPayload,
     cancel_watchdog: Arc<Notify>,
+    spawn_correlation: Arc<SpawnCorrelation>,
 }
 
 struct TargetProvisionState {
@@ -164,6 +199,9 @@ pub struct ScaleToZeroCoordinator {
     gateway_control_url: String,
     cluster_token: Option<String>,
     worker_image: String,
+    cold_start_timeout_ms: AtomicU64,
+    upstream_header_timeout_ms: AtomicU64,
+    upstream_stream_idle_timeout_ms: AtomicU64,
     slots: DashMap<String, Arc<Mutex<ModelSlot>>>,
     pending_joins: DashMap<String, PendingJoin>,
     reconcile_lock: Mutex<()>,
@@ -186,6 +224,15 @@ impl ScaleToZeroCoordinator {
             cluster_token: normalized_cluster_token,
             worker_image: std::env::var("WORKER_CONTAINER_IMAGE")
                 .unwrap_or_else(|_| "ghcr.io/neargpu/node-agent:latest".to_string()),
+            cold_start_timeout_ms: AtomicU64::new(env_timeout_ms("COLD_START_TIMEOUT_SEC", 300)),
+            upstream_header_timeout_ms: AtomicU64::new(env_timeout_ms(
+                "UPSTREAM_HEADER_TIMEOUT_SEC",
+                600,
+            )),
+            upstream_stream_idle_timeout_ms: AtomicU64::new(env_timeout_ms(
+                "UPSTREAM_STREAM_IDLE_TIMEOUT_SEC",
+                300,
+            )),
             slots: DashMap::new(),
             pending_joins: DashMap::new(),
             reconcile_lock: Mutex::new(()),
@@ -217,6 +264,33 @@ impl ScaleToZeroCoordinator {
         }
     }
 
+    pub fn cold_start_timeout(&self) -> Duration {
+        Duration::from_millis(self.cold_start_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn upstream_header_timeout(&self) -> Duration {
+        Duration::from_millis(self.upstream_header_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn upstream_stream_idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.upstream_stream_idle_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub fn set_upstream_timeouts_for_test(
+        &self,
+        header_timeout: Duration,
+        stream_idle_timeout: Duration,
+    ) {
+        let header_ms = (header_timeout.as_millis() as u64).max(1);
+        let idle_ms = (stream_idle_timeout.as_millis() as u64).max(1);
+        self.upstream_header_timeout_ms
+            .store(header_ms, Ordering::Relaxed);
+        self.upstream_stream_idle_timeout_ms
+            .store(idle_ms, Ordering::Relaxed);
+        self.tunnels.set_upstream_header_timeout_ms(header_ms);
+    }
+
     #[cfg(test)]
     pub fn seed_pending_join_for_test(
         &self,
@@ -240,6 +314,7 @@ impl ScaleToZeroCoordinator {
                 idle_timeout_sec: 600,
                 bootstrap,
                 cancel_watchdog: Arc::new(Notify::new()),
+                spawn_correlation: Arc::new(SpawnCorrelation::default()),
             },
         );
     }
@@ -282,7 +357,7 @@ impl ScaleToZeroCoordinator {
             "deploymentId": worker.deployment_id,
             "modelId": worker.model_id,
             "providerId": worker.provider_record.id,
-            "providerInstanceId": worker.provider_instance_id,
+            "providerInstanceId": worker.provider_instance_id(),
             "inferenceBaseUrl": worker.inference_base_url,
             "idleTimeoutSec": worker.idle_timeout_sec.max(1),
         });
@@ -432,7 +507,7 @@ impl ScaleToZeroCoordinator {
                     );
                     guard.workers.push(Arc::new(WarmWorker {
                         worker_id: lease.worker_id,
-                        provider_instance_id: lease.provider_instance_id,
+                        provider_instance_id: std::sync::RwLock::new(lease.provider_instance_id),
                         deployment_id: lease.deployment_id.unwrap_or_default(),
                         model_id: lease.model_id,
                         inference_base_url: lease.inference_base_url,
@@ -505,19 +580,33 @@ impl ScaleToZeroCoordinator {
         pending.cancel_watchdog.notify_one();
 
         let target_key = pending.target_provider.clone();
-        let worker = Arc::new(WarmWorker {
-            worker_id: req.worker_id,
-            provider_instance_id: req.provider_instance_id,
-            deployment_id: req.deployment_id,
-            model_id: req.model_id.clone(),
-            inference_base_url: req.inference_base_url,
-            provider_record: pending.provider_record,
-            explicit_target: pending.target_provider,
-            max_concurrent: pending.max_concurrent,
-            idle_timeout_sec: pending.idle_timeout_sec,
-            in_flight: AtomicUsize::new(0),
-            last_active_ms: AtomicU64::new(now_epoch_ms()),
-        });
+        let worker = {
+            let mut corr = pending
+                .spawn_correlation
+                .state
+                .lock()
+                .expect("spawn_correlation lock");
+            let effective_instance_id = corr
+                .spawned_instance_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| req.provider_instance_id.clone());
+            let wrk = Arc::new(WarmWorker {
+                worker_id: req.worker_id,
+                provider_instance_id: std::sync::RwLock::new(effective_instance_id),
+                deployment_id: req.deployment_id,
+                model_id: req.model_id.clone(),
+                inference_base_url: req.inference_base_url,
+                provider_record: pending.provider_record,
+                explicit_target: pending.target_provider,
+                max_concurrent: pending.max_concurrent,
+                idle_timeout_sec: pending.idle_timeout_sec,
+                in_flight: AtomicUsize::new(0),
+                last_active_ms: AtomicU64::new(now_epoch_ms()),
+            });
+            corr.registered_worker = Some(Arc::clone(&wrk));
+            wrk
+        };
 
         self.persist_worker_lease(&worker).await;
 
@@ -563,7 +652,7 @@ impl ScaleToZeroCoordinator {
                     worker_id: w.worker_id.clone(),
                     provider_id: w.provider_record.id.clone(),
                     provider_kind: w.provider_record.kind.clone(),
-                    provider_instance_id: w.provider_instance_id.clone(),
+                    provider_instance_id: w.provider_instance_id(),
                     model_id: w.model_id.clone(),
                     inference_base_url: w.inference_base_url.clone(),
                     in_flight: w.in_flight.load(Ordering::SeqCst),
@@ -596,7 +685,7 @@ impl ScaleToZeroCoordinator {
         prefix_hash: u64,
     ) -> Result<ActiveWorkerLease> {
         let started = Instant::now();
-        let timeout = Duration::from_secs(180);
+        let timeout = self.cold_start_timeout();
         let target_key = target_provider.map(str::to_string);
         let target_label = match target_provider {
             Some(p) => format!("{model_id}@{p}"),
@@ -944,7 +1033,7 @@ impl ScaleToZeroCoordinator {
                     Ok(Some((node_id, worker_id))) => {
                         let worker = Arc::new(WarmWorker {
                             worker_id: worker_id.clone(),
-                            provider_instance_id: node_id,
+                            provider_instance_id: std::sync::RwLock::new(node_id),
                             deployment_id: topo.deployment.id,
                             model_id: topo.model.id.clone(),
                             inference_base_url: format!("tunnel://{worker_id}"),
@@ -1001,6 +1090,7 @@ impl ScaleToZeroCoordinator {
             };
 
             let cancel_watchdog = Arc::new(Notify::new());
+            let spawn_correlation = Arc::new(SpawnCorrelation::default());
             self.pending_joins.insert(
                 join_token.clone(),
                 PendingJoin {
@@ -1010,6 +1100,7 @@ impl ScaleToZeroCoordinator {
                     idle_timeout_sec: idle_override,
                     bootstrap: bootstrap.clone(),
                     cancel_watchdog: Arc::clone(&cancel_watchdog),
+                    spawn_correlation: Arc::clone(&spawn_correlation),
                 },
             );
 
@@ -1029,6 +1120,24 @@ impl ScaleToZeroCoordinator {
                         instance_id = %handle.instance_id,
                         "spawned cloud GPU replica; awaiting worker registration"
                     );
+                    let early_registered = {
+                        let mut corr = spawn_correlation
+                            .state
+                            .lock()
+                            .expect("spawn_correlation lock");
+                        corr.spawned_instance_id = Some(handle.instance_id.clone());
+                        corr.registered_worker.clone()
+                    };
+                    if let Some(worker) = early_registered {
+                        if !handle.instance_id.trim().is_empty()
+                            && worker.provider_instance_id() != handle.instance_id
+                        {
+                            worker.set_provider_instance_id(handle.instance_id.clone());
+                            self.persist_worker_lease(&worker).await;
+                        }
+                        return Ok(());
+                    }
+
                     let watchdog_coord = Arc::clone(self);
                     let watchdog_join_token = join_token;
                     let watchdog_model_id = topo.model.id.clone();
@@ -1121,9 +1230,10 @@ impl ScaleToZeroCoordinator {
                 }
 
                 for expired in to_terminate {
+                    let expired_instance_id = expired.provider_instance_id();
                     info!(
                         worker_id = %expired.worker_id,
-                        instance_id = %expired.provider_instance_id,
+                        instance_id = %expired_instance_id,
                         model_id = %expired.model_id,
                         idle_timeout_sec = expired.idle_timeout_sec,
                         "idle TTL reached -> scaling worker down to zero"
@@ -1143,7 +1253,7 @@ impl ScaleToZeroCoordinator {
                         Ok(provider) => {
                             let handle = InstanceHandle {
                                 provider_kind: expired.provider_record.kind.clone(),
-                                instance_id: expired.provider_instance_id.clone(),
+                                instance_id: expired_instance_id.clone(),
                             };
                             match provider.terminate(&handle).await {
                                 Ok(()) => {
@@ -1151,7 +1261,7 @@ impl ScaleToZeroCoordinator {
                                 }
                                 Err(err) => {
                                     warn!(
-                                        instance_id = %expired.provider_instance_id,
+                                        instance_id = %expired_instance_id,
                                         error = %err,
                                         "provider termination call failed during scale-to-zero"
                                     );
@@ -1168,8 +1278,9 @@ impl ScaleToZeroCoordinator {
     }
 }
 
-/// Computes a fast deterministic 64-bit hash of the conversation prefix (`system` + `tools` + first message)
-/// so multi-turn coding harnesses stick to the replica holding their warm KV cache.
+/// Computes a fast deterministic 64-bit hash of the conversation prefix (`tools` + top-level `system` +
+/// any leading `"system"` / `"developer"` role messages + the first non-system message) so multi-turn
+/// coding sessions stick to the same warm KV-cache replica from Turn 1 onward across OpenAI and Anthropic formats.
 pub fn compute_prefix_hash(payload: &serde_json::Value) -> u64 {
     let mut hasher = Sha256::new();
     if let Some(tools) = payload.get("tools")
@@ -1183,9 +1294,13 @@ pub fn compute_prefix_hash(payload: &serde_json::Value) -> u64 {
         hasher.update(&bytes);
     }
     if let Some(msgs) = payload.get("messages").and_then(|m| m.as_array()) {
-        for msg in msgs.iter().take(2) {
+        for msg in msgs {
             if let Ok(bytes) = serde_json::to_vec(msg) {
                 hasher.update(&bytes);
+            }
+            let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+            if !matches!(role, "system" | "developer") {
+                break;
             }
         }
     }
