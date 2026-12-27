@@ -107,6 +107,8 @@ GATEWAY_CLUSTER_TOKEN=local-dev-cluster-token \
   ./target/debug/neargpu-local-reconciler
 ```
 
+When you stop it with `Ctrl-C`, it waits until its workers have unloaded their models.
+
 ---
 
 ## 5. Send Your First Scale-from-Zero Request
