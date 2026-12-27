@@ -16,7 +16,7 @@ The Rust Scale-to-Zero Gateway exposes drop-in **OpenAI Chat Completions (`/v1/c
   export NGPU_API_KEY="ngpu_sk_local_dev_harness_key_0001"
   ```
 - **Production / Custom Deployments:**
-  Issue a key scoped to your deployed models via `POST /api/v1/keys` (see [`docs/cloud-deployment.md`](./cloud-deployment.md#6-register-cloud-gpu-providers-models--deployments)):
+  Issue a key scoped to your deployed models via `POST /api/v1/keys` (see [`docs/cloud-deployment.md`](./cloud-deployment.md#6-register-providers-local-first-failover-topologies--keys-bun-run-ngpu)):
   ```bash
   export NGPU_API_KEY="ngpu_sk_<your-issued-key>"
   ```
