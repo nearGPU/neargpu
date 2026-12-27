@@ -3,7 +3,7 @@
 ## 1. Worker
 
 - [x] 1.1 Listen for a stop request in `crates/node-agent/src/main.rs` before the engine starts, give up the start when one arrives, and use the same listener for the heartbeat loop and for the tunnel in `crates/node-agent/src/tunnel.rs`. Add a test that stops the real worker while its engine is loading, verifying `bun run check` passes
-- [ ] 1.2 Do the same for standby workers in `crates/node-agent/src/tunnel.rs`: one listener across reconnects, which also interrupts connecting and loading. Add a standby case to the test, verifying `bun run check` passes
+- [x] 1.2 Do the same for standby workers in `crates/node-agent/src/tunnel.rs`: one listener across reconnects, which also interrupts connecting and loading. Add a standby case to the test, verifying `bun run check` passes
 
 ## 2. Local reconciler
 
