@@ -11,7 +11,7 @@
 
 ## 3. End-to-end test
 
-- [ ] 3.1 Make `scripts/e2e-offline.ts` check after every idle unload that no engine of an emulated EC2 worker is left, and wait for its processes to exit when it cleans up, verifying `bun run e2e:offline` passes
+- [x] 3.1 Make `scripts/e2e-offline.ts` check after every idle unload that no engine of an emulated EC2 worker is left, and wait for its processes to exit when it cleans up, verifying `bun run e2e:offline` passes
 
 ## Workflow follow-up
 
