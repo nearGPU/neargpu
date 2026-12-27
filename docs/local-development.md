@@ -208,7 +208,7 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
      --vram-mb 65536
    ```
 
-   The Gateway listens on `127.0.0.1:8080` by default, so start it with `GATEWAY_PUBLIC_ADDR=0.0.0.0:8080` before another machine can join or send requests (see [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan) first). Set `--vram-mb` to the GPU memory that `llama-server --list-devices` reports on the joining Mac, minus some headroom: Metal exposes less than the installed memory (`53084 MiB` on a 64 GB M4 Max). Without the flag the node advertises `32768`.
+   The Gateway listens on `127.0.0.1:8080` by default, so make it reachable before another machine can join or send requests (see [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan) first). Set `--vram-mb` to the GPU memory that `llama-server --list-devices` reports on the joining Mac, minus some headroom: Metal exposes less than the installed memory (`53084 MiB` on a 64 GB M4 Max). Without the flag the node advertises `32768`.
 
    **If you pushed the model to the local emulator, the second Mac streams overflow shards from the Gateway automatically.** The emulator holds only the first 256 MiB of a model in RAM and spills remaining shards into `.data/s3-overflow/` on the Gateway Mac. When a remote worker misses a local overflow shard, it fetches that shard automatically from `GET /internal/s3-overflow/{bucket}/{shard_file}` using `x-cluster-token`, so you do not need to copy multi-gigabyte `.gguf` files or MLX folders across machines. Copy only the worker binary and the emulator's certificate and credentials, and forward port `9297` alongside `8080`:
 
@@ -494,7 +494,21 @@ Sizing and behavior to expect:
 
 ### Expose the Gateway to your LAN
 
-Everything above listens on localhost. Before you bind the Gateway to the network, close the local-development defaults:
+Everything above listens on localhost. These are the ways to let another machine in:
+
+| Option                                                                                                  | Address for clients                      | Encrypted | What it needs                                                |
+| :------------------------------------------------------------------------------------------------------ | :--------------------------------------- | :-------- | :----------------------------------------------------------- |
+| [SSH forward](#ssh-forward)                                                                             | `http://127.0.0.1:8080/v1`               | Yes       | Remote Login on this Mac, and an SSH session that stays open |
+| [portless](#https-on-the-lan-with-portless)                                                             | `https://ngpu.local/v1`                  | Yes       | portless on this Mac, and its certificate on every client    |
+| [Tailscale Serve](#https-with-tailscale-serve)                                                          | `https://<this-mac>.<tailnet>.ts.net/v1` | Yes       | Tailscale on both machines. Also works away from home        |
+| [Cloudflare Tunnel](./cloud-deployment.md#option-b--home-mac-gateway-via-cloudflared-cloudflare-tunnel) | `https://gw.example.com/v1`              | Yes       | A domain on Cloudflare. Opens the Gateway to the internet    |
+| [Plain HTTP](#plain-http)                                                                               | `http://<this-mac>:8080/v1`              | **No**    | A network you trust                                          |
+
+`fx` accepts plain `http://` only for the machine it runs on, so it works with every option except the last.
+
+#### Close the local defaults first
+
+These steps apply to every option:
 
 1. **Keep `GATEWAY_CLUSTER_TOKEN` set.** The `/internal/*` worker routes are served on the public listener as well.
 2. **Turn seeding off and revoke the dev key.** With seeding on, the Control Plane creates `operator@local.inference` with the password written in `apps/control-plane/src/server.ts` and seeds `ngpu_sk_local_dev_harness_key_0001` on first boot. Dev-key seeding checks the key hash before inserting, so revoking that key persists across restarts without creating duplicate rows, and setting `export SEED_LOCAL_DEFAULTS=0` in `.data/stack/env` disables local account and catalog seeding altogether:
@@ -514,13 +528,11 @@ Everything above listens on localhost. Before you bind the Gateway to the networ
    bun run ngpu keys create --name teammate-laptop --models my-model
    ```
 
-4. **Restart the Gateway with `GATEWAY_PUBLIC_ADDR=0.0.0.0:8080`.** The Control Plane and the internal listener stay on localhost. The standby node reconnects by itself; a warm model is dropped and reloads on the next request.
+Only plain HTTP needs the Gateway to listen on the network. For the other options, leave it on `127.0.0.1`.
 
-Clients then use `http://<this-mac>:8080/v1` with their key (see [`docs/harnesses.md`](./harnesses.md)). This is plain HTTP, so the key and prompts cross the network unencrypted: use it on a trusted network only, or put the Gateway behind TLS as in [`docs/cloud-deployment.md`](./cloud-deployment.md). This layout was verified with the seeded local catalog present on first start.
+#### SSH forward
 
-### Or forward the Gateway over SSH
-
-If the client can open an SSH session to this Mac, you do not need to bind the Gateway to the network. Leave it on `127.0.0.1` (skip step 4) and run this on the client:
+Run this on the client and leave it open:
 
 ```bash
 ssh -N -L 8080:127.0.0.1:8080 <user>@<this-mac>
@@ -529,8 +541,64 @@ ssh -N -L 8080:127.0.0.1:8080 <user>@<this-mac>
 The client then uses `http://127.0.0.1:8080/v1`, and the key and prompts travel inside the SSH session. A health check and a streamed chat request were verified through such a forward.
 
 - **Remote Login must be on** on this Mac (System Settings → General → Sharing → Remote Login). It gives every allowed user a shell here, which is far more than an API key grants, so restrict it to specific users and prefer this for your own machines.
-- **Steps 1 to 3 still apply.** Anyone who can open the forward reaches the same listener a LAN client would.
 - **The forward ends when the SSH session does.** Requests fail with connection refused until it is restarted.
+
+#### HTTPS on the LAN with portless
+
+[portless](https://portless.sh) is an open-source proxy that gives local servers HTTPS names. In LAN mode it also announces those names on your network. It needs Node 24 or later. Run this from the repository root:
+
+```bash
+sfw npm install -g portless
+echo 'export PORTLESS_STATE_DIR="$PWD/.data/portless"' >> .data/stack/env
+. .data/stack/env
+
+portless proxy start --lan --unprivileged --https
+portless alias ngpu 8080
+```
+
+- **No administrator password:** `--unprivileged` lets portless run as you. It listens on port 443, and on port 80 to redirect to HTTPS. Ignore its hint to run `portless trust`, which adds the certificate to the whole system.
+- **Its own folder:** LAN mode shows every app of a portless proxy to the network. `PORTLESS_STATE_DIR` keeps this one apart from a portless you use for other work.
+- **After a reboot,** load `.data/stack/env` and run the `proxy start` line again. The name and the certificate are still there.
+
+Every client has to trust the certificate. Copy `.data/portless/ca.pem` to it, for example with AirDrop, and add it to a copy of the public certificates (on Linux, those are in `/etc/ssl/certs/ca-certificates.crt`):
+
+```bash
+cat /etc/ssl/cert.pem ~/Downloads/ca.pem > ~/.ngpu-ca-bundle.pem
+
+curl --cacert ~/.ngpu-ca-bundle.pem https://ngpu.local/health
+SSL_CERT_FILE=~/.ngpu-ca-bundle.pem fx
+NODE_EXTRA_CA_CERTS=~/.ngpu-ca-bundle.pem opencode
+```
+
+- **Use the combined file for `SSL_CERT_FILE`.** The commands that `fx` runs inherit it, and with `ca.pem` alone, Python tools stop trusting public sites.
+- **Keep `ca-key.pem` private.** It can sign a certificate for any website, and every machine that trusts this `ca.pem` would accept it. That is also why these commands trust it per tool and not for the whole system.
+- **Stream long replies (`"stream": true`).** portless answers `504` when a reply has not started after 120 seconds, and a reply that is not streamed only starts once it is complete.
+- **A second worker needs `TUNNEL_CA_BUNDLE`** set to the path of `ca.pem`. If it loads models from the local emulator, it also needs port `9297`, so use the SSH forward from [section 6](#pool-a-second-mac-over-outbound-websocket-internaltunnel) instead.
+
+Verified with portless 0.19.0 on one Mac: `fx` with tool calls and OpenCode over its network address, and a streamed 32,000-token prompt whose answer started after 200 seconds.
+
+#### HTTPS with Tailscale Serve
+
+[Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) publishes the Gateway inside your private Tailscale network (tailnet). Clients need no extra certificate.
+
+1. Install Tailscale on both machines and sign in to the same tailnet. Pick one where everybody may reach the Gateway. A machine can only be connected to [one tailnet at a time](https://tailscale.com/docs/features/client/fast-user-switching).
+2. In the admin console, turn on [MagicDNS and HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates). The names of the machine and the tailnet then appear in public certificate logs.
+3. On this Mac, run:
+
+   ```bash
+   tailscale serve --bg 8080
+   tailscale serve status
+   ```
+
+Clients use `https://<this-mac>.<tailnet>.ts.net/v1`. Sharing resumes after a reboot, and `tailscale serve reset` ends it. Do not use `tailscale funnel`, which opens the Gateway to the whole internet.
+
+These steps follow the Tailscale documentation and have not been run against the Gateway yet.
+
+#### Plain HTTP
+
+Restart the Gateway with `GATEWAY_PUBLIC_ADDR=0.0.0.0:8080`. The Control Plane and the internal listener stay on localhost. The standby node reconnects by itself; a warm model is dropped and reloads on the next request.
+
+Clients then use `http://<this-mac>:8080/v1` with their key (see [`docs/harnesses.md`](./harnesses.md)). The key and prompts cross the network unencrypted, so use this on a trusted network only. This layout was verified with the seeded local catalog present on first start.
 
 ---
 
@@ -542,3 +610,5 @@ The client then uses `http://127.0.0.1:8080/v1`, and the key and prompts travel 
 - **`ngpu login --sign-up` fails with `User already exists`:** the email is `operator@local.inference`, which local seeding creates. Sign up with another email.
 - **`sfw cargo build` fails with `SSL certificate problem: unable to get local issuer certificate`:** cargo does not trust the firewall's certificate for `index.crates.io`. Run the build as `sfw sh -c 'CARGO_HTTP_CAINFO="$SSL_CERT_FILE" exec cargo build --workspace'`, which keeps the dependency checks on.
 - **Another machine cannot reach the Gateway on `:8080`:** it listens on `127.0.0.1` unless `GATEWAY_PUBLIC_ADDR` says otherwise. Follow [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan).
+- **`fx` stops with `base_url uses https, or http only for localhost, 127.0.0.1, or [::1]`:** the address is plain HTTP to another machine. Use one of the other options in [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan).
+- **`fx` repeats `Connection lost · retrying`, or OpenCode reports `SELF_SIGNED_CERT_IN_CHAIN`:** the client does not trust the portless certificate. Set `SSL_CERT_FILE` or `NODE_EXTRA_CA_CERTS` as shown in [HTTPS on the LAN with portless](#https-on-the-lan-with-portless).
