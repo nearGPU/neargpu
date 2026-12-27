@@ -1,7 +1,8 @@
 //! Runs the real worker with an engine that never finishes loading, and checks that stopping the
 //! worker stops the engine too.
 
-use neargpu_protocol::{EngineKind, ModelEngineConfig, WorkerBootstrapPayload};
+use futures_util::{SinkExt, StreamExt};
+use neargpu_protocol::{EngineKind, GatewayToNodeFrame, ModelEngineConfig, WorkerBootstrapPayload};
 use std::{os::unix::fs::PermissionsExt, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -9,6 +10,7 @@ use tokio::{
     process::Command,
     time::{Instant, sleep, timeout},
 };
+use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -101,6 +103,27 @@ async fn is_running(pid: &str) -> bool {
         .success()
 }
 
+/// Accepts one standby node and tells it to load a model.
+async fn serve_gateway(bootstrap: WorkerBootstrapPayload) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut node = accept_async(socket).await.unwrap();
+        let _hello = node.next().await;
+        let spawn = GatewayToNodeFrame::SpawnEngine {
+            request_id: "request-1".to_string(),
+            worker_id: "worker-1".to_string(),
+            bootstrap: Box::new(bootstrap),
+        };
+        node.send(Message::Text(serde_json::to_string(&spawn).unwrap().into()))
+            .await
+            .unwrap();
+        while let Some(Ok(_)) = node.next().await {}
+    });
+    url
+}
+
 /// Starts the worker, asks it to stop as soon as its engine is loading, and expects both to go away.
 async fn assert_stops_while_loading(name: &str, mut worker: Command) {
     let dir = std::env::temp_dir().join(format!(
@@ -156,4 +179,12 @@ async fn a_cloud_worker_stops_while_its_engine_loads() {
         serde_json::to_string(&bootstrap(serve_manifest().await)).unwrap(),
     );
     assert_stops_while_loading("cloud", worker).await;
+}
+
+#[tokio::test]
+async fn a_standby_worker_stops_while_its_engine_loads() {
+    let gateway = serve_gateway(bootstrap(serve_manifest().await)).await;
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_neargpu-node-agent"));
+    worker.args(["standby", "--node-id", "node-1", "--gateway-url", &gateway]);
+    assert_stops_while_loading("standby", worker).await;
 }

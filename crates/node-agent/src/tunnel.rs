@@ -442,6 +442,10 @@ pub async fn run_standby_daemon(
 ) -> Result<()> {
     let ws_url = normalize_tunnel_ws_url(&cfg.gateway_url);
     let mut backoff_sec = 1u64;
+    // One listener for as long as the node runs. A new one for every wait misses a request that
+    // arrives in between, for example while a model is loading.
+    let shutdown = wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
 
     loop {
         info!(
@@ -451,7 +455,9 @@ pub async fn run_standby_daemon(
             "connecting standby GPU node to Gateway reverse WebSocket tunnel"
         );
 
-        let res = run_single_standby_session(&ws_url, &cfg, Arc::clone(&spawner)).await;
+        let res =
+            run_single_standby_session(&ws_url, &cfg, Arc::clone(&spawner), shutdown.as_mut())
+                .await;
         if let Ok(StandbyExit::Shutdown) = res {
             return Ok(());
         }
@@ -469,7 +475,7 @@ pub async fn run_standby_daemon(
         }
 
         tokio::select! {
-            _ = wait_for_shutdown_signal() => {
+            _ = &mut shutdown => {
                 info!("received shutdown signal, exiting standby daemon");
                 return Ok(());
             }
@@ -483,6 +489,7 @@ async fn run_single_standby_session(
     ws_url: &str,
     cfg: &StandbyTunnelConfig,
     spawner: Arc<dyn LocalEngineSpawner>,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<StandbyExit> {
     let mut req = ws_url
         .into_client_request()
@@ -494,10 +501,17 @@ async fn run_single_standby_session(
             .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
     }
 
-    let io_stream = open_transport_stream(ws_url).await?;
-    let (ws_stream, _) = client_async(req, io_stream)
-        .await
-        .context("WebSocket upgrade handshake failed")?;
+    let connect = async {
+        let io_stream = open_transport_stream(ws_url).await?;
+        client_async(req, io_stream)
+            .await
+            .context("WebSocket upgrade handshake failed")
+    };
+    let (ws_stream, _) = tokio::select! {
+        biased;
+        _ = &mut shutdown => return Ok(StandbyExit::Shutdown),
+        connected = connect => connected?,
+    };
     let (mut sink, mut stream) = ws_stream.split();
 
     let hello = serde_json::to_string(&NodeToGatewayFrame::StandbyHello {
@@ -523,7 +537,7 @@ async fn run_single_standby_session(
 
     let result: Result<StandbyExit> = loop {
         tokio::select! {
-            _ = wait_for_shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = sink.send(Message::Close(None)).await;
                 break Ok(StandbyExit::Shutdown);
             }
@@ -551,7 +565,16 @@ async fn run_single_standby_session(
                                     prev.stop().await;
                                 }
                                 let model_id = bootstrap.model_id.clone();
-                                match spawner.spawn_engine(&bootstrap).await {
+                                let spawned = tokio::select! {
+                                    biased;
+                                    _ = &mut shutdown => {
+                                        info!(worker_id = %worker_id, "received shutdown signal while starting the engine");
+                                        let _ = sink.send(Message::Close(None)).await;
+                                        break Ok(StandbyExit::Shutdown);
+                                    }
+                                    spawned = spawner.spawn_engine(&bootstrap) => spawned,
+                                };
+                                match spawned {
                                     Ok(spawned) => {
                                         info!(
                                             worker_id = %worker_id,
