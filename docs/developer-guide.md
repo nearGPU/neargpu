@@ -27,6 +27,7 @@ If a teammate or platform administrator already runs a `nearGPU` gateway and gav
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "neargpu/qwen-coder",
+  "compaction": { "background": false },
   "provider": {
     "neargpu": {
       "npm": "@ai-sdk/openai-compatible",

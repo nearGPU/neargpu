@@ -33,6 +33,9 @@ This repository ships a ready-to-use [`opencode.json`](../opencode.json) at the 
 {
   "$schema": "https://opencode.ai/config.json",
   "model": "neargpu/qwen-coder",
+  "compaction": {
+    "background": false
+  },
   "provider": {
     "neargpu": {
       "npm": "@ai-sdk/openai-compatible",
@@ -58,7 +61,7 @@ This repository ships a ready-to-use [`opencode.json`](../opencode.json) at the 
 
 ### Usage
 
-To use this provider across **all** repositories on your machine, copy the `"provider"` block into `~/.config/opencode/opencode.json`.
+To use this provider across **all** repositories on your machine, copy the `"provider"` and `"compaction"` blocks into `~/.config/opencode/opencode.json`.
 
 Run interactively or one-shot:
 
@@ -71,6 +74,25 @@ opencode
 # Non-interactive single task
 opencode run -m neargpu/qwen-coder "Summarize crates/gateway/src/coordinator.rs"
 ```
+
+### Turn off background summaries
+
+OpenCode 2.3.1 and newer writes the summary of a long session ahead of time, as a second request that contains the whole conversation. On a single `llama-server` this causes two problems:
+
+- **The engine rereads your session.** The summary request takes over the slot that holds the conversation, so your next message is processed from the first token again. On a long session that can take minutes.
+- **Both requests share the `--context-length` pool.** Once they no longer fit together, the worker log shows `Context size has been exceeded` and OpenCode keeps retrying.
+
+With a 131,072-token window the summary starts at about 50,000 tokens, and earlier with a smaller window. The `opencode.json` in this repository turns this off, so OpenCode writes the summary only when the session gets close to its limit. If you use your own file, add the same block:
+
+```json
+{
+  "compaction": {
+    "background": false
+  }
+}
+```
+
+The setting applies to every model you use with that file, not only to nearGPU.
 
 ---
 
