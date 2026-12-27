@@ -21,7 +21,7 @@ The Rust Scale-to-Zero Gateway exposes drop-in **OpenAI Chat Completions (`/v1/c
   export NGPU_API_KEY="ngpu_sk_<your-issued-key>"
   ```
 
-In all examples below, replace `http://127.0.0.1:8080` with your deployed Gateway HTTPS URL (e.g., `https://gw.example.com`) when running against cloud GPUs.
+In all examples below, replace `http://127.0.0.1:8080` with your deployed Gateway HTTPS URL (e.g., `https://gw.example.com`) when running against cloud GPUs. From another machine on your network, use the address of the option you chose in [Expose the Gateway to your LAN](./local-development.md#expose-the-gateway-to-your-lan).
 
 ---
 
@@ -165,6 +165,20 @@ Contents of `~/.fx/settings.json`:
 ```bash
 export NGPU_API_KEY="ngpu_sk_local_dev_harness_key_0001"
 fx
+```
+
+### From another machine
+
+`fx` accepts plain `http://` only for `localhost`, `127.0.0.1` and `[::1]`. With a LAN address such as `http://192.168.1.20:8080/v1` it stops with:
+
+```text
+base_url uses https, or http only for localhost, 127.0.0.1, or [::1]
+```
+
+Set `base_url` to the address of an SSH forward, portless or Tailscale Serve instead ([how to set these up](./local-development.md#expose-the-gateway-to-your-lan)). With portless, `fx` also has to trust its certificate:
+
+```bash
+SSL_CERT_FILE=~/.ngpu-ca-bundle.pem fx
 ```
 
 ---
