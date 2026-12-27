@@ -8,12 +8,20 @@ use neargpu_provisioner::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
-use tokio::process::{Child, Command};
+use tokio::{
+    process::{Child, Command},
+    signal::unix::{SignalKind, signal},
+    task::JoinSet,
+};
 use tracing::{info, warn};
+
+/// What a worker may need on top of `ENGINE_STOP_GRACE_SEC`: it can ask the engine to release its
+/// memory first, and gives up on that after three seconds.
+const WORKER_STOP_MARGIN: Duration = Duration::from_secs(5);
 
 /// Bridges `aws/aws-emulator` EC2 state (`DescribeInstances`) to local Apple Silicon Metal
 /// `neargpu-node-agent` worker processes so the full scale-to-zero cloud lifecycle runs 100% offline.
@@ -40,8 +48,10 @@ async fn main() -> Result<()> {
     })
     .await?;
 
-    let http = reqwest::Client::new();
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
     let mut active_processes: HashMap<String, Child> = HashMap::new();
+    let mut stopping: JoinSet<()> = JoinSet::new();
 
     info!(
         aws_endpoint = %endpoint_url,
@@ -49,9 +59,37 @@ async fn main() -> Result<()> {
         "local EC2 reconciler watching aws-emulator for GPU worker instances"
     );
 
+    let result = tokio::select! {
+        result = reconcile(&ec2, &node_agent_bin, &mut active_processes, &mut stopping) => result,
+        _ = interrupt.recv() => Ok(()),
+        _ = terminate.recv() => Ok(()),
+    };
+
+    // Whatever ended the loop, the workers that are left still have engines to unload.
+    info!(
+        workers = active_processes.len(),
+        "stopping local workers before exiting"
+    );
+    for worker in active_processes.into_values() {
+        stopping.spawn(stop_worker(worker, resolve_worker_stop_grace()));
+    }
+    while stopping.join_next().await.is_some() {}
+    result
+}
+
+/// Keeps local workers in line with the emulated instances until something fails. `main` may drop it
+/// at any `await`, so a worker always has to be in `active_processes` or in `stopping` by then.
+async fn reconcile(
+    ec2: &aws_sdk_ec2::Client,
+    node_agent_bin: &Path,
+    active_processes: &mut HashMap<String, Child>,
+    stopping: &mut JoinSet<()>,
+) -> Result<()> {
+    let http = reqwest::Client::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
     loop {
         ticker.tick().await;
+        while stopping.try_join_next().is_some() {}
 
         let desc = match ec2.describe_instances().send().await {
             Ok(d) => d,
@@ -102,7 +140,7 @@ async fn main() -> Result<()> {
 
                     if !active_processes.contains_key(instance_id) {
                         match resolve_bootstrap(
-                            &ec2,
+                            ec2,
                             &http,
                             instance_id,
                             join_token.as_deref(),
@@ -117,7 +155,7 @@ async fn main() -> Result<()> {
                                     model_id = %bootstrap.model_id,
                                     "spawning local Metal node-agent for emulated EC2 instance"
                                 );
-                                let child = Command::new(&node_agent_bin)
+                                let child = Command::new(node_agent_bin)
                                     .env("WORKER_BOOTSTRAP_JSON", bootstrap_json)
                                     .env("PROVIDER_INSTANCE_ID", instance_id)
                                     .stdout(Stdio::inherit())
@@ -151,13 +189,12 @@ async fn main() -> Result<()> {
         let existing_ids: Vec<String> = active_processes.keys().cloned().collect();
         for inst_id in existing_ids {
             if !desired_running.contains(&inst_id) {
-                if let Some(mut child) = active_processes.remove(&inst_id) {
+                if let Some(child) = active_processes.remove(&inst_id) {
                     info!(
                         instance_id = %inst_id,
                         "EC2 instance terminated in aws-emulator; stopping local Metal node-agent"
                     );
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    stopping.spawn(stop_worker(child, resolve_worker_stop_grace()));
                 }
             } else if let Some(child) = active_processes.get_mut(&inst_id)
                 && let Ok(Some(exit)) = child.try_wait()
@@ -176,6 +213,42 @@ async fn main() -> Result<()> {
             }
         }
     }
+}
+
+fn resolve_worker_stop_grace() -> Duration {
+    let engine_grace_sec = std::env::var("ENGINE_STOP_GRACE_SEC")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(12);
+    Duration::from_secs(engine_grace_sec) + WORKER_STOP_MARGIN
+}
+
+/// Asks a worker to stop and waits while it unloads its engine. Only the worker knows its engine, so
+/// a worker that is killed right away leaves `llama-server` running with the model in memory.
+async fn stop_worker(mut worker: Child, grace: Duration) {
+    let Some(pid) = worker.id() else {
+        return;
+    };
+    let _ = Command::new("/bin/kill")
+        .args(["-s", "TERM", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    if tokio::time::timeout(grace, worker.wait()).await.is_ok() {
+        return;
+    }
+
+    warn!(
+        pid,
+        grace_sec = grace.as_secs(),
+        "local node-agent did not stop in time; killing it and its engine"
+    );
+    // The engine goes first. Once the worker is gone, nothing connects the two any more.
+    let _ = Command::new("pkill")
+        .args(["-KILL", "-P", &pid.to_string()])
+        .status()
+        .await;
+    let _ = worker.kill().await;
 }
 
 async fn resolve_bootstrap(
@@ -219,4 +292,56 @@ async fn resolve_bootstrap(
     }
 
     anyhow::bail!("no UserData or gateway bootstrap tag available for {instance_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn is_running(pid: &str) -> bool {
+        Command::new("/bin/kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .unwrap()
+            .success()
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_does_not_stop_is_killed_together_with_its_engine() {
+        let pid_file =
+            std::env::temp_dir().join(format!("ngpu-stuck-worker-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pid_file);
+        // `sleep` stands in for the engine. Both ignore SIGTERM.
+        let worker = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(r#"trap '' TERM; sleep 600 & echo $! > "$0.tmp"; mv "$0.tmp" "$0"; wait"#)
+            .arg(&pid_file)
+            .spawn()
+            .unwrap();
+        let worker_pid = worker.id().unwrap().to_string();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !pid_file.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "no engine started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let engine_pid = std::fs::read_to_string(&pid_file).unwrap();
+        let engine_pid = engine_pid.trim();
+        assert!(is_running(engine_pid).await);
+
+        stop_worker(worker, Duration::from_millis(200)).await;
+
+        // The engine has no parent left, so the system may take a moment to remove it.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while is_running(engine_pid).await {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the engine outlived its worker"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!is_running(&worker_pid).await);
+        let _ = std::fs::remove_file(&pid_file);
+    }
 }

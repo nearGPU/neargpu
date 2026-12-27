@@ -7,7 +7,7 @@
 
 ## 2. Local reconciler
 
-- [ ] 2.1 Make `crates/local-reconciler/src/main.rs` ask workers to stop and wait for them, kill a worker together with its engine when time is up, and stop all workers before it exits. Add tests for a terminated instance, for quitting, and for a worker that does not react. Update `docs/local-development.md` and `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 2.1 Make `crates/local-reconciler/src/main.rs` ask workers to stop and wait for them, kill a worker together with its engine when time is up, and stop all workers before it exits. Add tests for a terminated instance, for quitting, and for a worker that does not react. Update `docs/local-development.md` and `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 3. End-to-end test
 
