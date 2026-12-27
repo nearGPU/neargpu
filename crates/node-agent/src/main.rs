@@ -255,8 +255,20 @@ async fn main() -> Result<()> {
         std::env::var("WORKER_CACHE_DIR").unwrap_or_else(|_| ".data/worker-cache".to_string()),
     );
 
+    // Listen before there is an engine. Without a listener SIGTERM ends this process on the spot,
+    // and an engine that is still loading stays behind.
+    let shutdown = tunnel::wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+
     // 1. Pull base/draft/LoRA weights from S3 and boot local inference engine (`llama-server`, `splash`, `mistral.rs`, or `mlx`)
-    let running = sync_and_start_engine(&bootstrap, &cache_dir).await?;
+    let running = tokio::select! {
+        biased;
+        _ = &mut shutdown => {
+            info!(worker_id = %worker_id, "received shutdown signal while starting the engine");
+            return Ok(());
+        }
+        started = sync_and_start_engine(&bootstrap, &cache_dir) => started?,
+    };
     let mut spawned = SpawnedLocalEngine::from_running(running);
 
     // Optional zero-inbound-port reverse WebSocket tunnel mode (`WORKER_USE_TUNNEL=1`)
@@ -274,6 +286,7 @@ async fn main() -> Result<()> {
             bootstrap.cluster_token.as_deref(),
             registration,
             spawned,
+            shutdown,
         )
         .await;
     }
@@ -319,7 +332,7 @@ async fn main() -> Result<()> {
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
-            _ = tunnel::wait_for_shutdown_signal() => {
+            _ = &mut shutdown => {
                 info!(worker_id = %worker_id, "received shutdown signal, gracefully stopping engine");
                 spawned.stop().await;
                 break;

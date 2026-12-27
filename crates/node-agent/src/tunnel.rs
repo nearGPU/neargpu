@@ -642,6 +642,7 @@ pub async fn run_ephemeral_worker_tunnel(
     cluster_token: Option<&str>,
     registration: NodeRegistrationRequest,
     mut engine: SpawnedLocalEngine,
+    mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<()> {
     let ws_url = normalize_tunnel_ws_url(gateway_url);
     let mut req = ws_url.as_str().into_client_request()?;
@@ -671,7 +672,7 @@ pub async fn run_ephemeral_worker_tunnel(
 
     loop {
         tokio::select! {
-            _ = wait_for_shutdown_signal() => {
+            _ = &mut shutdown => {
                 let _ = sink.send(Message::Close(None)).await;
                 break;
             }
