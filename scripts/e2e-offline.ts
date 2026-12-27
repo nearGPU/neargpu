@@ -26,6 +26,9 @@ const GATEWAY_PUBLIC_URL = "http://127.0.0.1:8080";
 const GATEWAY_CLUSTER_TOKEN = "e2e-cluster-token-secret-2026";
 const INTERNAL_CONTROL_SECRET = "dev-internal-gateway-secret";
 const IDLE_TIMEOUT_SEC = 10;
+// The default folder, but as a full path. It ends up in the arguments of every engine that an
+// emulated EC2 worker starts, which tells those engines from all others on this machine.
+const EC2_WORKER_CACHE_DIR = resolve(".data/worker-cache");
 
 function assert(cond: unknown, message: string): asserts cond {
   if (!cond) {
@@ -45,6 +48,28 @@ async function waitForHttpOk(url: string, timeoutMs = 20_000) {
     await Bun.sleep(250);
   }
   throw new Error(`Timed out waiting for ${url}`);
+}
+
+async function listEc2EnginePids(): Promise<string[]> {
+  const processes = await Bun.$`ps -axww -o pid=,command=`.text();
+  return processes
+    .split("\n")
+    .filter((line) => line.includes("llama-server") && line.includes(EC2_WORKER_CACHE_DIR))
+    .map((line) => line.trim().split(" ")[0]!);
+}
+
+/** An empty fleet only means that the Gateway let go of the worker. GPU memory is free once the engine is gone. */
+async function assertEc2EnginesGone() {
+  const deadline = Date.now() + 10_000;
+  let pids = await listEc2EnginePids();
+  while (pids.length > 0 && Date.now() < deadline) {
+    await Bun.sleep(250);
+    pids = await listEc2EnginePids();
+  }
+  assert(
+    pids.length === 0,
+    `Expected no engine to outlive its EC2 worker, still running: ${pids.join(", ")}`,
+  );
 }
 
 function collectSseTextContent(rawSse: string): string {
@@ -94,7 +119,12 @@ async function main() {
         // ignore
       }
     }
-    await Bun.sleep(500);
+    // The reconciler and the standby nodes unload their engines before they exit.
+    const giveUp = setTimeout(() => {
+      for (const proc of children) proc.kill("SIGKILL");
+    }, 20_000);
+    await Promise.all(children.map((proc) => proc.exited));
+    clearTimeout(giveUp);
     await rm(cliTmpDir, { recursive: true, force: true });
     const overflowBucketDir = ".data/s3-overflow/inference-weights";
     try {
@@ -178,6 +208,7 @@ async function main() {
         AWS_ENDPOINT_URL: AWS_EMULATOR_URL,
         GATEWAY_CLUSTER_TOKEN,
         NODE_AGENT_BIN: "./target/debug/neargpu-node-agent",
+        WORKER_CACHE_DIR: EC2_WORKER_CACHE_DIR,
       },
       stdout: "inherit",
       stderr: "inherit",
@@ -569,6 +600,10 @@ async function main() {
     console.log(
       `    Active Worker: ${fleetWarm.workers[0]!.workerId} (EC2 ${fleetWarm.workers[0]!.providerInstanceId})`,
     );
+    assert(
+      (await listEc2EnginePids()).length > 0,
+      "Expected to find the running engine of the warm EC2 worker",
+    );
 
     console.log("==> [6/15] Sending Warm Follow-Up Request (Sticky KV Prefix Routing)...");
     const tWarm = performance.now();
@@ -699,6 +734,7 @@ async function main() {
       fleetAfterEc2.workers.length === 0,
       `Expected 0 workers after idle scale-down, found ${fleetAfterEc2.workers.length}`,
     );
+    await assertEc2EnginesGone();
 
     console.log(
       "==> [10/15] Joining `neargpu-node-agent standby` via `ngpu node join` (/internal/tunnel), streaming Metal inference & N-gram speculative decoding...",
@@ -1052,6 +1088,7 @@ async function main() {
       afterDualTargetIdle.workers.length === 0,
       `Expected 0 active workers after dual-provider idle unload, got ${afterDualTargetIdle.workers.length}`,
     );
+    await assertEc2EnginesGone();
 
     console.log(
       "==> [12/15] Disconnecting standby node & verifying automatic failover to `local-aws-emulator` EC2 + `worker_leases` persistence...",
@@ -1130,6 +1167,7 @@ async function main() {
       finalFleet.workers.length === 0,
       `Expected 0 workers after final idle scale-down, found ${finalFleet.workers.length}`,
     );
+    await assertEc2EnginesGone();
 
     const finalLeasesRes = (await (
       await fetch(`${CONTROL_PLANE_URL}/internal/leases`, {
@@ -1304,6 +1342,7 @@ async function main() {
       afterOomIdle.workers.length === 0 && afterOomIdle.standbyNodes.length === 0,
       `Expected 0 workers and 0 standby nodes after OOM-guard failover cleanup, got ${JSON.stringify(afterOomIdle)}`,
     );
+    await assertEc2EnginesGone();
 
     // 13B. Seed a multi-file >256 MiB MLX checkpoint directory from an isolated temporary directory,
     //      relocate its overflow shard(s) to the Gateway's `.data/s3-overflow/`, and delete the
@@ -1829,6 +1868,7 @@ Bun.serve({
       afterGangFailoverIdle.workers.length === 0 && afterGangFailoverIdle.standbyNodes.length === 0,
       `Expected 0 workers and 0 standby nodes after gang failover cleanup, got ${JSON.stringify(afterGangFailoverIdle)}`,
     );
+    await assertEc2EnginesGone();
 
     console.log(
       "==> [14/15] Verifying opt-in `--engine splash` standby supervision (`0700` persistent cache, `/v1/chat/completions` & `/v1/messages` streaming, tool-schema key order, mid-stream `CancelHttpRequest` disconnect abort, and `SPLASH_SOFT_RELEASE=1` + graceful `SIGTERM` cache flush)...",
