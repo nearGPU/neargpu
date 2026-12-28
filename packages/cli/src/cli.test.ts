@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createControlPlaneApp } from "../../../apps/control-plane/src/app.ts";
 import { createAuth } from "../../../apps/control-plane/src/auth.ts";
 import { bootstrapSchema, createDatabase } from "../../db/src/index.ts";
+import { defaultSpawnCommand } from "./cli.ts";
 import { type SpawnCommandRequest, loadConfig, runNgpuCli } from "./index.ts";
 
 describe("@neargpu/cli (`ngpu`)", () => {
@@ -1356,5 +1357,20 @@ describe("@neargpu/cli (`ngpu`)", () => {
       await close();
       await rm(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("default spawn reports exit codes, signals and missing binaries", async () => {
+    const env = { PATH: process.env.PATH };
+    expect(await defaultSpawnCommand({ cmd: ["sh", "-c", "exit 3"], env })).toBe(3);
+    expect(await defaultSpawnCommand({ cmd: ["sh", "-c", "kill -TERM $$"], env })).toBe(143);
+    expect(
+      await defaultSpawnCommand({
+        cmd: ["sh", "-c", 'test "$NGPU_SPAWN_PROBE" = ok'],
+        env: { ...env, NGPU_SPAWN_PROBE: "ok" },
+      }),
+    ).toBe(0);
+    await expect(
+      defaultSpawnCommand({ cmd: ["neargpu-definitely-missing-binary"], env }),
+    ).rejects.toThrow();
   });
 });

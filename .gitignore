@@ -5,6 +5,8 @@ target/
 .env
 *.log
 dist/
+# copied from the root by `bun run build` in packages/cli before npm packs it
+packages/cli/LICENSE
 .vercel/
 .wrangler/
 .DS_Store

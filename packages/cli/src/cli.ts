@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { compareScorecards, loadScorecardFile } from "../../bench/src/compare.ts";
@@ -43,19 +45,30 @@ function defaultNodeAgentBin(env: Record<string, string | undefined>): string {
   return "neargpu-node-agent";
 }
 
-async function defaultSpawnCommand(req: SpawnCommandRequest): Promise<number> {
+// Uses node:child_process rather than Bun.spawn so the published bundle runs on
+// Node as well as Bun. Resolves to the child's exit code, or 128 + the signal
+// number when a signal ended it, as a shell reports it.
+export async function defaultSpawnCommand(req: SpawnCommandRequest): Promise<number> {
+  const [file, ...args] = req.cmd;
+  if (!file) {
+    throw new Error("spawnCommand needs a command to run");
+  }
   const cleanEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(req.env)) {
     if (typeof v === "string") {
       cleanEnv[k] = v;
     }
   }
-  const proc = Bun.spawn({
-    cmd: req.cmd,
-    env: cleanEnv,
-    stdout: "inherit",
-    stderr: "inherit",
-    stdin: "inherit",
+  const proc = spawn(file, args, { env: cleanEnv, stdio: "inherit" });
+  const exited = new Promise<number>((resolve, reject) => {
+    proc.once("error", reject);
+    proc.once("exit", (code, signal) => {
+      if (code !== null) {
+        resolve(code);
+      } else {
+        resolve(128 + (signal ? (osConstants.signals[signal] ?? 0) : 0));
+      }
+    });
   });
   const forwardSigterm = () => {
     try {
@@ -74,7 +87,7 @@ async function defaultSpawnCommand(req: SpawnCommandRequest): Promise<number> {
   process.on("SIGTERM", forwardSigterm);
   process.on("SIGINT", forwardSigint);
   try {
-    return await proc.exited;
+    return await exited;
   } finally {
     process.off("SIGTERM", forwardSigterm);
     process.off("SIGINT", forwardSigint);

@@ -1,13 +1,39 @@
 {
   "name": "@neargpu/cli",
   "version": "0.1.0",
-  "private": true,
-  "type": "module",
-  "bin": {
-    "ngpu": "./src/cli.ts"
+  "description": "ngpu, the operator CLI for nearGPU: scale-to-zero inference for open-weights models",
+  "keywords": [
+    "cli",
+    "gpu",
+    "inference",
+    "llm",
+    "scale-to-zero"
+  ],
+  "homepage": "https://github.com/gesposito/neargpu#readme",
+  "bugs": "https://github.com/gesposito/neargpu/issues",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gesposito/neargpu.git",
+    "directory": "packages/cli"
   },
-  "exports": {
-    ".": "./src/index.ts",
-    "./cli": "./src/cli.ts"
+  "bin": {
+    "ngpu": "dist/ngpu.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "bun build src/bin.ts --target=node --outfile dist/ngpu.js && cp ../../LICENSE LICENSE",
+    "prepack": "bun run build"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
