@@ -20,6 +20,7 @@
 | [**Coding Harness Integration**](./docs/harnesses.md)                    | Step-by-step setup for **OpenCode**, **Pi**, **`fx`**, and `/v1/messages` clients, plus `idleTimeoutSec` and KV cache tuning.                                                                                     |
 | [**Agentic & SWE-bench Evaluation**](./docs/benchmarks.md)               | Evaluating models, quantizations, and harnesses offline (`local-polyglot`) or on **SWE-bench** (`predictions.jsonl`, `--docker-eval`, token/TTFT scorecards, and `--baseline` regression gates).                  |
 | [**API & Environment Reference**](./docs/api-reference.md)               | Full HTTP reference for Control Plane (`/api/v1/*`, `/internal/*`) and Rust Gateway (`/v1/*`, `/internal/*`) plus all environment variables.                                                                      |
+| [**Releasing**](./docs/releasing.md)                                     | Publishing the Rust crates to crates.io and the `ngpu` CLI to npm: one-time setup, version bump, dry runs, and publish order.                                                                                     |
 
 ---
 
