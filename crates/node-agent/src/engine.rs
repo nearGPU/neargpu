@@ -2222,6 +2222,7 @@ def stream_generate(model, tokenizer, prompt, max_tokens):
                 std::env::temp_dir().join(format!("ngpu-mlx-gang-test-{}", uuid::Uuid::new_v4()));
             tokio::fs::create_dir_all(dir.join("mlx")).await.unwrap();
             for (name, source) in [
+                ("mlx/__init__.py", ""),
                 ("mlx/core.py", FAKE_MLX_CORE_PY),
                 ("mlx_lm.py", FAKE_MLX_LM_PY),
                 ("driver.py", driver),
@@ -2236,6 +2237,8 @@ def stream_generate(model, tokenizer, prompt, max_tokens):
                     .arg(dir.join("driver.py"))
                     .args(["--model", "m", "--alias", "m", "--coord-port", &coord_port])
                     .args(role)
+                    .env("PYTHONPATH", &dir)
+                    .env_remove("PYTHONSAFEPATH")
                     .env("MLX_RANK", rank)
                     .env("FAKE_RING_PORT", &ring_port)
                     .kill_on_drop(true)
