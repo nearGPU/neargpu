@@ -2,7 +2,12 @@
 name = "neargpu-node-agent"
 version.workspace = true
 edition.workspace = true
-publish = false
+description = "nearGPU worker: downloads model weights from S3, runs llama-server, and connects out to the nearGPU gateway."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -12,8 +17,8 @@ base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
-neargpu-protocol = { path = "../protocol" }
-neargpu-provisioner = { path = "../provisioner" }
+neargpu-protocol.workspace = true
+neargpu-provisioner.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

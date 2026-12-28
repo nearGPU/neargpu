@@ -2,12 +2,18 @@
 name = "neargpu-protocol"
 version.workspace = true
 edition.workspace = true
-publish = false
+description = "Wire types shared by the nearGPU gateway, node agent and provisioner: deployments, leases and tunnel frames."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "encoding"]
 
 [dependencies]
 serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true
-uuid.workspace = true
 
 [lints]
 workspace = true

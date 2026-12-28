@@ -2,7 +2,12 @@
 name = "neargpu-provisioner"
 version.workspace = true
 edition.workspace = true
-publish = false
+description = "Compute provider drivers (AWS EC2, RunPod, Akash, OpenStack, Prime Intellect) that the nearGPU gateway uses to start and stop GPU workers."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["network-programming", "api-bindings"]
 
 [dependencies]
 anyhow.workspace = true
@@ -13,7 +18,7 @@ aws-sdk-ec2.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true
 base64.workspace = true
-neargpu-protocol = { path = "../protocol" }
+neargpu-protocol.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

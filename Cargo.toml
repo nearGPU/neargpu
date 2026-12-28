@@ -12,8 +12,17 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/gesposito/neargpu"
+readme = "README.md"
+keywords = ["inference", "llm", "gpu", "scale-to-zero", "openai"]
+categories = ["command-line-utilities", "web-programming::http-server"]
 
 [workspace.dependencies]
+# The workspace's own crates. crates.io needs a version next to each path, and
+# `cargo publish` uses it; keep it equal to `workspace.package.version`.
+neargpu-protocol = { path = "crates/protocol", version = "=0.1.0" }
+neargpu-provisioner = { path = "crates/provisioner", version = "=0.1.0" }
+
 anyhow = "1.0"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "ws"] }

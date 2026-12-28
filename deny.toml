@@ -36,8 +36,9 @@ allow = [
 ]
 confidence-threshold = 0.8
 
-# The workspace's crates are not published, so their own licenses are not
-# checked.
+# Workspace crates marked `publish = false` (the local reconciler) are not
+# checked. The published ones inherit Apache-2.0 from the workspace, which the
+# list above allows.
 [licenses.private]
 ignore = true
 

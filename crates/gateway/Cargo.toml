@@ -2,7 +2,12 @@
 name = "neargpu-gateway"
 version.workspace = true
 edition.workspace = true
-publish = false
+description = "nearGPU gateway: OpenAI- and Anthropic-style inference endpoints that wake GPU workers on demand and scale them back to zero."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -12,8 +17,8 @@ bytes.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true
 http.workspace = true
-neargpu-protocol = { path = "../protocol" }
-neargpu-provisioner = { path = "../provisioner" }
+neargpu-protocol.workspace = true
+neargpu-provisioner.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
