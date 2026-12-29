@@ -180,7 +180,7 @@ Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentia
 Lists (`GET`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), updates in place (`PATCH /api/v1/models/:id`), or deletes (`DELETE /api/v1/models/:id`, cascading associated deployments while preserving `usage_events`) an Open-Weights model backed by S3/R2 sharded weights.
 
 - `format`: `"gguf"` (default) or `"safetensors"`
-- `engine`: `"llama-server"` (default), `"mistral-rs"`, `"mlx"` (uses `MLX_DISTRIBUTED_BIN` when set, the built-in `mlx_lm` sharded Python driver for unpacked MLX checkpoint directories, or OOM-guarded `llama-server` fallback), or `"splash"` (opt-in Apple Silicon `splash serve` backend)
+- `engine`: `"llama-server"` (default), `"mistral-rs"`, `"mlx"` (runs MLX checkpoint directories on `mlx-lm`'s server, or on `MLX_DISTRIBUTED_BIN` when set, and single-file weights on an OOM-guarded `llama-server`), or `"splash"` (opt-in Apple Silicon `splash serve` backend)
 
 **`POST /api/v1/models` Request:**
 
@@ -209,7 +209,7 @@ Lists (`GET`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
 ```
 
 - Optional `engineConfig.speculativeDecoding.mode`: `"ngram-mod"`, `"ngram-simple"`, `"ngram-cache"`, `"draft-simple"`, `"draft-eagle3"`, or `"draft-dflash2"` (`draftModelS3Uri` starting with `s3://` is required for `"draft-simple"`, `"draft-eagle3"`, and `"draft-dflash2"`, and has to be an uploaded folder of `.safetensors` weights for `engine: "splash"`; optional `draftSampling` accepts `"greedy"` or `"probabilistic"`).
-- Optional `engineConfig.extraArgs`: up to 512 strings appended to the `llama-server`, `splash serve`, or `mlx` runner command line after the generated arguments, for example `["--reasoning-effort", "low"]`. With `engine: "splash"`, `"--no-persistent-cache"` makes the worker leave out `--persistent-cache` and `--cache-dir`.
+- Optional `engineConfig.extraArgs`: up to 512 strings appended to the `llama-server`, `splash serve`, `mlx_lm.server`, or `MLX_DISTRIBUTED_BIN` command line after the generated arguments, for example `["--reasoning-effort", "low"]`. With `engine: "splash"`, `"--no-persistent-cache"` makes the worker leave out `--persistent-cache` and `--cache-dir`.
 - `PATCH /api/v1/models/:id`: Accepts partial model fields (`displayName`, `hfRepo`, `s3Uri`, `format`, `engine`, `vramRequiredMb`) and partial `engineConfig` updates (`contextLength`, `toolCallGrammar`, `cacheReuseTokens`, `speculativeDecoding` or `null` to clear, and `extraArgs` or `null` to clear), returning `{"id": "<id>", "model": { ... }}` (`200 OK`, or `404` when absent).
 - `DELETE /api/v1/models/:id`: Deletes the model (`{"id": "<id>", "deleted": true}`, or `404` when absent).
 
@@ -436,7 +436,7 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
    neargpu-node-agent standby --gateway-url <url> --cluster-token <token> --node-id <id> --vram-mb <mb> [--peer-addr <ip>] [--rdma-device <iface>] [--once]
    ```
 4. **Worker daemon mode (invoked automatically inside GPU instances/containers):**
-   Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded base, speculative draft, and LoRA weights (unpacking tar-backed MLX checkpoint directories and fetching missing local-emulator overflow shards from `/internal/s3-overflow`) into `WORKER_CACHE_DIR`, starts `llama-server`, `splash serve`, `mistralrs`, or the distributed `MLX` runner, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
+   Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded base, speculative draft, and LoRA weights (unpacking tar-backed MLX checkpoint directories and fetching missing local-emulator overflow shards from `/internal/s3-overflow`) into `WORKER_CACHE_DIR`, starts `llama-server`, `splash serve`, `mistralrs`, `mlx-lm`'s server, or `MLX_DISTRIBUTED_BIN`, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
 
 ### Operator CLI (`bun run ngpu`) Catalog & Speculative Flags
 
@@ -508,12 +508,12 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 | `MISTRALRS_BIN`                    | `mistralrs`                                                 | Path to the `mistral.rs` binary when `engine = "mistral-rs"`.                                                                                  |
 | `SPLASH_BIN`                       | `/opt/homebrew/bin/splash` or `splash`                      | Path to the `splash` binary when `engine = "splash"` (`splash serve` on Apple Silicon).                                                        |
 | `SPLASH_SOFT_RELEASE`              | unset                                                       | Set to `"1"` to call `POST /v1/memory/release` on `splash serve` before graceful `SIGTERM` stop.                                               |
-| `ENGINE_READY_TIMEOUT_SEC`         | `300` (`splash`), `180` (other engines)                     | Maximum seconds `neargpu-node-agent` waits for the local engine health probe to return `2xx` on startup.                                       |
+| `ENGINE_READY_TIMEOUT_SEC`         | `300` (`splash`), `180` (other engines)                     | Maximum seconds `neargpu-node-agent` waits for the local engine to load its model and answer the health probe with `2xx`.                      |
 | `ENGINE_STOP_GRACE_SEC`            | `12`                                                        | Seconds a worker gives its engine to flush disk caches and exit after `SIGTERM` before `SIGKILL`. The local reconciler gives workers 5 more.   |
 | `UPSTREAM_HEADER_TIMEOUT_SEC`      | `600`                                                       | Maximum seconds `neargpu-node-agent` waits for initial HTTP response headers from the local engine on tunnelled requests.                      |
 | `UPSTREAM_STREAM_IDLE_TIMEOUT_SEC` | `300`                                                       | Maximum seconds of silence between streamed response chunks from the local engine before terminating a stalled stream.                         |
-| `MLX_DISTRIBUTED_BIN`              | unset                                                       | Optional custom program that splits an `engine = "mlx"` model across a gang. Overrides the built-in `mlx_lm` sharded Python driver.            |
-| `MLX_PYTHON_BIN`                   | `python3`                                                   | Python interpreter probed for `mlx_lm` when `engine = "mlx"` loads an unpacked MLX checkpoint directory without `MLX_DISTRIBUTED_BIN`.         |
+| `MLX_DISTRIBUTED_BIN`              | unset                                                       | Optional custom program that splits an `engine = "mlx"` model across a gang, instead of `mlx-lm`'s server.                                     |
+| `MLX_PYTHON_BIN`                   | `python3`                                                   | Python interpreter that runs `engine = "mlx"` checkpoint directories. It needs `mlx-lm` 0.32 or later.                                         |
 | `MLX_ALLOW_UNSHARDED_FALLBACK`     | unset                                                       | Set to `"1"` to bypass the Rank `0` single-node VRAM OOM guard when running an unsharded `llama-server` gang fallback in single-Mac emulation. |
 | `NODE_AGENT_BIN`                   | `./target/debug/neargpu-node-agent`                         | Node agent binary used by the reconciler, `ngpu node join` and `ngpu models push`.                                                             |
 | `GATEWAY_CONTROL_URL`              | `http://127.0.0.1:8080`                                     | Gateway URL that `neargpu-node-agent standby` dials (same as `--gateway-url`).                                                                 |

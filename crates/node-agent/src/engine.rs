@@ -9,21 +9,93 @@ use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     net::TcpListener,
-    path::{Path, PathBuf},
-    process::Stdio,
+    path::{Component, Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, Command},
+    process::{Child, ChildStderr, Command},
+    task::JoinHandle,
 };
 use tracing::{info, warn};
+use uuid::Uuid;
 
 pub struct RunningEngine {
     pub base_url: String,
     pub child: Child,
     pub companion_child: Option<Child>,
     pub soft_release_on_stop: bool,
+}
+
+impl RunningEngine {
+    fn new(base_url: String, child: Child) -> Self {
+        Self {
+            base_url,
+            child,
+            companion_child: None,
+            soft_release_on_stop: false,
+        }
+    }
+
+    /// Rank `1` and above serve no HTTP, so there is no address to send requests to.
+    fn follower(rank: u32, child: Child) -> Self {
+        Self::new(format!("gang-follower://rank-{rank}"), child)
+    }
+}
+
+/// Passes an engine's stderr on to ours and keeps its last line, so that a failure can say why.
+pub struct StderrTail {
+    last_line: Arc<Mutex<String>>,
+    copying: JoinHandle<()>,
+}
+
+impl StderrTail {
+    pub fn follow(stderr: ChildStderr) -> Self {
+        let last_line = Arc::new(Mutex::new(String::new()));
+        let keep = Arc::clone(&last_line);
+        let copying = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr);
+            let mut line = Vec::new();
+            while matches!(lines.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+                let mut ours = tokio::io::stderr();
+                let _ = ours.write_all(&line).await;
+                let _ = ours.flush().await;
+                let text = String::from_utf8_lossy(&line);
+                if !text.trim().is_empty() {
+                    *keep.lock().unwrap() = text.trim().chars().take(400).collect();
+                }
+                line.clear();
+            }
+        });
+        Self { last_line, copying }
+    }
+}
+
+/// Says how an engine process ended, with the last thing it wrote if that can be the reason. A process
+/// that exits or aborts says why before it does. For one that any other signal ends, it is just a line.
+pub async fn describe_exit(status: ExitStatus, stderr_tail: Option<&mut StderrTail>) -> String {
+    #[cfg(unix)]
+    let has_said_why = {
+        use std::os::unix::process::ExitStatusExt;
+        matches!(status.signal(), None | Some(6))
+    };
+    #[cfg(not(unix))]
+    let has_said_why = true;
+
+    if let Some(tail) = stderr_tail
+        && has_said_why
+    {
+        // The rest of its output may still be on the way. Do not wait for long, because a process
+        // that the engine has started can keep stderr open.
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut tail.copying).await;
+        let last_line = tail.last_line.lock().unwrap();
+        if !last_line.is_empty() {
+            return format!("stopped ({status}): {last_line}");
+        }
+    }
+    format!("stopped ({status})")
 }
 
 pub fn resolve_engine_ready_timeout(default_secs: u64) -> Duration {
@@ -495,7 +567,7 @@ pub fn validate_unsharded_gang_vram_safety(
         && vram_required_mb > rank0.vram_mb
     {
         return Err(anyhow!(
-            "gang model requires {vram_required_mb} MiB VRAM, which exceeds Rank 0 single-node capacity ({} MiB) without MLX_DISTRIBUTED_BIN or an mlx_lm sharding runtime",
+            "gang model requires {vram_required_mb} MiB VRAM, which exceeds Rank 0 single-node capacity ({} MiB), and a single weights file is not split without MLX_DISTRIBUTED_BIN: push an MLX model folder instead",
             rank0.vram_mb
         ));
     }
@@ -785,12 +857,7 @@ impl EngineBackend for LlamaServerBackend {
             wait_for_ready_marker(&ready_file, &mut ring_child, Duration::from_secs(30)).await?;
 
             if g.rank > 0 {
-                return Ok(RunningEngine {
-                    base_url: format!("gang-follower://rank-{}", g.rank),
-                    child: ring_child,
-                    companion_child: None,
-                    soft_release_on_stop: false,
-                });
+                return Ok(RunningEngine::follower(g.rank, ring_child));
             }
 
             let mut head = self
@@ -850,12 +917,7 @@ impl LlamaServerBackend {
         .await?;
 
         info!(base_url = %base_url, "llama-server passed /health check");
-        Ok(RunningEngine {
-            base_url,
-            child,
-            companion_child: None,
-            soft_release_on_stop: false,
-        })
+        Ok(RunningEngine::new(base_url, child))
     }
 }
 
@@ -912,12 +974,7 @@ impl EngineBackend for MistralRsBackend {
         if is_follower {
             let rank = gang.map(|g| g.rank).unwrap_or(1);
             wait_for_process_alive(&mut child, Duration::from_millis(250)).await?;
-            return Ok(RunningEngine {
-                base_url: format!("gang-follower://rank-{rank}"),
-                child,
-                companion_child: None,
-                soft_release_on_stop: false,
-            });
+            return Ok(RunningEngine::follower(rank, child));
         }
 
         let base_url = format!("http://127.0.0.1:{port}");
@@ -928,206 +985,52 @@ impl EngineBackend for MistralRsBackend {
         )
         .await?;
 
-        Ok(RunningEngine {
-            base_url,
-            child,
-            companion_child: None,
-            soft_release_on_stop: false,
-        })
+        Ok(RunningEngine::new(base_url, child))
     }
 }
 
-const MLX_LM_SHARDED_DRIVER_PY: &str = r#"import argparse, json, os, socket, sys, threading, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import mlx.core as mx
-import mlx_lm
+/// Runs `mlx-lm`'s HTTP server with the few changes that a worker needs. The script explains them.
+const MLX_LM_LAUNCHER_PY: &str = include_str!("mlx_lm_launcher.py");
 
-ap = argparse.ArgumentParser()
-ap.add_argument("--model", required=True)
-ap.add_argument("--alias", required=True)
-ap.add_argument("--host", default="127.0.0.1")
-ap.add_argument("--port", type=int, default=0)
-ap.add_argument("--headless-worker", action="store_true")
-ap.add_argument("--coord-host", default="127.0.0.1")
-ap.add_argument("--coord-port", type=int, default=0)
-args, _ = ap.parse_known_args()
+/// Writes the starter into a folder of its own, because Python looks there first for every module that
+/// the starter imports. Workers can share a cache folder, so the file is replaced in one step.
+async fn write_mlx_lm_launcher(cache_dir: &Path) -> Result<PathBuf> {
+    let dir = cache_dir.join("mlx-launcher");
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join("mlx_lm_launcher.py");
+    let temp = dir.join(format!("{}.tmp", Uuid::new_v4()));
+    tokio::fs::write(&temp, MLX_LM_LAUNCHER_PY).await?;
+    tokio::fs::rename(&temp, &path).await?;
+    Ok(path)
+}
 
-backend = os.environ.get("MLX_DISTRIBUTED_BACKEND", "any")
-group = mx.distributed.init(backend=backend)
-rank = group.rank()
-world = group.size()
-
-model, tokenizer = mlx_lm.load(args.model)
-if world > 1 and hasattr(model, "shard"):
-    model.shard(group)
-mx.eval(model.parameters())
-
-def render_prompt(messages):
-    if hasattr(tokenizer, "apply_chat_template"):
-        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    return "\n".join(f"{m.get('role','user')}: {m.get('content','')}" for m in messages) + "\nassistant:"
-
-# Every rank must leave this loop on the same token. A rank that stops alone leaves the others in
-# the middle of the reply, and the next request then mixes with what they are still computing.
-# So with every token the ranks add up a stop flag, and all of them act on the previous token's sum.
-# That sum is already there, so reading it does not hold up the token that is being computed.
-def generate(prompt, max_tokens, on_token=None):
-    stop, error, agreed = False, None, None
-    for resp in mlx_lm.stream_generate(model, tokenizer, prompt=prompt, max_tokens=max_tokens):
-        if on_token is not None and not stop:
-            try:
-                stop = not on_token(resp)
-            except Exception as e:
-                stop, error = True, e
-        if world > 1:
-            previous, agreed = agreed, mx.distributed.all_sum(mx.array(int(stop)), group=group)
-            mx.async_eval(agreed)
-            if previous is not None and previous.item() > 0:
-                break
-        elif stop:
-            break
-    if error is not None:
-        raise error
-
-if args.headless_worker or rank > 0:
-    while True:
-        try:
-            sock = socket.create_connection((args.coord_host, args.coord_port), timeout=5.0)
-            break
-        except OSError:
-            time.sleep(0.05)
-    # The timeout is for connecting only. Requests can be hours apart.
-    sock.settimeout(None)
-    f = sock.makefile("r", encoding="utf-8")
-    for line in f:
-        req = json.loads(line)
-        if req.get("cmd") == "stop":
-            break
-        generate(req["prompt"], req.get("max_tokens", 512))
-    sys.exit(0)
-
-followers = []
-if world > 1 and args.coord_port > 0:
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", args.coord_port))
-    srv.listen(world)
-    while len(followers) < world - 1:
-        conn, _ = srv.accept()
-        followers.append(conn)
-
-gen_lock = threading.Lock()
-
-def broadcast_cmd(payload):
-    raw = (json.dumps(payload) + "\n").encode("utf-8")
-    for c in followers:
-        try:
-            c.sendall(raw)
-        except OSError as e:
-            raise RuntimeError("lost the connection to a gang follower") from e
-
-class Handler(BaseHTTPRequestHandler):
-    def log_message(self, fmt, *a):
-        return
-    def do_GET(self):
-        if self.path.startswith("/health"):
-            body = b'{"status":"ok"}'
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        elif self.path.startswith("/v1/models"):
-            body = json.dumps({"object": "list", "data": [{"id": args.alias, "object": "model"}]}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        else:
-            self.send_error(404)
-    def do_POST(self):
-        if not self.path.startswith("/v1/chat/completions"):
-            self.send_error(404)
-            return
-        n = int(self.headers.get("Content-Length", "0"))
-        req = json.loads(self.rfile.read(n) or b"{}")
-        prompt = render_prompt(req.get("messages", []))
-        max_tokens = int(req.get("max_tokens") or 512)
-        with gen_lock:
-            try:
-                if not self.client_left():
-                    self.reply(prompt, max_tokens, bool(req.get("stream", False)))
-            except ConnectionError:
-                pass
-    def client_left(self):
-        try:
-            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
-        except BlockingIOError:
-            return False
-        except OSError:
-            return True
-    def send_event(self, event):
-        self.wfile.write(f"data: {event}\n\n".encode("utf-8"))
-        self.wfile.flush()
-    def reply(self, prompt, max_tokens, stream):
-        pieces = []
-        usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
-        def on_token(resp):
-            p_toks = getattr(resp, "prompt_tokens", usage["prompt_tokens"])
-            c_toks = getattr(resp, "generation_tokens", usage["completion_tokens"] + 1)
-            usage.update(prompt_tokens=p_toks, completion_tokens=c_toks, total_tokens=p_toks + c_toks)
-            if stream:
-                self.send_event(json.dumps({"id": "chatcmpl-mlx", "object": "chat.completion.chunk", "model": args.alias, "choices": [{"index": 0, "delta": {"content": resp.text}, "finish_reason": None}]}))
-            else:
-                pieces.append(resp.text)
-            return not self.client_left()
-        if stream:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.end_headers()
-        # Nothing may fail between these two lines, or the followers would generate alone.
-        broadcast_cmd({"cmd": "gen", "prompt": prompt, "max_tokens": max_tokens})
-        generate(prompt, max_tokens, on_token)
-        if stream:
-            self.send_event(json.dumps({"id": "chatcmpl-mlx", "object": "chat.completion.chunk", "model": args.alias, "choices": [], "usage": usage}))
-            self.send_event("[DONE]")
-            return
-        body = json.dumps({
-            "id": "chatcmpl-mlx",
-            "object": "chat.completion",
-            "model": args.alias,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "".join(pieces)}, "finish_reason": "stop"}],
-            "usage": usage
-        }).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
-"#;
-
-async fn probe_mlx_python_runtime(preferred_bin: Option<&Path>) -> Option<PathBuf> {
-    let candidate = preferred_bin
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("python3"));
-    let check = tokio::time::timeout(
-        Duration::from_secs(3),
-        Command::new(&candidate)
-            .arg("-c")
-            .arg("import mlx.core, mlx_lm")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    )
-    .await;
-    match check {
-        Ok(Ok(status)) if status.success() => Some(candidate),
-        _ => None,
+/// Returns a folder in which the model ID, taken as a path, leads to the weights. An ID can contain
+/// slashes, so every model gets a folder of its own.
+async fn link_model_folder(
+    cache_dir: &Path,
+    model_id: &str,
+    weights_path: &Path,
+) -> Result<PathBuf> {
+    let is_plain = |part| matches!(part, Component::Normal(_));
+    if model_id.is_empty() || !Path::new(model_id).components().all(is_plain) {
+        return Err(anyhow!(
+            "model ID '{model_id}' cannot be used as a file name"
+        ));
     }
+    let dir = cache_dir
+        .join("mlx-models")
+        .join(sanitize_filename_token(model_id));
+    let link = dir.join(model_id);
+    let temp = link.with_file_name(format!("{}.tmp", Uuid::new_v4()));
+    if let Some(parent) = link.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    #[cfg(unix)]
+    tokio::fs::symlink(tokio::fs::canonicalize(weights_path).await?, &temp).await?;
+    #[cfg(not(unix))]
+    tokio::fs::symlink_dir(tokio::fs::canonicalize(weights_path).await?, &temp).await?;
+    tokio::fs::rename(&temp, &link).await?;
+    Ok(dir)
 }
 
 /// Apple Silicon distributed `MLX` backend supporting macOS 26.2+ Thunderbolt 5 RDMA (`jaccl`)
@@ -1137,6 +1040,9 @@ pub struct MlxBackend {
     mlx_python_bin: Option<PathBuf>,
     allow_unsharded_fallback: bool,
 }
+
+/// What MLX needs to find the other ranks: the gang, its hostfile and, for RDMA, its device file.
+type MlxGang<'a> = (&'a GangBootstrapConfig, &'a (PathBuf, Option<PathBuf>));
 
 impl MlxBackend {
     pub fn new() -> Self {
@@ -1158,6 +1064,90 @@ impl MlxBackend {
             allow_unsharded_fallback,
         }
     }
+
+    /// Runs `mlx-lm`'s server on a model folder, on this machine alone or as one rank of a gang.
+    async fn start_mlx_lm_server(
+        &self,
+        model_id: &str,
+        weights_path: &Path,
+        cfg: &ModelEngineConfig,
+        gang: Option<MlxGang<'_>>,
+        cache_dir: &Path,
+    ) -> Result<RunningEngine> {
+        let launcher_path = write_mlx_lm_launcher(cache_dir).await?;
+        let models_dir = link_model_folder(cache_dir, model_id, weights_path).await?;
+        let ready_file = std::env::temp_dir().join(format!("ngpu-mlx-{}.ready", Uuid::new_v4()));
+        let python_bin = self
+            .mlx_python_bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("python3"));
+
+        let mut cmd = Command::new(&python_bin);
+        cmd.arg(&launcher_path)
+            .arg(&models_dir)
+            .arg(&ready_file)
+            .args(["--model", model_id])
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if !extra_args_has_flag(&cfg.extra_args, "--max-tokens") {
+            cmd.args(["--max-tokens", &cfg.context_length.to_string()]);
+        }
+        cmd.args(&cfg.extra_args);
+        if let Some((g, (hostfile_path, ibv_path))) = gang {
+            apply_mlx_distributed_env(&mut cmd, g, hostfile_path, ibv_path.as_deref());
+        }
+        let follower_rank = gang.map(|(g, _)| g.rank).filter(|&rank| rank > 0);
+        let port = find_free_local_port()?;
+        let base_url = format!("http://127.0.0.1:{port}");
+        if follower_rank.is_none() {
+            cmd.args(["--host", "127.0.0.1", "--port", &port.to_string()]);
+        }
+
+        info!(
+            python = %python_bin.display(),
+            weights = %weights_path.display(),
+            rank = follower_rank.unwrap_or(0),
+            "starting mlx-lm's server"
+        );
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "cannot run {}: point MLX_PYTHON_BIN at a Python that has mlx-lm 0.32 or later",
+                python_bin.display()
+            )
+        })?;
+        let mut stderr_tail = child.stderr.take().map(StderrTail::follow);
+
+        let ready_timeout = resolve_engine_ready_timeout(180);
+        let ready = tokio::time::timeout(ready_timeout, async {
+            let pause = Duration::from_millis(50);
+            while !ready_file.exists() {
+                tokio::time::sleep(pause).await;
+            }
+            let health_url = format!("{base_url}/health");
+            while follower_rank.is_none()
+                && !reqwest::get(&health_url)
+                    .await
+                    .is_ok_and(|resp| resp.status().is_success())
+            {
+                tokio::time::sleep(pause).await;
+            }
+        });
+        let started = tokio::select! {
+            status = child.wait() => Err(describe_exit(status?, stderr_tail.as_mut()).await),
+            ready = ready => ready.map_err(|_| {
+                let secs = ready_timeout.as_secs();
+                format!("did not load the model within {secs} seconds (ENGINE_READY_TIMEOUT_SEC)")
+            }),
+        };
+        let _ = tokio::fs::remove_file(&ready_file).await;
+        started.map_err(|reason| anyhow!("mlx-lm's server {reason}"))?;
+
+        Ok(match follower_rank {
+            Some(rank) => RunningEngine::follower(rank, child),
+            None => RunningEngine::new(base_url, child),
+        })
+    }
 }
 
 #[async_trait]
@@ -1173,6 +1163,8 @@ impl EngineBackend for MlxBackend {
         gang: Option<&GangBootstrapConfig>,
         cache_dir: &Path,
     ) -> Result<RunningEngine> {
+        // Absolute, because `mlx-lm`'s server changes to another folder
+        let cache_dir = &std::path::absolute(cache_dir)?;
         let mut gang_files: Option<(PathBuf, Option<PathBuf>)> = None;
         if let Some(g) = gang {
             let hostfile_path = write_mlx_hostfile(cache_dir, g).await?;
@@ -1208,12 +1200,7 @@ impl EngineBackend for MlxBackend {
                         .spawn()
                         .with_context(|| format!("failed spawning {}", runner_bin.display()))?;
                     wait_for_process_alive(&mut child, Duration::from_millis(250)).await?;
-                    return Ok(RunningEngine {
-                        base_url: format!("gang-follower://rank-{}", g.rank),
-                        child,
-                        companion_child: None,
-                        soft_release_on_stop: false,
-                    });
+                    return Ok(RunningEngine::follower(g.rank, child));
                 }
             }
 
@@ -1232,89 +1219,26 @@ impl EngineBackend for MlxBackend {
                 resolve_engine_ready_timeout(180),
             )
             .await?;
-            return Ok(RunningEngine {
-                base_url,
-                child,
-                companion_child: None,
-                soft_release_on_stop: false,
-            });
+            return Ok(RunningEngine::new(base_url, child));
         }
 
-        // 2. Built-in `mlx_lm` sharded distributed driver when `weights_path` is an unpacked MLX
-        //    checkpoint directory and Python `mlx_lm` is available (`MLX_PYTHON_BIN` or `python3`).
-        if weights_path.is_dir()
-            && let Some(py_bin) = probe_mlx_python_runtime(self.mlx_python_bin.as_deref()).await
-        {
-            let driver_dir = cache_dir.join("gang");
-            tokio::fs::create_dir_all(&driver_dir).await?;
-            let driver_path = driver_dir.join("neargpu_mlx_sharded_driver.py");
-            tokio::fs::write(&driver_path, MLX_LM_SHARDED_DRIVER_PY.as_bytes()).await?;
-
-            let mut cmd = Command::new(&py_bin);
-            cmd.arg(&driver_path)
-                .arg("--model")
-                .arg(weights_path)
-                .arg("--alias")
-                .arg(model_id)
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit())
-                .kill_on_drop(true);
-
-            for extra in &cfg.extra_args {
-                cmd.arg(extra);
+        // 2. `mlx-lm`'s server for model folders. If it cannot run, the start fails, because the
+        //    engines below cannot read a folder.
+        if weights_path.is_dir() {
+            if draft_weights_path.is_some() || !lora_mounts.is_empty() {
+                warn!(
+                    "mlx-lm's server runs without the draft model and LoRA adapters of this model"
+                );
             }
-
-            if let (Some(g), Some((hostfile_path, ibv_path))) = (gang, gang_files.as_ref()) {
-                apply_mlx_distributed_env(&mut cmd, g, hostfile_path, ibv_path.as_deref());
-                let peers = ordered_gang_peers(g);
-                let coord_host = &peers[0].peer_addr;
-                let coord_port = peers[0].collective_port.saturating_add(100);
-                cmd.arg("--coord-host")
-                    .arg(coord_host)
-                    .arg("--coord-port")
-                    .arg(coord_port.to_string());
-
-                if g.rank > 0 {
-                    cmd.arg("--headless-worker");
-                    let mut child = cmd
-                        .spawn()
-                        .with_context(|| format!("failed spawning {}", py_bin.display()))?;
-                    wait_for_process_alive(&mut child, Duration::from_millis(250)).await?;
-                    return Ok(RunningEngine {
-                        base_url: format!("gang-follower://rank-{}", g.rank),
-                        child,
-                        companion_child: None,
-                        soft_release_on_stop: false,
-                    });
-                }
-            }
-
-            let port = find_free_local_port()?;
-            cmd.arg("--host")
-                .arg("127.0.0.1")
-                .arg("--port")
-                .arg(port.to_string());
-            let mut child = cmd
-                .spawn()
-                .with_context(|| format!("failed spawning {}", py_bin.display()))?;
-            let base_url = format!("http://127.0.0.1:{port}");
-            wait_for_http_ready(
-                &format!("{base_url}/health"),
-                &mut child,
-                resolve_engine_ready_timeout(180),
-            )
-            .await?;
-            return Ok(RunningEngine {
-                base_url,
-                child,
-                companion_child: None,
-                soft_release_on_stop: false,
-            });
+            let gang = gang.zip(gang_files.as_ref());
+            return self
+                .start_mlx_lm_server(model_id, weights_path, cfg, gang, cache_dir)
+                .await;
         }
 
         // 3. Built-in native Rust distributed collective execution (`gang-ring-worker` + Metal engine):
         //    First enforce Rank 0 single-node VRAM safety so we never OOM-load an oversized checkpoint
-        //    onto Mac 0 when neither `MLX_DISTRIBUTED_BIN` nor `mlx_lm` sharding is available.
+        //    onto Mac 0, because single-file weights are not split without `MLX_DISTRIBUTED_BIN`.
         if let (Some(g), Some((hostfile_path, ibv_path))) = (gang, gang_files.as_ref()) {
             validate_unsharded_gang_vram_safety(
                 vram_required_mb,
@@ -1350,12 +1274,7 @@ impl EngineBackend for MlxBackend {
             wait_for_ready_marker(&ready_file, &mut ring_child, Duration::from_secs(30)).await?;
 
             if g.rank > 0 {
-                return Ok(RunningEngine {
-                    base_url: format!("gang-follower://rank-{}", g.rank),
-                    child: ring_child,
-                    companion_child: None,
-                    soft_release_on_stop: false,
-                });
+                return Ok(RunningEngine::follower(g.rank, ring_child));
             }
 
             let llama = LlamaServerBackend::new();
@@ -1939,13 +1858,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mlx_backend_enforces_rank0_oom_guard_and_invokes_builtin_mlx_python_driver_for_model_dirs()
-     {
-        #[cfg(unix)]
-        use std::os::unix::fs::PermissionsExt;
-
+    async fn mlx_backend_enforces_rank0_oom_guard_for_a_single_weights_file() {
         let gang = GangBootstrapConfig {
-            gang_id: "wrk-gang-oom-and-py".to_string(),
+            gang_id: "wrk-gang-oom".to_string(),
             world_size: 2,
             rank: 1,
             transport: GangTransport::Jaccl,
@@ -1970,19 +1885,13 @@ mod tests {
             ],
         };
 
-        // 1. Oversized gang model (49152 MiB > Rank 0's 32768 MiB) without sharding runtime fails fast
+        // Oversized gang model (49152 MiB > Rank 0's 32768 MiB) without sharding runtime fails fast
         assert!(validate_unsharded_gang_vram_safety(49152, &gang, false).is_err());
         assert!(validate_unsharded_gang_vram_safety(49152, &gang, true).is_ok());
         assert!(validate_unsharded_gang_vram_safety(24576, &gang, false).is_ok());
 
         let tmp_dir =
-            std::env::temp_dir().join(format!("ngpu-mlx-py-test-{}", uuid::Uuid::new_v4()));
-        let model_dir = tmp_dir.join("qwen-mlx-dir");
-        tokio::fs::create_dir_all(&model_dir).await.unwrap();
-        tokio::fs::write(model_dir.join("config.json"), b"{}")
-            .await
-            .unwrap();
-
+            std::env::temp_dir().join(format!("ngpu-mlx-oom-test-{}", uuid::Uuid::new_v4()));
         let cfg = ModelEngineConfig {
             context_length: 32768,
             tool_call_grammar: true,
@@ -2016,53 +1925,6 @@ mod tests {
                 .contains("exceeds Rank 0 single-node capacity")
         );
 
-        // 2. Unpacked MLX directory + available `mlx_lm` Python runtime launches built-in sharded driver
-        let py_dump = tmp_dir.join("py_driver_env.txt");
-        let mock_py = tmp_dir.join("mock-python3.sh");
-        let py_script = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then exit 0; fi\nprintf '%s\\n%s\\n%s\\n%s\\n' \"$MLX_JACCL_COORDINATOR\" \"$MLX_IBV_DEVICES\" \"$MLX_RANK\" \"$*\" > \"{}\"\nsleep 30\n",
-            py_dump.display()
-        );
-        tokio::fs::write(&mock_py, py_script.as_bytes())
-            .await
-            .unwrap();
-        #[cfg(unix)]
-        tokio::fs::set_permissions(&mock_py, std::fs::Permissions::from_mode(0o755))
-            .await
-            .unwrap();
-
-        let sharded_backend = MlxBackend {
-            custom_runner_bin: None,
-            mlx_python_bin: Some(mock_py),
-            allow_unsharded_fallback: false,
-        };
-        let mut running = sharded_backend
-            .start(
-                "qwen-mlx-sharded",
-                &model_dir,
-                49152,
-                &cfg,
-                None,
-                &[],
-                Some(&gang),
-                &tmp_dir,
-            )
-            .await
-            .unwrap();
-        assert_eq!(running.base_url, "gang-follower://rank-1");
-
-        let dumped = tokio::fs::read_to_string(&py_dump).await.unwrap();
-        let lines: Vec<&str> = dumped.lines().collect();
-        assert_eq!(lines[0], "169.254.10.1:37100");
-        assert!(Path::new(lines[1]).exists());
-        assert_eq!(lines[2], "1");
-        assert!(lines[3].contains("neargpu_mlx_sharded_driver.py"));
-        assert!(lines[3].contains("--coord-host 169.254.10.1"));
-        assert!(lines[3].contains("--coord-port 37200"));
-        assert!(lines[3].contains("--headless-worker"));
-
-        let _ = running.child.kill().await;
-        let _ = running.child.wait().await;
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 
@@ -2141,205 +2003,287 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
     }
 
-    /// Stand-ins for `mlx.core` and `mlx_lm` that let the built-in driver run as two ranks without
-    /// MLX or a GPU. Each collective swaps a label with the other rank. Ranks that are out of step
-    /// see different labels, and the reply then reads `GARBAGE`, as it would with real weights.
-    const FAKE_MLX_CORE_PY: &str = r#"import json, os, socket, time
-
-rank = int(os.environ["MLX_RANK"])
-address = ("127.0.0.1", int(os.environ["FAKE_RING_PORT"]))
-
-def connect():
-    if rank == 0:
-        return socket.create_server(address).accept()[0]
-    while True:
-        try:
-            return socket.create_connection(address)
-        except OSError:
-            time.sleep(0.02)
-
-peer = connect().makefile("rw")
-
-def swap(label, value=0):
-    peer.write(json.dumps([label, value]) + "\n")
-    peer.flush()
-    other_label, other_value = json.loads(peer.readline())
-    return label == other_label, value + other_value
-
-class array:
-    def __init__(self, value):
-        self.value = value
-    def item(self):
-        return self.value
-
-class Group:
-    def rank(self):
-        return rank
-    def size(self):
-        return 2
-
-class distributed:
-    @staticmethod
-    def init(backend):
-        return Group()
-    @staticmethod
-    def all_sum(x, group):
-        return array(swap("sum", x.item())[1])
-
-def eval(*arrays):
-    pass
-
-async_eval = eval
-"#;
-    const FAKE_MLX_LM_PY: &str = r#"import os, time
-from types import SimpleNamespace
-import mlx.core as mx
-
-def load(path):
-    model = SimpleNamespace(shard=lambda group: None, parameters=lambda: None)
-    return model, SimpleNamespace()
-
-def stream_generate(model, tokenizer, prompt, max_tokens):
-    with open(f"{os.path.dirname(__file__)}/rank-{mx.rank}.log", "a") as log:
-        log.write(prompt.splitlines()[0] + "\n")
-    for n in range(max_tokens):
-        in_step, _ = mx.swap(f"{prompt} token {n}")
-        time.sleep(0.002)
-        yield SimpleNamespace(text=f"t{n} " if in_step else "GARBAGE ", prompt_tokens=1, generation_tokens=n + 1)
-"#;
-
-    /// The built-in MLX driver running as Rank `0` and Rank `1` on this machine.
-    struct FakeGang {
+    /// Runs the real starter on this machine, with a Python that finds small stand-ins for MLX and
+    /// `mlx-lm` instead of the real ones. See `tests/mlx_stand_ins`.
+    struct MlxTest {
         dir: PathBuf,
-        base_url: String,
-        head: Child,
-        follower: Child,
+        ring_ports: [u16; 2],
     }
 
-    impl FakeGang {
-        async fn start(driver: &str) -> Self {
+    impl MlxTest {
+        async fn new() -> Self {
             let dir =
                 std::env::temp_dir().join(format!("ngpu-mlx-gang-test-{}", uuid::Uuid::new_v4()));
-            tokio::fs::create_dir_all(dir.join("mlx")).await.unwrap();
-            for (name, source) in [
-                ("mlx/__init__.py", ""),
-                ("mlx/core.py", FAKE_MLX_CORE_PY),
-                ("mlx_lm.py", FAKE_MLX_LM_PY),
-                ("driver.py", driver),
-            ] {
-                tokio::fs::write(dir.join(name), source).await.unwrap();
-            }
-            let port = find_free_local_port().unwrap();
-            let coord_port = find_free_local_port().unwrap().to_string();
-            let ring_port = find_free_local_port().unwrap().to_string();
-            let spawn = |rank: &str, role: &[&str]| {
-                Command::new("python3")
-                    .arg(dir.join("driver.py"))
-                    .args(["--model", "m", "--alias", "m", "--coord-port", &coord_port])
-                    .args(role)
-                    .env("PYTHONPATH", &dir)
-                    .env_remove("PYTHONSAFEPATH")
-                    .env("MLX_RANK", rank)
-                    .env("FAKE_RING_PORT", &ring_port)
-                    .kill_on_drop(true)
-                    .spawn()
-                    .unwrap()
-            };
-            let mut head = spawn("0", &["--port", &port.to_string()]);
-            let follower = spawn("1", &["--headless-worker"]);
-            let base_url = format!("http://127.0.0.1:{port}");
-            wait_for_http_ready(
-                &format!("{base_url}/health"),
-                &mut head,
-                Duration::from_secs(20),
-            )
-            .await
-            .unwrap();
-            Self {
-                dir,
-                base_url,
-                head,
-                follower,
-            }
-        }
-
-        async fn post(&self, prompt: &str, max_tokens: u32, stream: bool) -> reqwest::Response {
-            reqwest::Client::new()
-                .post(format!("{}/v1/chat/completions", self.base_url))
-                .json(&json!({
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": max_tokens,
-                    "stream": stream,
-                }))
-                .timeout(Duration::from_secs(10))
-                .send()
+            tokio::fs::create_dir_all(dir.join("weights"))
                 .await
-                .unwrap()
+                .unwrap();
+            let ring_ports = [
+                find_free_local_port().unwrap(),
+                find_free_local_port().unwrap(),
+            ];
+            Self { dir, ring_ports }
         }
 
-        async fn ask(&self, prompt: &str) -> String {
-            let body: Value = self.post(prompt, 3, false).await.json().await.unwrap();
-            body["choices"][0]["message"]["content"]
-                .as_str()
-                .unwrap()
-                .to_string()
+        fn cfg() -> ModelEngineConfig {
+            ModelEngineConfig {
+                context_length: 4096,
+                tool_call_grammar: true,
+                cache_reuse_tokens: 256,
+                speculative_decoding: None,
+                extra_args: vec!["--pipeline".to_string()],
+            }
         }
 
-        async fn stop(mut self) {
-            let _ = self.head.kill().await;
-            let _ = self.follower.kill().await;
+        fn note(&self, name: &str) -> String {
+            std::fs::read_to_string(self.dir.join("weights").join(name)).unwrap_or_default()
+        }
+
+        /// Starts one rank. `python_setup` runs in a shell before Python does.
+        async fn start_rank(&self, rank: u32, python_setup: &str) -> Result<RunningEngine> {
+            #[cfg(unix)]
+            use std::os::unix::fs::PermissionsExt;
+
+            let stand_ins = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/mlx_stand_ins");
+            let python_bin = self.dir.join(format!("python-{rank}"));
+            // -S hides an mlx-lm that is installed on this machine
+            let script = format!(
+                "#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE=1 PYTHONPATH='{stand_ins}'\n{python_setup}\nexec python3 -S \"$@\"\n"
+            );
+            tokio::fs::write(&python_bin, script).await.unwrap();
+            #[cfg(unix)]
+            tokio::fs::set_permissions(&python_bin, std::fs::Permissions::from_mode(0o755))
+                .await
+                .unwrap();
+
+            let backend = MlxBackend {
+                custom_runner_bin: None,
+                mlx_python_bin: Some(python_bin),
+                allow_unsharded_fallback: false,
+            };
+            let weights = self.dir.join("weights");
+            let cfg = Self::cfg();
+            let peers = [0, 1].map(|rank| GangPeerSpec {
+                rank,
+                node_id: format!("mac-{rank}"),
+                peer_addr: "127.0.0.1".to_string(),
+                collective_port: self.ring_ports[rank as usize],
+                vram_mb: 1024,
+                rdma_device: None,
+            });
+            let gang = GangBootstrapConfig {
+                gang_id: "wrk-gang-mlx-lm".to_string(),
+                world_size: 2,
+                rank,
+                transport: GangTransport::Ring,
+                coordinator_addr: format!("127.0.0.1:{}", self.ring_ports[0]),
+                peers: peers.to_vec(),
+            };
+            let start = backend.start(
+                "org/qwen-mlx",
+                &weights,
+                65536,
+                &cfg,
+                None,
+                &[],
+                Some(&gang),
+                &self.dir,
+            );
+            tokio::time::timeout(Duration::from_secs(30), start)
+                .await
+                .expect("the start should have ended by now")
+        }
+
+        async fn start_gang(&self) -> [RunningEngine; 2] {
+            let (head, follower) = tokio::join!(self.start_rank(0, ""), self.start_rank(1, ""));
+            [head.unwrap(), follower.unwrap()]
+        }
+
+        async fn stop(self, engines: [RunningEngine; 2]) {
+            for mut engine in engines {
+                let _ = engine.child.kill().await;
+            }
             let _ = tokio::fs::remove_dir_all(&self.dir).await;
         }
     }
 
-    #[tokio::test]
-    async fn mlx_driver_answers_after_an_idle_gap() {
-        // Shorten the follower's connect timeout so that a short gap outlasts it
-        let driver = MLX_LM_SHARDED_DRIVER_PY.replace("timeout=5.0", "timeout=0.3");
-        assert_ne!(driver, MLX_LM_SHARDED_DRIVER_PY);
-        let mut gang = FakeGang::start(&driver).await;
+    async fn post(
+        engine: &RunningEngine,
+        prompt: &str,
+        max_tokens: u32,
+        stream: bool,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", engine.base_url))
+            .json(&json!({"prompt": prompt, "max_tokens": max_tokens, "stream": stream}))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+    }
 
-        assert_eq!(gang.ask("before the gap").await, "t0 t1 t2 ");
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        assert!(
-            gang.follower.try_wait().unwrap().is_none(),
-            "the follower must stay while no request arrives"
-        );
-        assert_eq!(gang.ask("after the gap").await, "t0 t1 t2 ");
-        gang.stop().await;
+    async fn ask(engine: &RunningEngine, prompt: &str) -> String {
+        let reply = post(engine, prompt, 3, false).await.unwrap();
+        reply.text().await.unwrap()
     }
 
     #[tokio::test]
-    async fn mlx_driver_stops_every_rank_together_when_a_client_leaves() {
+    async fn mlx_gang_starts_with_a_slow_python_and_answers_after_an_idle_gap() {
+        let test = MlxTest::new().await;
+        // One rank takes longer than the three seconds that a worker once gave Python to import MLX
+        let (head, follower) =
+            tokio::join!(test.start_rank(0, ""), test.start_rank(1, "sleep 3.5"),);
+        let (head, mut follower) = (head.unwrap(), follower.unwrap());
+        assert_eq!(follower.base_url, "gang-follower://rank-1");
+
+        // Both ranks have loaded the model, under a path that is the model ID
+        for rank in 0..2 {
+            assert_eq!(test.note(&format!("rank-{rank}.loaded")), "\n");
+        }
+        let port = head.base_url.rsplit(':').next().unwrap();
+        let args = "--model org/qwen-mlx --max-tokens 4096 --pipeline";
+        assert_eq!(
+            test.note("rank-0.args"),
+            format!("{args} --host 127.0.0.1 --port {port}\n")
+        );
+        assert_eq!(test.note("rank-1.args"), format!("{args}\n"));
+
+        assert_eq!(ask(&head, "before the gap").await, "t0 t1 t2 ");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(
+            follower.child.try_wait().unwrap().is_none(),
+            "the follower must stay while no request arrives"
+        );
+        assert_eq!(ask(&head, "after the gap").await, "t0 t1 t2 ");
+        test.stop([head, follower]).await;
+    }
+
+    #[tokio::test]
+    async fn mlx_gang_stops_every_rank_together_when_a_client_leaves() {
         // At 2 ms per token this reply would take over three minutes, so the ranks have to cut it short
         const TOO_LONG: u32 = 100_000;
-        let gang = FakeGang::start(MLX_LM_SHARDED_DRIVER_PY).await;
+        let test = MlxTest::new().await;
+        let engines = test.start_gang().await;
+        let head = &engines[0];
 
         // A client that leaves in the middle of a streamed reply
-        let mut streamed = gang.post("streamed", TOO_LONG, true).await;
+        let mut streamed = post(head, "streamed", TOO_LONG, true).await.unwrap();
         for _ in 0..3 {
             assert!(streamed.chunk().await.unwrap().is_some());
         }
 
         // Another client gives up while it waits for that reply to finish
         let give_up = Duration::from_millis(300);
-        let queued = tokio::time::timeout(give_up, gang.post("queued", TOO_LONG, false)).await;
+        let queued = tokio::time::timeout(give_up, post(head, "queued", TOO_LONG, false)).await;
         assert!(queued.is_err());
         drop(streamed);
-        assert_eq!(gang.ask("after streamed").await, "t0 t1 t2 ");
+        assert_eq!(ask(head, "after streamed").await, "t0 t1 t2 ");
 
         // A client that leaves before a reply that is not streamed
-        let whole = tokio::time::timeout(give_up, gang.post("whole", TOO_LONG, false)).await;
+        let whole = tokio::time::timeout(give_up, post(head, "whole", TOO_LONG, false)).await;
         assert!(whole.is_err());
-        assert_eq!(gang.ask("after whole").await, "t0 t1 t2 ");
+        assert_eq!(ask(head, "after whole").await, "t0 t1 t2 ");
 
-        // Both ranks worked on the same requests, and nobody started the one whose client had left
-        let started = "user: streamed\nuser: after streamed\nuser: whole\nuser: after whole\n";
+        // Both ranks worked on the same requests
+        let started = "streamed\nqueued\nafter streamed\nwhole\nafter whole\n";
         for rank in 0..2 {
-            let log = gang.dir.join(format!("rank-{rank}.log"));
-            assert_eq!(tokio::fs::read_to_string(log).await.unwrap(), started);
+            assert_eq!(test.note(&format!("rank-{rank}.started")), started);
         }
-        gang.stop().await;
+        test.stop(engines).await;
+    }
+
+    #[tokio::test]
+    async fn mlx_gang_that_fails_exits_and_says_why() {
+        // A model that mlx-lm cannot split. The reason has two lines, and the report needs only one.
+        let test = MlxTest::new().await;
+        let marker = test.dir.join("weights/unsplittable");
+        tokio::fs::write(&marker, "").await.unwrap();
+        let (head, follower) = tokio::join!(test.start_rank(0, ""), test.start_rank(1, ""));
+        for start in [head, follower] {
+            assert_eq!(
+                start.err().unwrap().to_string(),
+                "mlx-lm's server stopped (exit status: 1): ValueError: this model cannot be split"
+            );
+        }
+
+        // A failure after the start ends the process too, instead of leaving a server without a model
+        tokio::fs::remove_file(&marker).await.unwrap();
+        let mut engines = test.start_gang().await;
+        assert!(
+            post(&engines[0], "break the engine", 3, false)
+                .await
+                .is_err()
+        );
+        for engine in &mut engines {
+            let exit = tokio::time::timeout(Duration::from_secs(5), engine.child.wait()).await;
+            assert_eq!(exit.unwrap().unwrap().code(), Some(1));
+        }
+        test.stop(engines).await;
+    }
+
+    #[tokio::test]
+    async fn an_exit_is_described_with_the_last_line_if_that_can_be_the_reason() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for (raw_status, expected) in [
+            (3 << 8, "stopped (exit status: 3): out of memory"),
+            (6, "stopped (signal: 6 (SIGABRT)): out of memory"),
+            (9, "stopped (signal: 9 (SIGKILL))"),
+            (11, "stopped (signal: 11 (SIGSEGV))"),
+        ] {
+            let mut engine = Command::new("/bin/sh")
+                .args(["-c", "echo loading >&2; echo out of memory >&2; echo >&2"])
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut tail = engine.stderr.take().map(StderrTail::follow);
+            // Asked before any of the output was read
+            let status = ExitStatus::from_raw(raw_status);
+            assert_eq!(describe_exit(status, tail.as_mut()).await, expected);
+            engine.wait().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn mlx_model_folder_needs_a_python_with_a_recent_mlx_lm() {
+        let test = MlxTest::new().await;
+        let old = test.dir.join("old");
+        let package = old.join("mlx_lm-0.31.9.dist-info");
+        tokio::fs::create_dir_all(&package).await.unwrap();
+        tokio::fs::write(package.join("METADATA"), "Name: mlx-lm\nVersion: 0.31.9\n")
+            .await
+            .unwrap();
+        let old_first = format!("PYTHONPATH='{}':$PYTHONPATH", old.display());
+
+        for (python_setup, expected) in [
+            ("unset PYTHONPATH", "mlx-lm is not installed for "),
+            (old_first.as_str(), "mlx-lm 0.31.9 of "),
+        ] {
+            let err = test.start_rank(0, python_setup).await.err().unwrap();
+            let err = err.to_string();
+            assert!(err.contains(expected), "{err}");
+            assert!(err.contains("install version 0.32 or later"), "{err}");
+        }
+
+        let backend = MlxBackend {
+            custom_runner_bin: None,
+            mlx_python_bin: Some(test.dir.join("no-python")),
+            allow_unsharded_fallback: false,
+        };
+        let cfg = MlxTest::cfg();
+        for (model_id, expected) in [
+            (
+                "qwen-mlx",
+                "point MLX_PYTHON_BIN at a Python that has mlx-lm",
+            ),
+            ("../qwen-mlx", "cannot be used as a file name"),
+        ] {
+            let err = backend
+                .start_mlx_lm_server(model_id, &test.dir.join("weights"), &cfg, None, &test.dir)
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+        let _ = tokio::fs::remove_dir_all(&test.dir).await;
     }
 
     #[test]

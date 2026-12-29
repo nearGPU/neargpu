@@ -239,7 +239,7 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
 
 <!-- prettier-ignore -->
 > [!IMPORTANT]
-> **Install `mlx-lm` (or set `MLX_DISTRIBUTED_BIN`) on every Mac to shard `--engine mlx` models.** When you push an MLX checkpoint directory (`ngpu models push --engine mlx --file <mlx-dir>`) and `python3` (or `MLX_PYTHON_BIN`) has `mlx_lm` installed on each Mac, `neargpu-node-agent` unpacks the directory and runs a built-in `mlx_lm` sharded distributed driver across the gang automatically. You can also set `MLX_DISTRIBUTED_BIN` to run your own distributed program ([Supply the MLX runner](#supply-the-mlx-runner)). If neither is available and `--vram-mb` exceeds Mac 0's single-node memory, Rank `0`'s VRAM OOM guard refuses an unsharded load and lets the Gateway fail over to `--fallback-providers` instead of exhausting Mac 0's memory. If a model fits on a single Mac, join each Mac as its own standby node so two requests can run in parallel.
+> **[Install `mlx-lm` on every Mac](#install-mlx-lm-on-every-mac) to split `--engine mlx` models.** Push the model as an MLX checkpoint directory (`ngpu models push --engine mlx --file <mlx-dir>`). The worker on each Mac then runs `mlx-lm`'s own server and loads only its share of the weights. A single weights file, such as a `.gguf`, is not split: if `--vram-mb` exceeds Mac 0's memory, the start fails and the Gateway uses `--fallback-providers` instead of exhausting Mac 0's memory. If a model fits on a single Mac, join each Mac as its own standby node so two requests can run in parallel.
 
 1. Assign static link-local Thunderbolt Bridge addresses on each Mac (for example, `169.254.10.1` on Mac 0 and `169.254.10.2` on Mac 1), then register a `gang://` provider and push an `--engine mlx` folder (or `--engine mistral-rs` checkpoint) deployment:
 
@@ -266,7 +266,9 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
      --idle-timeout 300
    ```
 
-2. Join each Mac to the Gateway, passing `--peer-addr` for the Thunderbolt Bridge IP and optional `--rdma-device` on Thunderbolt 5 Macs with RDMA enabled:
+   If one of the Macs also runs the Gateway, name it first. The first Mac (Mac 0) sends all replies.
+
+2. Join each Mac to the Gateway, passing `--peer-addr` for the Thunderbolt Bridge IP and optional `--rdma-device` on Thunderbolt 5 Macs with RDMA enabled. For `--vram-mb`, use what `llama-server --list-devices` prints on that Mac. Together, the Macs need at least the model's `--vram-mb`:
 
    ```bash
    # On Mac 0 (Rank 0 head node; omit --rdma-device on Thunderbolt 3/4 Macs to auto-select TCP ring)
@@ -274,7 +276,7 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
      --gateway-url http://<gateway-host>:8080 \
      --cluster-token local-dev-cluster-token \
      --node-id mac-studio-0 \
-     --vram-mb 65536 \
+     --vram-mb 53084 \
      --peer-addr 169.254.10.1 \
      --rdma-device rdma_en2
 
@@ -283,25 +285,44 @@ When a model's memory footprint exceeds any single Mac's unified memory (for exa
      --gateway-url http://<gateway-host>:8080 \
      --cluster-token local-dev-cluster-token \
      --node-id mac-studio-1 \
-     --vram-mb 65536 \
+     --vram-mb 53084 \
      --peer-addr 169.254.10.2 \
      --rdma-device rdma_en2
    ```
 
 3. Run `bun run ngpu fleet` to confirm both Macs report their Thunderbolt `peer=` address and `rdma=` status. When idle timeout elapses—or if any gang member disconnects mid-session—the Gateway fences and unloads every rank atomically so surviving Macs never leak unified memory.
 
-#### Supply the MLX runner
+#### Install `mlx-lm` on every Mac
 
-For unpacked MLX checkpoint directories (`ngpu models push --engine mlx --file <dir>`), `neargpu-node-agent` probes `MLX_PYTHON_BIN` (default `python3`) for `mlx.core` and `mlx_lm`. When present, it launches a built-in sharded driver that calls `mx.distributed.init()`, shards the model across all gang ranks, coordinates lockstep token generation over the local interconnect, and serves `/health`, `/v1/models`, and `/v1/chat/completions` on Mac 0. When a client leaves in the middle of a reply, all ranks stop on the same token and the gang is free for the next request.
+The worker needs a Python that has `mlx-lm` 0.32 or later. Install the same version on every Mac. It takes Python 3.11 or later, and the one that comes with macOS is older:
 
-To override the built-in driver with your own binary or script, set `MLX_DISTRIBUTED_BIN` on every Mac in the shell that runs `ngpu node join`. When a request wakes the gang, the worker on each Mac starts `MLX_DISTRIBUTED_BIN` with `--model <weights path> --alias <model id>`, then the model's `extraArgs`, then:
+```bash
+python3.11 -m venv ~/.venvs/mlx
+sfw ~/.venvs/mlx/bin/pip install "mlx-lm>=0.32"
+
+# In the shell that runs `ngpu node join`; without it, the worker uses `python3`
+export MLX_PYTHON_BIN=~/.venvs/mlx/bin/python
+```
+
+What to expect from this engine:
+
+- **It can split most large model families,** among them DeepSeek V3, GLM 4 MoE, gpt-oss, Kimi K2 and K3, Llama, MiniMax, Mistral and Qwen 2 to 3.5. With any other, the start fails with `The model does not support tensor parallelism`.
+- **It needs a fast cable.** By default the Macs compute every layer together and exchange data for each of them. On a slow connection, pass `--extra-arg=--pipeline` when you push the model. Each Mac then gets its own layers and sends far less, but the Macs take turns, so the second one adds memory and no speed.
+- **`--context-length` does not limit prompts.** It is the longest reply for requests that name no limit. The server also keeps the last ten conversations in memory, whatever their size. `--extra-arg=--prompt-cache-bytes=8GB` sets a limit.
+- **It answers `/v1/chat/completions` but not `/v1/messages`.**
+- **It keeps one CPU core busy on every Mac except Mac 0** for as long as the model is loaded.
+- **The Macs connect to each other without a password or encryption,** at their `--peer-addr`. Use a direct cable, or a network that you trust.
+
+#### Use your own runner instead
+
+To split models with a program of your own, set `MLX_DISTRIBUTED_BIN` on every Mac in the shell that runs `ngpu node join`. When a request wakes the gang, the worker on each Mac starts it with `--model <weights path> --alias <model id>`, then the model's `extraArgs`, then:
 
 | Mac        | Last arguments                   |
 | :--------- | :------------------------------- |
 | Mac 0      | `--host 127.0.0.1 --port <port>` |
 | Other Macs | `--headless-worker`              |
 
-For both the built-in driver and `MLX_DISTRIBUTED_BIN`, the worker exports `MLX_RANK`, `MLX_WORLD_SIZE`, `MLX_DISTRIBUTED_BACKEND` (`ring` or `jaccl`), `MLX_HOSTFILE`, `JACCL_COORDINATOR`, `MLX_JACCL_COORDINATOR`, and (when `jaccl` is negotiated) `MLX_IBV_DEVICES` pointing to a standalone `N x N` RDMA interface matrix JSON file. Mac 0 must answer `GET /health` within `120` seconds.
+The worker exports `MLX_RANK`, `MLX_WORLD_SIZE`, `MLX_DISTRIBUTED_BACKEND` (`ring` or `jaccl`), `MLX_HOSTFILE`, `JACCL_COORDINATOR`, `MLX_JACCL_COORDINATOR`, and (when `jaccl` is negotiated) `MLX_IBV_DEVICES` pointing to a standalone `N x N` RDMA interface matrix JSON file. Mac 0 must answer `GET /health` within `180` seconds (`ENGINE_READY_TIMEOUT_SEC`).
 
 Thunderbolt 5 RDMA has to be turned on once on each Mac: start up in Recovery, run `rdma_ctl enable` in Terminal, and restart. `ibv_devices` then lists the interface names to pass as `--rdma-device`.
 
