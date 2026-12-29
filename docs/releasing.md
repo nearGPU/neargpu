@@ -1,14 +1,15 @@
-# Releasing to crates.io and npm
+# Releasing to crates.io, npm, and Homebrew
 
-Four Rust crates and one npm package are published. Everything else stays in the repository.
+Four Rust crates, one npm package, and an Apple Silicon Homebrew tap formula are published. Everything else stays in the repository.
 
-| Package               | Registry  | What it is                                                          |
-| :-------------------- | :-------- | :------------------------------------------------------------------ |
-| `neargpu-protocol`    | crates.io | Library: wire types shared by the other crates                      |
-| `neargpu-provisioner` | crates.io | Library: compute provider drivers                                   |
-| `neargpu-gateway`     | crates.io | Binary: `neargpu-gateway`                                           |
-| `neargpu-node-agent`  | crates.io | Binary: `neargpu-node-agent`, which `ngpu node join` runs from PATH |
-| `@neargpu/cli`        | npm       | Binary: `ngpu`, bundled to one JavaScript file for Node 20+ or Bun  |
+| Package               | Registry               | What it is                                                                                  |
+| :-------------------- | :--------------------- | :------------------------------------------------------------------------------------------ |
+| `neargpu-protocol`    | crates.io              | Library: wire types shared by the other crates                                              |
+| `neargpu-provisioner` | crates.io              | Library: compute provider drivers                                                           |
+| `neargpu-gateway`     | crates.io              | Binary: `neargpu-gateway`                                                                   |
+| `neargpu-node-agent`  | crates.io              | Binary: `neargpu-node-agent`, which `ngpu node join` runs from PATH                         |
+| `@neargpu/cli`        | npm                    | Binary: `ngpu`, bundled to one JavaScript file for Node 20+ or Bun                          |
+| `neargpu/tap/ngpu`    | `nearGPU/homebrew-tap` | Prebuilt macOS `arm64` archive bundling `ngpu`, `neargpu-node-agent`, and `neargpu-gateway` |
 
 `neargpu-local-reconciler` (`publish = false`) and the `private` workspaces (`@neargpu/bench`, `@neargpu/db`, `@neargpu/control-plane`) are not published. The Control Plane still runs from a checkout.
 
@@ -55,13 +56,29 @@ Four Rust crates and one npm package are published. Everything else stays in the
    cd packages/cli && npm publish
    ```
 
-6. **Tag the release:** `git tag vX.Y.Z && git push origin vX.Y.Z`.
+6. **Tag the release, upload the macOS `arm64` archive, and update `nearGPU/homebrew-tap`:**
+
+   ```bash
+   sfw cargo build --release --bin neargpu-gateway --bin neargpu-node-agent
+   bun build packages/cli/src/bin.ts --compile --outfile target/release/ngpu
+   tar -czf /tmp/neargpu-vX.Y.Z-aarch64-apple-darwin.tar.gz \
+     -C target/release ngpu neargpu-node-agent neargpu-gateway \
+     -C ../.. LICENSE README.md
+   shasum -a 256 /tmp/neargpu-vX.Y.Z-aarch64-apple-darwin.tar.gz
+
+   git tag vX.Y.Z && git push origin vX.Y.Z
+   gh release create vX.Y.Z /tmp/neargpu-vX.Y.Z-aarch64-apple-darwin.tar.gz \
+     --repo nearGPU/neargpu --title "vX.Y.Z" --generate-notes
+   ```
+
+   Update `Formula/ngpu.rb` in `nearGPU/homebrew-tap` with the new `url`, `version`, and `sha256`, then commit and push to `main`.
 
 ## Checking a release
 
 ```bash
 cargo install neargpu-gateway neargpu-node-agent
 npm install -g @neargpu/cli
+brew install neargpu/tap/ngpu
 ngpu --help
 command -v neargpu-gateway neargpu-node-agent
 ```

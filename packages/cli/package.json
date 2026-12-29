@@ -9,12 +9,12 @@
     "llm",
     "scale-to-zero"
   ],
-  "homepage": "https://github.com/gesposito/neargpu#readme",
-  "bugs": "https://github.com/gesposito/neargpu/issues",
+  "homepage": "https://github.com/nearGPU/neargpu#readme",
+  "bugs": "https://github.com/nearGPU/neargpu/issues",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/gesposito/neargpu.git",
+    "url": "git+https://github.com/nearGPU/neargpu.git",
     "directory": "packages/cli"
   },
   "bin": {

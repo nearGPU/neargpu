@@ -1,6 +1,6 @@
 # @neargpu/cli
 
-`ngpu` is the operator CLI for [nearGPU](https://github.com/gesposito/neargpu). nearGPU serves open-weights models over OpenAI-style and Anthropic-style HTTP endpoints, and keeps GPU memory at zero while idle.
+`ngpu` is the operator CLI for [nearGPU](https://github.com/nearGPU/neargpu). nearGPU serves open-weights models over OpenAI-style and Anthropic-style HTTP endpoints, and keeps GPU memory at zero while idle.
 
 Use `ngpu` to log in to a Control Plane and manage providers, models, deployments and API keys. It also joins a machine to a Gateway as a worker, and shows the fleet and usage.
 
@@ -13,7 +13,7 @@ ngpu --help
 
 It runs on Node.js 20 or later, or on Bun.
 
-`ngpu node join` runs the worker binary. Install it with `cargo install neargpu-node-agent`, or point `NODE_AGENT_BIN` at a build.
+`ngpu node join` runs the worker binary. Install it with `cargo install neargpu-node-agent`, or point `NODE_AGENT_BIN` at a build. On Apple Silicon macOS, `brew install neargpu/tap/ngpu` installs prebuilt `ngpu`, `neargpu-node-agent`, and `neargpu-gateway` together.
 
 ## Quick start
 
@@ -40,12 +40,12 @@ The config file lives at `~/.config/neargpu/config.json` and is written with mod
 
 ## Documentation
 
-- [Progressive developer guide](https://github.com/gesposito/neargpu/blob/main/docs/developer-guide.md)
-- [Local development](https://github.com/gesposito/neargpu/blob/main/docs/local-development.md)
-- [Cloud deployment & provider guides](https://github.com/gesposito/neargpu/blob/main/docs/cloud-deployment.md)
-- [Coding harness integration](https://github.com/gesposito/neargpu/blob/main/docs/harnesses.md)
-- [Agentic & SWE-bench evaluation](https://github.com/gesposito/neargpu/blob/main/docs/benchmarks.md)
-- [API and environment reference](https://github.com/gesposito/neargpu/blob/main/docs/api-reference.md)
+- [Progressive developer guide](https://github.com/nearGPU/neargpu/blob/main/docs/developer-guide.md)
+- [Local development](https://github.com/nearGPU/neargpu/blob/main/docs/local-development.md)
+- [Cloud deployment & provider guides](https://github.com/nearGPU/neargpu/blob/main/docs/cloud-deployment.md)
+- [Coding harness integration](https://github.com/nearGPU/neargpu/blob/main/docs/harnesses.md)
+- [Agentic & SWE-bench evaluation](https://github.com/nearGPU/neargpu/blob/main/docs/benchmarks.md)
+- [API and environment reference](https://github.com/nearGPU/neargpu/blob/main/docs/api-reference.md)
 
 ## License
 

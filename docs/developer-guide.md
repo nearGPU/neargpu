@@ -17,7 +17,7 @@ As an example, we will take a `qwen-coder` coding deployment from a single clien
 3. **Step 3 (Platform operator):** Pool a spare Apple Silicon Mac over an outbound WebSocket tunnel and configure automatic cloud GPU failover when local capacity sleeps or saturates.
 4. **Step 4 (ML systems engineer):** Enable zero-draft N-gram speculative decoding, run domain-calibrated `imatrix` quantization, and block accuracy regressions with `@neargpu/bench`.
 
-All commands below run from the repository root (`package.json`, `crates/gateway`, `crates/node-agent`, `packages/cli`, and `packages/bench`). On operator laptops or remote standby worker hosts without a checkout, you can also install the published binaries directly with `npm install -g @neargpu/cli` (`ngpu` on Node.js 20+ or Bun) and `cargo install neargpu-gateway neargpu-node-agent` (see [`releasing.md`](./releasing.md)).
+All commands below run from the repository root (`package.json`, `crates/gateway`, `crates/node-agent`, `packages/cli`, and `packages/bench`). On operator laptops or remote standby worker hosts without a checkout, you can also install the published binaries directly with `brew install neargpu/tap/ngpu` (macOS Apple Silicon) or `npm install -g @neargpu/cli` + `cargo install neargpu-gateway neargpu-node-agent` (see [`releasing.md`](./releasing.md)).
 
 ### Step 1: Connect a coding agent to a running gateway (harness user)
 

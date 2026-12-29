@@ -12,7 +12,7 @@ This guide walks through running the complete scale-to-zero private inference pl
 - **`llama-server`** (`brew install llama.cpp` on macOS, or `LLAMA_SERVER_BIN` pointing to your binary)
 - Optional Apple Silicon engines: **`mlx-lm`** (`>= 0.32` on Python 3.11+, probed via `MLX_PYTHON_BIN` / `python3` to split `--engine mlx` folders across Thunderbolt `gang://` Macs) or **`splash`** (`SPLASH_BIN` for `--engine splash` single-Mac persistent SSD caching)
 - Optional coding harnesses for interactive testing: **OpenCode** (`brew install opencode`), **Pi**, or **`fx`**
-- _(Tip: On a secondary worker machine that does not need a repository checkout, you can install `npm install -g @neargpu/cli` and `cargo install neargpu-node-agent` directly; see [`releasing.md`](./releasing.md).)_
+- _(Tip: On a secondary worker machine that does not need a repository checkout, you can install `brew install neargpu/tap/ngpu` on Apple Silicon macOS — or `npm install -g @neargpu/cli` and `cargo install neargpu-node-agent`; see [`releasing.md`](./releasing.md).)_
 
 ---
 
