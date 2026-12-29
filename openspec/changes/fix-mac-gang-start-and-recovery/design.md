@@ -84,6 +84,8 @@ When the engine that writes a reply crashes, its connections close a moment befo
 
 A streamed reply is complete when it had a `finish_reason`, `[DONE]`, `message_stop` or an error event. When the upstream stream fails, or ends without any of these, the Gateway adds an error event in the format of the endpoint and no `[DONE]`.
 
+A request that wakes an engine has its `200 OK` before the engine sees it. If the engine then answers with an error, the Gateway turns that into the same kind of event. Before, the JSON body went into the event stream as it was, and clients ignored it.
+
 _Alternative:_ let the worker decide. Rejected because it knows whether the engine is still there, but not whether a reply was complete, and because cloud workers can serve the Gateway without a tunnel.
 
 ## Risks / Trade-offs

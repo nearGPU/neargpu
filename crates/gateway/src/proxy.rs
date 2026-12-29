@@ -43,6 +43,32 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(body)).into_response()
 }
 
+/// Tells the client of a streamed reply that it has failed, in the format of the endpoint. The empty line
+/// comes first because the reply may have broken off in the middle of an event.
+fn error_event(upstream_path: &str, message: &str) -> Bytes {
+    let event = if upstream_path == "/v1/messages" {
+        let error = json!({ "type": "api_error", "message": message });
+        let data = json!({ "type": "error", "error": error });
+        format!("\n\nevent: error\ndata: {data}\n\n")
+    } else {
+        let error = json!({ "message": message, "type": "neargpu_gateway_error" });
+        format!("\n\ndata: {}\n\n", json!({ "error": error }))
+    };
+    Bytes::from(event)
+}
+
+/// The reason in an engine's error reply. `mlx-lm` sends it as a string, other engines in an object.
+fn refusal_reason(status: StatusCode, body: &[u8]) -> String {
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    body.pointer("/error/message")
+        .or_else(|| body.get("error"))
+        .and_then(Value::as_str)
+        .map_or_else(
+            || format!("the engine answered with {status}"),
+            str::to_string,
+        )
+}
+
 pub fn parse_model_selector(raw_model: &str) -> Result<(&str, Option<&str>), &'static str> {
     let trimmed = raw_model.trim();
     if trimmed.is_empty() {
@@ -286,11 +312,8 @@ async fn proxy_inference_request(
                         match res {
                             Ok(l) => break l,
                             Err(err) => {
-                                let err_evt = format!(
-                                    "data: {}\n\ndata: [DONE]\n\n",
-                                    json!({ "error": { "message": err.to_string() } })
-                                );
-                                let _ = tx.send(Ok(Bytes::from(err_evt))).await;
+                                let event = error_event(upstream_path, &err.to_string());
+                                let _ = tx.send(Ok(event)).await;
                                 return;
                             }
                         }
@@ -304,7 +327,6 @@ async fn proxy_inference_request(
             };
 
             let cold_start_ms = lease.cold_start_ms;
-            let mut sse_observer = SseUsageObserver::new();
             let upstream_start = Instant::now();
             let dispatch_res = tokio::select! {
                 _ = tx.closed() => {
@@ -320,48 +342,38 @@ async fn proxy_inference_request(
                 ) => res,
             };
             let mut upstream_server_hdr: Option<String> = None;
-            match dispatch_res {
-                Ok((_status, _ct, server_hdr, mut byte_stream)) => {
+            let sse_observer = match dispatch_res {
+                Ok((status, content_type, server_hdr, byte_stream)) if status.is_success() => {
                     upstream_server_hdr = server_hdr;
-                    loop {
-                        tokio::select! {
-                            _ = tx.closed() => {
-                                break;
+                    relay_stream(
+                        byte_stream,
+                        &content_type,
+                        upstream_path,
+                        &tx,
+                        request_start,
+                        upstream_start,
+                    )
+                    .await
+                }
+                refused => {
+                    // The client already reads an event stream, so it cannot get the status any more
+                    let reason = match refused {
+                        Ok((status, _, server_hdr, mut byte_stream)) => {
+                            upstream_server_hdr = server_hdr;
+                            let mut body = BytesMut::new();
+                            while let Some(Ok(chunk)) = byte_stream.next().await {
+                                body.extend_from_slice(&chunk);
                             }
-                            chunk_opt = byte_stream.next() => {
-                                match chunk_opt {
-                                    Some(Ok(chunk)) => {
-                                        sse_observer.observe_chunk_with_upstream(
-                                            &chunk,
-                                            request_start.elapsed().as_millis() as u64,
-                                            upstream_start.elapsed().as_millis() as u64,
-                                        );
-                                        if tx.send(Ok(chunk)).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Some(Err(err)) => {
-                                        warn!(error = %err, "upstream SSE stream error");
-                                        break;
-                                    }
-                                    None => break,
-                                }
-                            }
+                            refusal_reason(status, &body)
                         }
-                    }
-                    drop(byte_stream);
+                        Err(err) => err.to_string(),
+                    };
+                    let _ = tx.send(Ok(error_event(upstream_path, &reason))).await;
+                    SseUsageObserver::new()
                 }
-                Err(err) => {
-                    let err_evt = format!(
-                        "data: {}\n\ndata: [DONE]\n\n",
-                        json!({ "error": { "message": err.to_string() } })
-                    );
-                    let _ = tx.send(Ok(Bytes::from(err_evt))).await;
-                }
-            }
+            };
             let client_total_ms = request_start.elapsed().as_millis() as u64;
             let upstream_total_ms = upstream_start.elapsed().as_millis() as u64;
-            sse_observer.finish_with_upstream(client_total_ms, upstream_total_ms);
             let (prompt_tok_per_sec, generation_tok_per_sec) =
                 sse_observer.resolved_speeds(upstream_total_ms);
             let engine_version = sse_observer
@@ -436,39 +448,20 @@ async fn proxy_inference_request(
         let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
         let state_bg = state.clone();
         let key_id = caller.key_id;
+        let relayed_type = content_type.clone();
 
         tokio::spawn(async move {
-            let mut sse_observer = SseUsageObserver::new();
-            loop {
-                tokio::select! {
-                    _ = tx.closed() => {
-                        break;
-                    }
-                    chunk_opt = byte_stream.next() => {
-                        match chunk_opt {
-                            Some(Ok(chunk)) => {
-                                sse_observer.observe_chunk_with_upstream(
-                                    &chunk,
-                                    request_start.elapsed().as_millis() as u64,
-                                    upstream_start.elapsed().as_millis() as u64,
-                                );
-                                if tx.send(Ok(chunk)).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Some(Err(err)) => {
-                                warn!(error = %err, "upstream SSE stream error");
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-            drop(byte_stream);
+            let sse_observer = relay_stream(
+                byte_stream,
+                &relayed_type,
+                upstream_path,
+                &tx,
+                request_start,
+                upstream_start,
+            )
+            .await;
             let client_total_ms = request_start.elapsed().as_millis() as u64;
             let upstream_total_ms = upstream_start.elapsed().as_millis() as u64;
-            sse_observer.finish_with_upstream(client_total_ms, upstream_total_ms);
             let (prompt_tok_per_sec, generation_tok_per_sec) =
                 sse_observer.resolved_speeds(upstream_total_ms);
             let engine_version = sse_observer.system_fingerprint.clone().or(server_hdr);
@@ -595,6 +588,51 @@ where
             }
         },
     ))
+}
+
+/// Passes a streamed reply on to the client. An event stream that breaks off gets an error at its end,
+/// because the client would otherwise take what it has for the whole reply.
+async fn relay_stream(
+    mut upstream: BoxedByteStream,
+    content_type: &str,
+    upstream_path: &str,
+    client: &mpsc::Sender<Result<Bytes, io::Error>>,
+    request_start: Instant,
+    upstream_start: Instant,
+) -> SseUsageObserver {
+    let ms_since = |start: Instant| start.elapsed().as_millis() as u64;
+    let mut observer = SseUsageObserver::new();
+    let ended_by = loop {
+        let chunk = tokio::select! {
+            () = client.closed() => break None,
+            chunk = upstream.next() => chunk,
+        };
+        match chunk {
+            Some(Ok(chunk)) => {
+                observer.observe_chunk_with_upstream(
+                    &chunk,
+                    ms_since(request_start),
+                    ms_since(upstream_start),
+                );
+                if client.send(Ok(chunk)).await.is_err() {
+                    break None;
+                }
+            }
+            Some(Err(err)) => break Some(err.to_string()),
+            None => break Some("the engine closed the connection".to_string()),
+        }
+    };
+    drop(upstream);
+    observer.finish_with_upstream(ms_since(request_start), ms_since(upstream_start));
+    if let Some(reason) = ended_by
+        && !observer.reached_end
+        && content_type.starts_with("text/event-stream")
+    {
+        let message = format!("the reply broke off: {reason}");
+        warn!("{message}");
+        let _ = client.send(Ok(error_event(upstream_path, &message))).await;
+    }
+    observer
 }
 
 async fn dispatch_upstream_request(
@@ -825,6 +863,8 @@ pub struct SseUsageObserver {
     reported_prompt_tok_per_sec: Option<f64>,
     reported_generation_tok_per_sec: Option<f64>,
     pub system_fingerprint: Option<String>,
+    /// Whether the reply came to its end: a finish reason, `[DONE]`, `message_stop` or an error.
+    pub reached_end: bool,
 }
 
 const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
@@ -910,13 +950,15 @@ impl SseUsageObserver {
             return;
         };
         let data_str = rest.trim();
-        if data_str.is_empty() || data_str == "[DONE]" {
-            return;
+        if data_str == "[DONE]" {
+            self.reached_end = true;
         }
 
         let Ok(v) = serde_json::from_str::<Value>(data_str) else {
             return;
         };
+
+        self.reached_end |= Self::event_ends_reply(&v);
 
         if self.ttft_ms.is_none() && Self::event_carries_token_or_tool_delta(&v) {
             self.ttft_ms = Some(client_elapsed_ms.max(1));
@@ -970,6 +1012,15 @@ impl SseUsageObserver {
         if let Some(gtps) = extract_reported_generation_tps(&v) {
             self.reported_generation_tok_per_sec = Some(gtps);
         }
+    }
+
+    fn event_ends_reply(v: &Value) -> bool {
+        let is_text = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        v.get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|all| all.iter().any(|one| is_text(one.get("finish_reason"))))
+            || v.get("type").and_then(Value::as_str) == Some("message_stop")
+            || v.get("error").is_some_and(|error| !error.is_null())
     }
 
     fn event_carries_token_or_tool_delta(v: &Value) -> bool {
@@ -1547,7 +1598,7 @@ mod tests {
         assert_eq!(steady_resp.status(), reqwest::StatusCode::OK);
         let steady_text = steady_resp.text().await.unwrap();
         assert!(steady_text.contains("tok3"));
-        assert!(steady_text.contains("[DONE]"));
+        assert!(steady_text.ends_with("data: [DONE]\n\n"));
 
         // 2. Stalled stream ends once silence exceeds 200ms and releases worker in_flight lease
         let stalled_started = Instant::now();
@@ -1565,6 +1616,7 @@ mod tests {
         let stalled_text = stalled_resp.text().await.unwrap();
         assert!(stalled_text.contains("start"));
         assert!(!stalled_text.contains("[DONE]"));
+        assert!(stalled_text.contains("the reply broke off: upstream response stream stalled"));
         assert!(
             stalled_started.elapsed() < Duration::from_millis(580),
             "expected stalled stream to terminate around 200ms silence threshold"

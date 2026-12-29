@@ -42,7 +42,7 @@ When a standby node reports `engineExited` for the worker it is running, the gat
 - **THEN** the next request SHALL wake the node again instead of being sent to the engine that is gone
 
 ### Requirement: Broken Streams End With an Error
-The gateway SHALL end a streamed reply with an error event, and without `[DONE]`, when the upstream stream fails or when an event stream ends without a finish reason, `[DONE]`, `message_stop` or an error event of its own.
+The gateway SHALL end a streamed reply with an error event in the format of the endpoint, and without `[DONE]`, when the event stream from the engine fails or ends before a finish reason, `[DONE]`, `message_stop` or an error event of its own has arrived. A streamed request that already has its `200 OK` SHALL get such an event too when no worker can be started for it and when the engine refuses it.
 
 #### Scenario: The engine dies in the middle of a reply
 - **WHEN** the connection to the engine closes after some chunks of a streamed `/v1/chat/completions` reply and before its last one
@@ -51,3 +51,7 @@ The gateway SHALL end a streamed reply with an error event, and without `[DONE]`
 #### Scenario: A complete reply stays as it is
 - **WHEN** an upstream event stream ends after `[DONE]`, or after a chunk with a `finish_reason`
 - **THEN** the gateway SHALL pass it on unchanged
+
+#### Scenario: An engine refuses the request that woke it
+- **WHEN** a streamed `/v1/messages` request wakes an engine, and the engine answers with status `400` and a JSON error
+- **THEN** the client SHALL receive an `event: error` with the engine's message instead of the JSON body

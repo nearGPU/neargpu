@@ -370,6 +370,8 @@ OpenAI Chat Completions endpoint supporting both JSON (`"stream": false`) and Se
 - **Non-streaming (`"stream": false`) while scaled to zero:** Holds the HTTP connection until the worker registers, executes the completion, records exact `promptTokens`, `completionTokens`, `cachedTokens`, any engine-reported `promptTokPerSec`/`generationTokPerSec`, and `ttftMs: 0` alongside `totalLatencyMs`, and returns the JSON response.
 - **Concurrent requests during cold start:** Coalesced onto a single `Notify` wake barrier so only one GPU instance is spawned per cold burst.
 
+**Errors in a stream:** A streamed request can fail after its `200 OK`, because the engine does not start, refuses the request, or stops in the middle of the reply. The stream then ends with `data: {"error": {"message": "...", "type": "neargpu_gateway_error"}}` and without `data: [DONE]`.
+
 ```bash
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
@@ -388,7 +390,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ### `POST /v1/messages` & `POST /v1/messages/count_tokens`
 
-Anthropic Messages wire-protocol endpoints proxied through the same scale-to-zero coordinator, cold-start SSE `: keepalive` framing, and sticky KV router (preserving any `anthropic-version` request header).
+Anthropic Messages wire-protocol endpoints proxied through the same scale-to-zero coordinator, cold-start SSE `: keepalive` framing, and sticky KV router (preserving any `anthropic-version` request header). When a streamed request fails after its `200 OK`, the stream ends with `event: error` and `{"type": "error", "error": {"type": "api_error", "message": "..."}}`.
 
 ```bash
 curl http://127.0.0.1:8080/v1/messages \

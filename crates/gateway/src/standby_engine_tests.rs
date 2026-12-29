@@ -5,7 +5,7 @@ use crate::{
     auth_cache::AuthVerifier,
     build_worker_control_router,
     coordinator::ScaleToZeroCoordinator,
-    proxy::{PublicGatewayState, handle_chat_completions},
+    proxy::{PublicGatewayState, handle_anthropic_messages, handle_chat_completions},
 };
 use axum::{
     Json, Router,
@@ -32,6 +32,8 @@ use tokio_tungstenite::{
 
 const PATIENCE: Duration = Duration::from_secs(5);
 const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
+const CHAT: &str = "/v1/chat/completions";
+const MESSAGES: &str = "/v1/messages";
 
 /// A Gateway that serves one model on standby nodes.
 struct TestGateway {
@@ -120,7 +122,8 @@ impl TestGateway {
             Some("cluster-token".to_string()),
         );
         let gateway = Router::new()
-            .route("/v1/chat/completions", post(handle_chat_completions))
+            .route(CHAT, post(handle_chat_completions))
+            .route(MESSAGES, post(handle_anthropic_messages))
             .with_state(PublicGatewayState {
                 auth: Arc::new(AuthVerifier::new(
                     control_plane_url.clone(),
@@ -180,10 +183,14 @@ impl TestGateway {
         nodes.into_iter().map(|n| (n.node_id, n.busy)).collect()
     }
 
-    /// Sends one chat request and returns its status and the whole reply, once it is complete.
     fn ask(&self, stream: bool) -> JoinHandle<(u16, String)> {
+        self.ask_at(CHAT, stream)
+    }
+
+    /// Sends one request and returns its status and the whole reply, once it has ended.
+    fn ask_at(&self, path: &str, stream: bool) -> JoinHandle<(u16, String)> {
         let request = reqwest::Client::new()
-            .post(format!("http://{}/v1/chat/completions", self.address))
+            .post(format!("http://{}{path}", self.address))
             .bearer_auth("ngpu_sk_test")
             .json(&json!({
                 "model": "model-1",
@@ -282,11 +289,11 @@ impl Node {
         }
     }
 
-    async fn begin_reply(&mut self, stream_id: &str, content_type: &str, text: &str) {
+    async fn begin_reply(&mut self, stream_id: &str, status: u16, media_type: &str, text: &str) {
         self.send(NodeToGatewayFrame::HttpResponseHead {
             stream_id: stream_id.to_string(),
-            status: 200,
-            content_type: content_type.to_string(),
+            status,
+            content_type: media_type.to_string(),
             server: None,
         })
         .await;
@@ -300,7 +307,12 @@ impl Node {
     /// Answers the next request with a complete reply that is not streamed.
     async fn answer_request(&mut self) {
         let stream_id = self.expect_request().await;
-        self.begin_reply(&stream_id, "application/json", "{}").await;
+        self.begin_reply(&stream_id, 200, "application/json", "{}")
+            .await;
+        self.end_reply(stream_id).await;
+    }
+
+    async fn end_reply(&mut self, stream_id: String) {
         self.send(NodeToGatewayFrame::HttpResponseEnd {
             stream_id,
             error: None,
@@ -564,4 +576,126 @@ async fn a_node_that_connects_anew_is_not_stopped_on_behalf_of_its_old_connectio
 
     let _reply = gateway.ask(false);
     let _spawn = new_connection.expect_spawn().await;
+}
+
+/// The start and the end of a streamed reply on each endpoint, and the error that belongs there.
+const STREAMS: [(&str, &str, &str, &str); 2] = [
+    (
+        CHAT,
+        "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"error\":{\"message\":\"REASON\",\"type\":\"neargpu_gateway_error\"}}\n\n",
+    ),
+    (
+        MESSAGES,
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\"}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        "event: error\ndata: \
+         {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"REASON\"}}\n\n",
+    ),
+];
+
+#[tokio::test]
+async fn a_streamed_reply_ends_with_an_error_when_it_breaks_off() {
+    let gateway = TestGateway::start("node://mac-0").await;
+    let mut mac_0 = gateway.join("mac-0").await;
+
+    for (path, start, end, error) in STREAMS {
+        // The first reply wakes the engine and is cut short without an error
+        let reply = gateway.ask_at(path, true);
+        let spawn = mac_0.expect_spawn().await;
+        mac_0.engine_ready(&spawn).await;
+        let stream_id = mac_0.expect_request().await;
+        mac_0
+            .begin_reply(&stream_id, 200, "text/event-stream", start)
+            .await;
+        mac_0.end_reply(stream_id).await;
+        let (_, text) = finished(reply).await;
+        let closed = error.replace(
+            "REASON",
+            "the reply broke off: the engine closed the connection",
+        );
+        assert!(text.ends_with(&format!("{start}\n\n{closed}")), "{text}");
+
+        // A complete one is passed on as it is
+        let reply = gateway.ask_at(path, true);
+        let stream_id = mac_0.expect_request().await;
+        let complete = format!("{start}{end}");
+        mac_0
+            .begin_reply(&stream_id, 200, "text/event-stream", &complete)
+            .await;
+        mac_0.end_reply(stream_id).await;
+        assert_eq!(finished(reply).await, (200, complete));
+
+        // The engine crashes
+        let reply = gateway.ask_at(path, true);
+        let stream_id = mac_0.expect_request().await;
+        mac_0
+            .begin_reply(&stream_id, 200, "text/event-stream", start)
+            .await;
+        mac_0.engine_exited(&spawn).await;
+        mac_0.expect_stop().await;
+        let crashed = error.replace(
+            "REASON",
+            &format!("the reply broke off: standby node 'mac-0' failed: {KILLED}"),
+        );
+        assert_eq!(
+            finished(reply).await,
+            (200, format!("{start}\n\n{crashed}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_request_gets_the_reason_when_it_wakes_an_engine_that_refuses_it() {
+    let gateway = TestGateway::start("node://mac-0").await;
+    let mut mac_0 = gateway.join("mac-0").await;
+
+    for (body, reason) in [
+        (r#"{"error":{"message":"too long"}}"#, "too long"),
+        (r#"{"error":"too long"}"#, "too long"),
+        ("sorry", "the engine answered with 400 Bad Request"),
+    ] {
+        for (path, _, _, error) in STREAMS {
+            let reply = gateway.ask_at(path, true);
+            let spawn = mac_0.expect_spawn().await;
+            mac_0.engine_ready(&spawn).await;
+            let stream_id = mac_0.expect_request().await;
+            mac_0
+                .begin_reply(&stream_id, 400, "application/json", body)
+                .await;
+            mac_0.end_reply(stream_id).await;
+            let (_, text) = finished(reply).await;
+            assert!(text.ends_with(&error.replace("REASON", reason)), "{text}");
+            assert!(!text.contains(body), "{text}");
+
+            // An engine that is awake answers for itself
+            let reply = gateway.ask_at(path, true);
+            let stream_id = mac_0.expect_request().await;
+            mac_0
+                .begin_reply(&stream_id, 400, "application/json", body)
+                .await;
+            mac_0.end_reply(stream_id).await;
+            assert_eq!(finished(reply).await, (400, body.to_string()));
+
+            mac_0.engine_exited(&spawn).await;
+            mac_0.expect_stop().await;
+            gateway.until_free("mac-0").await;
+        }
+    }
+
+    // The engine does not start at all
+    for (path, _, _, error) in STREAMS {
+        let reply = gateway.ask_at(path, true);
+        let spawn = mac_0.expect_spawn().await;
+        mac_0.engine_failed(&spawn, "out of memory").await;
+        mac_0.expect_stop().await;
+        let (_, text) = finished(reply).await;
+        let (before, after) = error.split_once("REASON").unwrap();
+        assert!(text.contains(before) && text.ends_with(after), "{text}");
+        assert!(
+            text.contains("failed booting engine: out of memory"),
+            "{text}"
+        );
+    }
 }
