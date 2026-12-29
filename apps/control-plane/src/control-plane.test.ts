@@ -255,8 +255,14 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         body: JSON.stringify({
           apiKeyId: "other-key-id",
           modelId: "qwen3-coder-30b",
+          providerId: "mac-studio",
+          engine: "splash",
+          engineVersion: "splash/0.4.2",
           promptTokens: 1024,
           completionTokens: 256,
+          cachedTokens: 768,
+          promptTokPerSec: 1840.5,
+          generationTokPerSec: 74.2,
           ttftMs: 92,
           coldStartMs: 0,
           totalLatencyMs: 640,
@@ -290,11 +296,43 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       );
       expect(filteredByModelRes.status).toBe(200);
       const filteredByModel = (await filteredByModelRes.json()) as {
-        usage: Array<{ modelId: string; ttftMs: number }>;
+        usage: Array<{
+          modelId: string;
+          providerId: string | null;
+          engine: string | null;
+          engineVersion: string | null;
+          cachedTokens: number;
+          promptTokPerSec: number;
+          generationTokPerSec: number;
+          ttftMs: number;
+        }>;
       };
       expect(filteredByModel.usage.length).toBe(1);
       expect(filteredByModel.usage[0]?.modelId).toBe("qwen3-coder-30b");
+      expect(filteredByModel.usage[0]?.providerId).toBe("mac-studio");
+      expect(filteredByModel.usage[0]?.engine).toBe("splash");
+      expect(filteredByModel.usage[0]?.engineVersion).toBe("splash/0.4.2");
+      expect(filteredByModel.usage[0]?.cachedTokens).toBe(768);
+      expect(filteredByModel.usage[0]?.promptTokPerSec).toBe(1840.5);
+      expect(filteredByModel.usage[0]?.generationTokPerSec).toBe(74.2);
       expect(filteredByModel.usage[0]?.ttftMs).toBe(92);
+
+      const filteredByEngineAndProvRes = await app.request(
+        "http://localhost:3001/api/v1/usage?engine=splash&providerId=mac-studio",
+      );
+      expect(filteredByEngineAndProvRes.status).toBe(200);
+      const filteredByEngineAndProv = (await filteredByEngineAndProvRes.json()) as {
+        usage: Array<{ modelId: string; engine: string | null; providerId: string | null }>;
+      };
+      expect(filteredByEngineAndProv.usage).toHaveLength(1);
+      expect(filteredByEngineAndProv.usage[0]?.modelId).toBe("qwen3-coder-30b");
+
+      const emptyEngineFilterRes = await app.request(
+        "http://localhost:3001/api/v1/usage?engine=mlx",
+      );
+      expect(emptyEngineFilterRes.status).toBe(200);
+      const emptyEngineFilter = (await emptyEngineFilterRes.json()) as { usage: unknown[] };
+      expect(emptyEngineFilter.usage).toHaveLength(0);
 
       const badLimitRes = await app.request("http://localhost:3001/api/v1/usage?limit=0");
       expect(badLimitRes.status).toBe(400);
@@ -1247,10 +1285,17 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       );
       const pairs = new Set(cols.rows.map((r) => `${r.table_name}.${r.column_name}`));
       expect(pairs.has("usage_events.ttft_ms")).toBe(true);
+      expect(pairs.has("usage_events.provider_id")).toBe(true);
+      expect(pairs.has("usage_events.engine")).toBe(true);
+      expect(pairs.has("usage_events.engine_version")).toBe(true);
+      expect(pairs.has("usage_events.cached_tokens")).toBe(true);
+      expect(pairs.has("usage_events.prompt_tok_per_sec")).toBe(true);
+      expect(pairs.has("usage_events.generation_tok_per_sec")).toBe(true);
       expect(pairs.has("deployments.fallback_provider_ids")).toBe(true);
       expect(pairs.has("deployments.max_concurrent_per_worker")).toBe(true);
       expect(pairs.has("deployments.lora_adapters")).toBe(true);
       expect(pairs.has("worker_leases.worker_id")).toBe(true);
+      expect(pairs.has("worker_leases.engine")).toBe(true);
       expect(pairs.has("lora_adapters.default_scale")).toBe(true);
       expect(pairs.has("adaptation_jobs.target_quant")).toBe(true);
     } finally {

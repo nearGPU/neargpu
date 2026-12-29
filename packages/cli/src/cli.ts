@@ -132,7 +132,7 @@ function usageText(): string {
     "  ngpu keys revoke <keyId> [--json]",
     "  ngpu node join [--gateway-url <url>] [--cluster-token <token>] [--node-id <id>] [--vram-mb <mb>] [--peer-addr <ip>] [--rdma-device <iface>] [--once]",
     "  ngpu fleet [--json]",
-    "  ngpu usage [--model <modelId>] [--key-id <apiKeyId>] [--limit <n>] [--json]",
+    "  ngpu usage [--model <modelId>] [--provider <providerId>] [--engine <kind>] [--key-id <apiKeyId>] [--limit <n>] [--json]",
     "",
     "Global options:",
     "  --control-plane-url <url>   Control Plane base URL (default: http://127.0.0.1:3001)",
@@ -1740,9 +1740,13 @@ export async function runNgpuCli(
     if (cmd === "usage") {
       const params = new URLSearchParams();
       const modelFilter = asString(opts.model) ?? asString(opts["model-id"]);
+      const providerFilter = asString(opts.provider) ?? asString(opts["provider-id"]);
+      const engineFilter = asString(opts.engine);
       const keyFilter = asString(opts["key-id"]);
       const limit = asInt(opts.limit, "limit");
       if (modelFilter) params.set("modelId", modelFilter);
+      if (providerFilter) params.set("providerId", providerFilter);
+      if (engineFilter) params.set("engine", engineFilter);
       if (keyFilter) params.set("apiKeyId", keyFilter);
       if (limit !== undefined) params.set("limit", String(limit));
 
@@ -1756,17 +1760,48 @@ export async function runNgpuCli(
 
       let promptTokens = 0;
       let completionTokens = 0;
+      let cachedTokens = 0;
       let ttftSum = 0;
+      let warmTtftSum = 0;
       let ttftCount = 0;
+      let promptTpsSum = 0;
+      let promptTpsCount = 0;
+      let genTpsSum = 0;
+      let genTpsCount = 0;
+      const enginesSet = new Set<string>();
+
       for (const row of usage) {
         promptTokens += Number(row.promptTokens ?? 0);
         completionTokens += Number(row.completionTokens ?? 0);
-        if (typeof row.ttftMs === "number" && row.ttftMs >= 0) {
+        cachedTokens += Number(row.cachedTokens ?? 0);
+        if (typeof row.engine === "string" && row.engine.length > 0) {
+          enginesSet.add(row.engine);
+        }
+        if (typeof row.ttftMs === "number" && row.ttftMs > 0) {
           ttftSum += row.ttftMs;
+          const cold =
+            typeof row.coldStartMs === "number" && row.coldStartMs > 0 ? row.coldStartMs : 0;
+          warmTtftSum += Math.max(1, row.ttftMs - cold);
           ttftCount += 1;
         }
+        if (typeof row.promptTokPerSec === "number" && row.promptTokPerSec > 0) {
+          promptTpsSum += row.promptTokPerSec;
+          promptTpsCount += 1;
+        }
+        if (typeof row.generationTokPerSec === "number" && row.generationTokPerSec > 0) {
+          genTpsSum += row.generationTokPerSec;
+          genTpsCount += 1;
+        }
       }
+      const cacheHitPct =
+        promptTokens > 0 ? Number(((cachedTokens / promptTokens) * 100).toFixed(1)) : 0;
       const avgTtftMs = ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null;
+      const avgWarmTtftMs = ttftCount > 0 ? Math.round(warmTtftSum / ttftCount) : null;
+      const avgPromptTokPerSec =
+        promptTpsCount > 0 ? Number((promptTpsSum / promptTpsCount).toFixed(1)) : null;
+      const avgGenerationTokPerSec =
+        genTpsCount > 0 ? Number((genTpsSum / genTpsCount).toFixed(1)) : null;
+      const engines = Array.from(enginesSet);
 
       if (emitJson) {
         deps.stdout(
@@ -1775,7 +1810,13 @@ export async function runNgpuCli(
               events: usage.length,
               promptTokens,
               completionTokens,
+              cachedTokens,
+              cacheHitPct,
               avgTtftMs,
+              avgWarmTtftMs,
+              avgPromptTokPerSec,
+              avgGenerationTokPerSec,
+              engines,
               usage,
             },
             null,
@@ -1783,9 +1824,18 @@ export async function runNgpuCli(
           ),
         );
       } else {
-        deps.stdout(
-          `Events: ${usage.length} | Prompt tokens: ${promptTokens} | Completion tokens: ${completionTokens} | Avg TTFT: ${avgTtftMs !== null ? `${avgTtftMs}ms` : "n/a"}`,
-        );
+        const parts = [
+          `Events: ${usage.length}`,
+          `Prompt tokens: ${promptTokens} (cached: ${cachedTokens}, ${cacheHitPct}%)`,
+          `Completion tokens: ${completionTokens}`,
+          `Avg TTFT: ${avgTtftMs !== null ? `${avgTtftMs}ms` : "n/a"}`,
+          `Prompt: ${avgPromptTokPerSec !== null ? `${avgPromptTokPerSec} tok/s` : "n/a"}`,
+          `Gen: ${avgGenerationTokPerSec !== null ? `${avgGenerationTokPerSec} tok/s` : "n/a"}`,
+        ];
+        if (engines.length > 0) {
+          parts.push(`Engines: ${engines.join(",")}`);
+        }
+        deps.stdout(parts.join(" | "));
       }
       return 0;
     }

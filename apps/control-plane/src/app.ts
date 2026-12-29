@@ -1,5 +1,6 @@
 import {
   type AppDatabase,
+  type EngineKind,
   type ModelEngineConfig,
   adaptationJobs,
   and,
@@ -792,11 +793,15 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     const querySchema = z.object({
       apiKeyId: z.string().min(1).optional(),
       modelId: z.string().min(1).optional(),
+      providerId: z.string().min(1).optional(),
+      engine: z.string().min(1).optional(),
       limit: z.coerce.number().int().min(1).max(1000).default(50),
     });
     const parsed = querySchema.safeParse({
       apiKeyId: c.req.query("apiKeyId") || undefined,
       modelId: c.req.query("modelId") || undefined,
+      providerId: c.req.query("providerId") || undefined,
+      engine: c.req.query("engine") || undefined,
       limit: c.req.query("limit") || undefined,
     });
     if (!parsed.success) {
@@ -809,6 +814,12 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     }
     if (parsed.data.modelId) {
       conditions.push(eq(usageEvents.modelId, parsed.data.modelId));
+    }
+    if (parsed.data.providerId) {
+      conditions.push(eq(usageEvents.providerId, parsed.data.providerId));
+    }
+    if (parsed.data.engine) {
+      conditions.push(eq(usageEvents.engine, parsed.data.engine as EngineKind));
     }
 
     const baseQuery = db.select().from(usageEvents);
@@ -1073,6 +1084,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       providerId: z.string().min(1),
       providerInstanceId: z.string().min(1),
       inferenceBaseUrl: z.string().min(1),
+      engine: z.enum(["llama-server", "mistral-rs", "mlx", "splash"]).optional(),
       idleTimeoutSec: z.number().int().positive().default(600),
     });
     const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
@@ -1090,6 +1102,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         providerId: parsed.data.providerId,
         providerInstanceId: parsed.data.providerInstanceId,
         inferenceBaseUrl: parsed.data.inferenceBaseUrl,
+        engine: parsed.data.engine ?? null,
         idleTimeoutSec: parsed.data.idleTimeoutSec,
         updatedAt: now,
       })
@@ -1101,6 +1114,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
           providerId: parsed.data.providerId,
           providerInstanceId: parsed.data.providerInstanceId,
           inferenceBaseUrl: parsed.data.inferenceBaseUrl,
+          engine: parsed.data.engine ?? null,
           idleTimeoutSec: parsed.data.idleTimeoutSec,
           updatedAt: now,
         },
@@ -1126,9 +1140,15 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       apiKeyId?: string;
       deploymentId?: string;
       modelId: string;
+      providerId?: string | null;
       workerId?: string;
+      engine?: EngineKind | null;
+      engineVersion?: string | null;
       promptTokens?: number;
       completionTokens?: number;
+      cachedTokens?: number;
+      promptTokPerSec?: number;
+      generationTokPerSec?: number;
       ttftMs?: number;
       coldStartMs?: number;
       totalLatencyMs?: number;
@@ -1140,9 +1160,15 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       apiKeyId: payload.apiKeyId ?? null,
       deploymentId: payload.deploymentId ?? null,
       modelId: payload.modelId,
+      providerId: payload.providerId ?? null,
       workerId: payload.workerId ?? null,
+      engine: payload.engine ?? null,
+      engineVersion: payload.engineVersion ?? null,
       promptTokens: payload.promptTokens ?? 0,
       completionTokens: payload.completionTokens ?? 0,
+      cachedTokens: payload.cachedTokens ?? 0,
+      promptTokPerSec: payload.promptTokPerSec ?? 0,
+      generationTokPerSec: payload.generationTokPerSec ?? 0,
       ttftMs: payload.ttftMs ?? 0,
       coldStartMs: payload.coldStartMs ?? 0,
       totalLatencyMs: payload.totalLatencyMs ?? 0,

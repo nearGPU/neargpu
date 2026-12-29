@@ -2,7 +2,7 @@
 
 ## 1. Control Plane Usage Schema, Query Filters & Operator CLI Throughput Summary
 
-- [ ] 1.1 Add idempotent `provider_id`, `engine`, `engine_version`, `cached_tokens`, `prompt_tok_per_sec`, and `generation_tok_per_sec` columns to `usage_events` in `packages/db/src/{schema,migrate}.ts`, accept them on `POST /internal/usage` and add `?engine=` and `?providerId=` filters on `GET /api/v1/usage` in `apps/control-plane/src/app.ts`, update `ngpu usage` (`--engine`, `--provider`, cached tokens, cache hit ratio, streaming-only TTFT average, and prompt/generation `tok/s`) in `packages/cli/src/cli.ts`, add tests in `apps/control-plane/src/control-plane.test.ts` and `packages/cli/src/cli.test.ts`, and document the updated endpoints and CLI flags in `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 1.1 Add idempotent `provider_id`, `engine`, `engine_version`, `cached_tokens`, `prompt_tok_per_sec`, and `generation_tok_per_sec` columns to `usage_events` in `packages/db/src/{schema,migrate}.ts`, accept them on `POST /internal/usage` and add `?engine=` and `?providerId=` filters on `GET /api/v1/usage` in `apps/control-plane/src/app.ts`, update `ngpu usage` (`--engine`, `--provider`, cached tokens, cache hit ratio, streaming-only TTFT average, and prompt/generation `tok/s`) in `packages/cli/src/cli.ts`, add tests in `apps/control-plane/src/control-plane.test.ts` and `packages/cli/src/cli.test.ts`, and document the updated endpoints and CLI flags in `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 2. Gateway & Tunnel Engine, Cached-Token & Throughput Attribution
 

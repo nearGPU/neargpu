@@ -192,19 +192,28 @@ CREATE TABLE IF NOT EXISTS "worker_leases" (
   "provider_id" text NOT NULL,
   "provider_instance_id" text NOT NULL,
   "inference_base_url" text NOT NULL,
+  "engine" text,
   "idle_timeout_sec" integer NOT NULL DEFAULT 600,
   "created_at" timestamp NOT NULL DEFAULT now(),
   "updated_at" timestamp NOT NULL DEFAULT now()
 );
+
+ALTER TABLE "worker_leases" ADD COLUMN IF NOT EXISTS "engine" text;
 
 CREATE TABLE IF NOT EXISTS "usage_events" (
   "id" text PRIMARY KEY NOT NULL,
   "api_key_id" text,
   "deployment_id" text REFERENCES "deployments"("id") ON DELETE SET NULL,
   "model_id" text NOT NULL,
+  "provider_id" text,
   "worker_id" text,
+  "engine" text,
+  "engine_version" text,
   "prompt_tokens" integer NOT NULL DEFAULT 0,
   "completion_tokens" integer NOT NULL DEFAULT 0,
+  "cached_tokens" integer NOT NULL DEFAULT 0,
+  "prompt_tok_per_sec" double precision NOT NULL DEFAULT 0,
+  "generation_tok_per_sec" double precision NOT NULL DEFAULT 0,
   "ttft_ms" integer NOT NULL DEFAULT 0,
   "cold_start_ms" integer NOT NULL DEFAULT 0,
   "total_latency_ms" integer NOT NULL DEFAULT 0,
@@ -212,6 +221,12 @@ CREATE TABLE IF NOT EXISTS "usage_events" (
 );
 
 ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "ttft_ms" integer NOT NULL DEFAULT 0;
+ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "provider_id" text;
+ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "engine" text;
+ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "engine_version" text;
+ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "cached_tokens" integer NOT NULL DEFAULT 0;
+ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "prompt_tok_per_sec" double precision NOT NULL DEFAULT 0;
+ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "generation_tok_per_sec" double precision NOT NULL DEFAULT 0;
 `;
 
 export async function bootstrapSchema(db: AppDatabase, pglite: PGlite | null = null) {

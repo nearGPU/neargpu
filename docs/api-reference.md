@@ -292,16 +292,18 @@ Tracks ephemeral `imatrix-quantize` (`llama-imatrix` + `llama-quantize`) and `fi
 
 ### `GET /api/v1/usage`
 
-Returns inference telemetry events ordered newest-first (`promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, `totalLatencyMs`, `apiKeyId`, `workerId`, `deploymentId`, `modelId`).
+Returns inference telemetry events ordered newest-first (`promptTokens`, `completionTokens`, `cachedTokens`, `promptTokPerSec`, `generationTokPerSec`, `engine`, `engineVersion`, `providerId`, `ttftMs`, `coldStartMs`, `totalLatencyMs`, `apiKeyId`, `workerId`, `deploymentId`, `modelId`).
 
 **Optional Query Parameters:**
 
 - `apiKeyId`: Filter events attributed to a specific `ngpu_sk_` key UUID (used by `@neargpu/bench` for per-run scorecard attribution).
 - `modelId`: Filter events targeting a specific model ID.
+- `providerId`: Filter events served by a specific compute provider ID.
+- `engine`: Filter events served by a specific engine (`llama-server`, `splash`, `mlx`, or `mistral-rs`).
 - `limit`: Integer between `1` and `1000` (default `50`).
 
 ```bash
-curl "http://127.0.0.1:3001/api/v1/usage?apiKeyId=b15d907a-1a42-4c0c-9a91-82b5a2fd8a10&limit=100"
+curl "http://127.0.0.1:3001/api/v1/usage?apiKeyId=b15d907a-1a42-4c0c-9a91-82b5a2fd8a10&engine=splash&limit=100"
 ```
 
 ---
@@ -315,9 +317,9 @@ Used exclusively by the Rust Gateway:
 | `POST /internal/verify-key`          | Verifies `{ "token": "ngpu_sk_..." }` (or a Better Auth session Bearer token) and returns `{ valid, keyId, userId, allowedModels, providerId }`. Cached in the Gateway for 60 seconds.                                                |
 | `GET /internal/deployments/:modelId` | Resolves `{ deployment, model, provider, fallbackProviders, loraAdapters }` for `:modelId` (with optional `?providerId=<id>` filtering across dedicated deployments or hybrid fallback providers, returning `404` when unconfigured). |
 | `GET /internal/leases`               | Lists persisted active `worker_leases` rows enriched with decrypted `provider` records so a restarting Gateway can re-adopt or terminate orphaned cloud workers.                                                                      |
-| `POST /internal/leases`              | Upserts an active worker lease (`workerId`, `deploymentId`, `modelId`, `providerId`, `providerInstanceId`, `inferenceBaseUrl`, `idleTimeoutSec`).                                                                                     |
+| `POST /internal/leases`              | Upserts an active worker lease (`workerId`, `deploymentId`, `modelId`, `providerId`, `providerInstanceId`, `inferenceBaseUrl`, optional `engine`, `idleTimeoutSec`).                                                                  |
 | `DELETE /internal/leases/:workerId`  | Deletes a persisted worker lease once terminated.                                                                                                                                                                                     |
-| `POST /internal/usage`               | Records per-request `promptTokens`, `completionTokens`, `ttftMs`, `coldStartMs`, and `totalLatencyMs`.                                                                                                                                |
+| `POST /internal/usage`               | Records per-request `promptTokens`, `completionTokens`, `cachedTokens`, `promptTokPerSec`, `generationTokPerSec`, `engine`, `engineVersion`, `providerId`, `ttftMs` (`0` for non-streaming), `coldStartMs`, and `totalLatencyMs`.     |
 
 ---
 
@@ -442,6 +444,7 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 - **`ngpu models update <modelId>`**: Updates an existing catalog model in place (`PATCH /api/v1/models/:id`), accepting any subset of `--name`, `--hf-repo`, `--file` + `--s3-uri`, `--engine`, `--format`, `--vram-mb`, `--context-length`, `--cache-reuse-tokens`, `--spec-type ...` (or `--clear-spec` to remove speculative decoding), and repeatable `--extra-arg <arg>` (or `--clear-extra-args` to clear extra engine arguments). Changes take effect on the next worker wake.
 - **`ngpu models delete <modelId>`**: Deletes a model (`DELETE /api/v1/models/:id`), cascading its deployments while preserving historical `usage_events`.
 - **`ngpu deployments delete <deploymentId>`**: Deletes a deployment (`DELETE /api/v1/deployments/:id`) while preserving historical `usage_events`.
+- **`ngpu usage`**: Queries `GET /api/v1/usage` with optional `--model <modelId>`, `--provider <providerId>`, `--engine <llama-server|mistral-rs|mlx|splash>`, `--key-id <apiKeyId>`, `--limit <n>`, and `--json`, summarizing prompt/completion/cached tokens, cache hit percentage, streaming-only average TTFT, average prompt and generation `tok/s`, and observed engines.
 
 ---
 

@@ -533,7 +533,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
       expect(fleetJson.workers.length).toBe(1);
       expect(fleetJson.standbyNodes.length).toBe(1);
 
-      // Seed usage event & inspect via `ngpu usage`
+      // Seed usage events (streaming + non-streaming with ttftMs=0) & inspect via `ngpu usage`
       await fetchImpl("http://cp.local/internal/usage", {
         method: "POST",
         headers: {
@@ -542,26 +542,89 @@ describe("@neargpu/cli (`ngpu`)", () => {
         },
         body: JSON.stringify({
           modelId: "qwen-cli",
-          promptTokens: 420,
-          completionTokens: 85,
+          providerId: "mac-studio",
+          engine: "splash",
+          engineVersion: "splash/0.4.2",
+          promptTokens: 400,
+          completionTokens: 80,
+          cachedTokens: 300,
+          promptTokPerSec: 1600,
+          generationTokPerSec: 72.5,
           ttftMs: 140,
           totalLatencyMs: 650,
           coldStartMs: 0,
         }),
       });
+      await fetchImpl("http://cp.local/internal/usage", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-internal-secret": internalSecret,
+        },
+        body: JSON.stringify({
+          modelId: "qwen-cli",
+          providerId: "mac-studio",
+          engine: "splash",
+          promptTokens: 100,
+          completionTokens: 20,
+          cachedTokens: 0,
+          promptTokPerSec: 800,
+          generationTokPerSec: 67.5,
+          ttftMs: 0,
+          totalLatencyMs: 410,
+          coldStartMs: 0,
+        }),
+      });
 
-      const usageRes = await run(["usage", "--model", "qwen-cli", "--json"]);
+      const usageRes = await run([
+        "usage",
+        "--model",
+        "qwen-cli",
+        "--engine",
+        "splash",
+        "--provider",
+        "mac-studio",
+        "--json",
+      ]);
       expect(usageRes.code).toBe(0);
       const usageJson = JSON.parse(usageRes.out[0]!) as {
         events: number;
         promptTokens: number;
         completionTokens: number;
+        cachedTokens: number;
+        cacheHitPct: number;
         avgTtftMs: number;
+        avgWarmTtftMs: number;
+        avgPromptTokPerSec: number;
+        avgGenerationTokPerSec: number;
+        engines: string[];
       };
-      expect(usageJson.events).toBe(1);
-      expect(usageJson.promptTokens).toBe(420);
-      expect(usageJson.completionTokens).toBe(85);
+      expect(usageJson.events).toBe(2);
+      expect(usageJson.promptTokens).toBe(500);
+      expect(usageJson.completionTokens).toBe(100);
+      expect(usageJson.cachedTokens).toBe(300);
+      expect(usageJson.cacheHitPct).toBe(60);
+      // Non-streaming row with ttftMs=0 is excluded from streaming TTFT average
       expect(usageJson.avgTtftMs).toBe(140);
+      expect(usageJson.avgWarmTtftMs).toBe(140);
+      expect(usageJson.avgPromptTokPerSec).toBe(1200);
+      expect(usageJson.avgGenerationTokPerSec).toBe(70);
+      expect(usageJson.engines).toEqual(["splash"]);
+
+      const usageHuman = await run([
+        "usage",
+        "--model",
+        "qwen-cli",
+        "--engine",
+        "splash",
+        "--provider",
+        "mac-studio",
+      ]);
+      expect(usageHuman.code).toBe(0);
+      expect(usageHuman.out[0]).toContain("cached: 300, 60%");
+      expect(usageHuman.out[0]).toContain("Prompt: 1200 tok/s");
+      expect(usageHuman.out[0]).toContain("Gen: 70 tok/s");
+      expect(usageHuman.out[0]).toContain("Engines: splash");
     } finally {
       await close();
       await rm(tmp, { recursive: true, force: true });
