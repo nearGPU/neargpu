@@ -654,6 +654,7 @@ mod tests {
                                         stream_id: stream_id.clone(),
                                         status: 200,
                                         content_type: "text/event-stream".to_string(),
+                                        server: None,
                                     })
                                     .unwrap();
                                 ws_sink.send(Message::Text(head.into())).await.unwrap();
@@ -1084,6 +1085,7 @@ mod tests {
                                     stream_id: stream_id.clone(),
                                     status: 200,
                                     content_type: "application/json".to_string(),
+                                    server: None,
                                 })
                                 .unwrap();
                             let chunk =
@@ -1232,6 +1234,7 @@ mod tests {
                 provider_id: "runpod-reconcile".to_string(),
                 provider_instance_id: "pod_healthy_1".to_string(),
                 inference_base_url: format!("http://{live_wrk_addr}"),
+                engine: None,
                 idle_timeout_sec: 300,
                 provider: Some(runpod_record.clone()),
             },
@@ -1242,6 +1245,7 @@ mod tests {
                 provider_id: "runpod-reconcile".to_string(),
                 provider_instance_id: "pod_orphan_77".to_string(),
                 inference_base_url: format!("http://127.0.0.1:{dead_port}"),
+                engine: None,
                 idle_timeout_sec: 300,
                 provider: Some(runpod_record.clone()),
             },
@@ -1252,6 +1256,7 @@ mod tests {
                 provider_id: "runpod-reconcile".to_string(),
                 provider_instance_id: "pod_tunnel_88".to_string(),
                 inference_base_url: "tunnel://wrk-stale-tunnel-3".to_string(),
+                engine: None,
                 idle_timeout_sec: 300,
                 provider: Some(runpod_record.clone()),
             },
@@ -1707,6 +1712,7 @@ mod tests {
                                         stream_id: stream_id.clone(),
                                         status: 200,
                                         content_type: "application/json".to_string(),
+                                        server: None,
                                     })
                                     .unwrap();
                                 let body_bytes = serde_json::to_vec(&json!({
@@ -2244,6 +2250,7 @@ mod tests {
                                         stream_id: stream_id.clone(),
                                         status: 200,
                                         content_type: "application/json".to_string(),
+                                        server: None,
                                     })
                                     .unwrap();
                                 let reply_text = format!("GANG_{current_transport}_{node_id}_OK");
@@ -2759,6 +2766,7 @@ mod tests {
                             stream_id: stream_id.clone(),
                             status: 200,
                             content_type: "text/event-stream".to_string(),
+                            server: None,
                         })
                         .unwrap();
                         let chunk = serde_json::to_string(&NodeToGatewayFrame::HttpResponseChunk {
@@ -2959,6 +2967,7 @@ mod tests {
                                                     stream_id: stream_id.clone(),
                                                     status: 200,
                                                     content_type: "application/json".to_string(),
+                                                    server: None,
                                                 },
                                             )
                                             .unwrap();

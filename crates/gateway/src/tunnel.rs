@@ -85,7 +85,7 @@ impl futures_util::Stream for CancellableTunnelBodyStream {
 }
 
 struct PendingHttpStream {
-    head_tx: Option<oneshot::Sender<(u16, String)>>,
+    head_tx: Option<oneshot::Sender<(u16, String, Option<String>)>>,
     body_tx: mpsc::Sender<Result<Bytes, io::Error>>,
 }
 
@@ -130,11 +130,12 @@ impl TunnelSession {
                 stream_id,
                 status,
                 content_type,
+                server,
             } => {
                 if let Some(mut entry) = self.pending_streams.get_mut(&stream_id)
                     && let Some(head_tx) = entry.head_tx.take()
                 {
-                    let _ = head_tx.send((status, content_type));
+                    let _ = head_tx.send((status, content_type, server));
                 }
             }
             NodeToGatewayFrame::HttpResponseChunk {
@@ -163,7 +164,7 @@ impl TunnelSession {
                     && let Some(err_msg) = error
                 {
                     if let Some(head_tx) = stream.head_tx {
-                        let _ = head_tx.send((502, "application/json".to_string()));
+                        let _ = head_tx.send((502, "application/json".to_string(), None));
                     }
                     let _ = stream.body_tx.send(Err(io::Error::other(err_msg))).await;
                 }
@@ -752,7 +753,7 @@ impl TunnelRegistry {
         path: &str,
         headers: Vec<(String, String)>,
         body: Bytes,
-    ) -> Result<(u16, String, CancellableTunnelBodyStream)> {
+    ) -> Result<(u16, String, Option<String>, CancellableTunnelBodyStream)> {
         let session = self
             .worker_sessions
             .get(worker_id)
@@ -788,7 +789,7 @@ impl TunnelRegistry {
         }
 
         let header_timeout = self.upstream_header_timeout();
-        let (status, content_type) = tokio::time::timeout(header_timeout, head_rx)
+        let (status, content_type, server) = tokio::time::timeout(header_timeout, head_rx)
             .await
             .map_err(|_| {
                 anyhow!(
@@ -801,6 +802,7 @@ impl TunnelRegistry {
         Ok((
             status,
             content_type,
+            server,
             CancellableTunnelBodyStream {
                 inner: ReceiverStream::new(body_rx),
                 _guard: drop_guard,

@@ -11,6 +11,7 @@ use axum::{
 };
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
+use neargpu_protocol::EngineKind;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -304,6 +305,7 @@ async fn proxy_inference_request(
 
             let cold_start_ms = lease.cold_start_ms;
             let mut sse_observer = SseUsageObserver::new();
+            let upstream_start = Instant::now();
             let dispatch_res = tokio::select! {
                 _ = tx.closed() => {
                     drop(lease);
@@ -317,8 +319,10 @@ async fn proxy_inference_request(
                     upstream_body,
                 ) => res,
             };
+            let mut upstream_server_hdr: Option<String> = None;
             match dispatch_res {
-                Ok((_status, _ct, mut byte_stream)) => {
+                Ok((_status, _ct, server_hdr, mut byte_stream)) => {
+                    upstream_server_hdr = server_hdr;
                     loop {
                         tokio::select! {
                             _ = tx.closed() => {
@@ -327,9 +331,10 @@ async fn proxy_inference_request(
                             chunk_opt = byte_stream.next() => {
                                 match chunk_opt {
                                     Some(Ok(chunk)) => {
-                                        sse_observer.observe_chunk(
+                                        sse_observer.observe_chunk_with_upstream(
                                             &chunk,
                                             request_start.elapsed().as_millis() as u64,
+                                            upstream_start.elapsed().as_millis() as u64,
                                         );
                                         if tx.send(Ok(chunk)).await.is_err() {
                                             break;
@@ -354,19 +359,40 @@ async fn proxy_inference_request(
                     let _ = tx.send(Ok(Bytes::from(err_evt))).await;
                 }
             }
-            sse_observer.finish(request_start.elapsed().as_millis() as u64);
+            let client_total_ms = request_start.elapsed().as_millis() as u64;
+            let upstream_total_ms = upstream_start.elapsed().as_millis() as u64;
+            sse_observer.finish_with_upstream(client_total_ms, upstream_total_ms);
+            let (prompt_tok_per_sec, generation_tok_per_sec) =
+                sse_observer.resolved_speeds(upstream_total_ms);
+            let engine_version = sse_observer
+                .system_fingerprint
+                .clone()
+                .or(upstream_server_hdr);
 
             record_usage_async(
                 &state_bg,
-                key_id,
-                lease.worker.deployment_id.clone(),
-                model_id.clone(),
-                lease.worker.worker_id.clone(),
-                sse_observer.prompt_tokens,
-                sse_observer.completion_tokens,
-                sse_observer.ttft_ms.unwrap_or(0),
-                cold_start_ms,
-                request_start.elapsed().as_millis() as u64,
+                UsageEventSubmission {
+                    api_key_id: key_id,
+                    deployment_id: lease.worker.deployment_id.clone(),
+                    model_id: model_id.clone(),
+                    provider_id: Some(lease.worker.provider_record.id.clone()),
+                    worker_id: lease.worker.worker_id.clone(),
+                    engine: lease
+                        .worker
+                        .engine
+                        .as_ref()
+                        .map(EngineKind::as_str)
+                        .map(str::to_string),
+                    engine_version,
+                    prompt_tokens: sse_observer.prompt_tokens,
+                    completion_tokens: sse_observer.completion_tokens,
+                    cached_tokens: sse_observer.cached_tokens,
+                    prompt_tok_per_sec,
+                    generation_tok_per_sec,
+                    ttft_ms: sse_observer.ttft_ms.unwrap_or(0),
+                    cold_start_ms,
+                    total_latency_ms: client_total_ms,
+                },
             );
             drop(lease);
         });
@@ -392,7 +418,8 @@ async fn proxy_inference_request(
     };
 
     let cold_start_ms = lease.cold_start_ms;
-    let (status, content_type, mut byte_stream) = match dispatch_upstream_request(
+    let upstream_start = Instant::now();
+    let (status, content_type, server_hdr, mut byte_stream) = match dispatch_upstream_request(
         &state,
         &lease.worker.inference_base_url,
         upstream_path,
@@ -420,9 +447,10 @@ async fn proxy_inference_request(
                     chunk_opt = byte_stream.next() => {
                         match chunk_opt {
                             Some(Ok(chunk)) => {
-                                sse_observer.observe_chunk(
+                                sse_observer.observe_chunk_with_upstream(
                                     &chunk,
                                     request_start.elapsed().as_millis() as u64,
+                                    upstream_start.elapsed().as_millis() as u64,
                                 );
                                 if tx.send(Ok(chunk)).await.is_err() {
                                     break;
@@ -438,19 +466,37 @@ async fn proxy_inference_request(
                 }
             }
             drop(byte_stream);
-            sse_observer.finish(request_start.elapsed().as_millis() as u64);
+            let client_total_ms = request_start.elapsed().as_millis() as u64;
+            let upstream_total_ms = upstream_start.elapsed().as_millis() as u64;
+            sse_observer.finish_with_upstream(client_total_ms, upstream_total_ms);
+            let (prompt_tok_per_sec, generation_tok_per_sec) =
+                sse_observer.resolved_speeds(upstream_total_ms);
+            let engine_version = sse_observer.system_fingerprint.clone().or(server_hdr);
 
             record_usage_async(
                 &state_bg,
-                key_id,
-                lease.worker.deployment_id.clone(),
-                model_id.clone(),
-                lease.worker.worker_id.clone(),
-                sse_observer.prompt_tokens,
-                sse_observer.completion_tokens,
-                sse_observer.ttft_ms.unwrap_or(0),
-                cold_start_ms,
-                request_start.elapsed().as_millis() as u64,
+                UsageEventSubmission {
+                    api_key_id: key_id,
+                    deployment_id: lease.worker.deployment_id.clone(),
+                    model_id: model_id.clone(),
+                    provider_id: Some(lease.worker.provider_record.id.clone()),
+                    worker_id: lease.worker.worker_id.clone(),
+                    engine: lease
+                        .worker
+                        .engine
+                        .as_ref()
+                        .map(EngineKind::as_str)
+                        .map(str::to_string),
+                    engine_version,
+                    prompt_tokens: sse_observer.prompt_tokens,
+                    completion_tokens: sse_observer.completion_tokens,
+                    cached_tokens: sse_observer.cached_tokens,
+                    prompt_tok_per_sec,
+                    generation_tok_per_sec,
+                    ttft_ms: sse_observer.ttft_ms.unwrap_or(0),
+                    cold_start_ms,
+                    total_latency_ms: client_total_ms,
+                },
             );
             drop(lease);
         });
@@ -472,45 +518,44 @@ async fn proxy_inference_request(
         }
     }
     let resp_bytes = collected.freeze();
-
-    let (prompt_tokens, completion_tokens) = serde_json::from_slice::<Value>(&resp_bytes)
-        .ok()
-        .map(|v| {
-            let pt = v
-                .pointer("/usage/prompt_tokens")
-                .or_else(|| v.pointer("/usage/input_tokens"))
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0) as u32;
-            let ct = v
-                .pointer("/usage/completion_tokens")
-                .or_else(|| v.pointer("/usage/output_tokens"))
-                .and_then(|n| n.as_u64())
-                .unwrap_or(0) as u32;
-            (pt, ct)
-        })
-        .unwrap_or((0, 0));
+    let parsed_usage = extract_non_streaming_usage(&resp_bytes);
+    let engine_version = parsed_usage.system_fingerprint.or(server_hdr);
 
     let total_latency_ms = request_start.elapsed().as_millis() as u64;
     info!(
         model = %model_id,
         worker = %lease.worker.worker_id,
         cold_start_ms = cold_start_ms,
-        prompt_tokens = prompt_tokens,
-        completion_tokens = completion_tokens,
+        prompt_tokens = parsed_usage.prompt_tokens,
+        completion_tokens = parsed_usage.completion_tokens,
+        cached_tokens = parsed_usage.cached_tokens,
         "completed non-streaming inference request"
     );
 
     record_usage_async(
         &state,
-        caller.key_id,
-        lease.worker.deployment_id.clone(),
-        model_id,
-        lease.worker.worker_id.clone(),
-        prompt_tokens,
-        completion_tokens,
-        total_latency_ms.max(1),
-        cold_start_ms,
-        total_latency_ms,
+        UsageEventSubmission {
+            api_key_id: caller.key_id,
+            deployment_id: lease.worker.deployment_id.clone(),
+            model_id,
+            provider_id: Some(lease.worker.provider_record.id.clone()),
+            worker_id: lease.worker.worker_id.clone(),
+            engine: lease
+                .worker
+                .engine
+                .as_ref()
+                .map(EngineKind::as_str)
+                .map(str::to_string),
+            engine_version,
+            prompt_tokens: parsed_usage.prompt_tokens,
+            completion_tokens: parsed_usage.completion_tokens,
+            cached_tokens: parsed_usage.cached_tokens,
+            prompt_tok_per_sec: parsed_usage.prompt_tok_per_sec,
+            generation_tok_per_sec: parsed_usage.generation_tok_per_sec,
+            ttft_ms: 0,
+            cold_start_ms,
+            total_latency_ms,
+        },
     );
     drop(lease);
 
@@ -558,7 +603,7 @@ async fn dispatch_upstream_request(
     upstream_path: &str,
     client_headers: &HeaderMap,
     body: Bytes,
-) -> anyhow::Result<(StatusCode, String, BoxedByteStream)> {
+) -> anyhow::Result<(StatusCode, String, Option<String>, BoxedByteStream)> {
     let stream_idle_timeout = state.coordinator.upstream_stream_idle_timeout();
     if let Some(worker_id) = inference_base_url.strip_prefix("tunnel://") {
         let mut fwd_headers = vec![("content-type".to_string(), "application/json".to_string())];
@@ -568,7 +613,7 @@ async fn dispatch_upstream_request(
         {
             fwd_headers.push(("anthropic-version".to_string(), anth_ver.to_string()));
         }
-        let (raw_status, content_type, rx_stream) = state
+        let (raw_status, content_type, server_hdr, rx_stream) = state
             .coordinator
             .tunnels
             .proxy_http(worker_id, upstream_path, fwd_headers, body)
@@ -577,6 +622,7 @@ async fn dispatch_upstream_request(
         return Ok((
             status,
             content_type,
+            server_hdr,
             with_stream_idle_timeout(rx_stream, stream_idle_timeout),
         ));
     }
@@ -608,6 +654,13 @@ async fn dispatch_upstream_request(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
+    let server_hdr = up_resp
+        .headers()
+        .get(header::SERVER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let mapped = up_resp
         .bytes_stream()
@@ -615,6 +668,7 @@ async fn dispatch_upstream_request(
     Ok((
         status,
         content_type,
+        server_hdr,
         with_stream_idle_timeout(mapped, stream_idle_timeout),
     ))
 }
@@ -675,14 +729,102 @@ pub fn prepare_upstream_body(
     }
 }
 
-/// Non-buffering line-oriented SSE observer extracting token usage and TTFT
-/// across OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` streams.
+fn round_two_decimals(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 {
+        (value * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
+
+fn extract_reported_prompt_tps(v: &Value) -> Option<f64> {
+    v.pointer("/timings/prompt_per_second")
+        .or_else(|| v.pointer("/usage/prompt_tokens_per_second"))
+        .or_else(|| v.pointer("/usage/prompt_tok_per_sec"))
+        .and_then(Value::as_f64)
+        .filter(|&n| n.is_finite() && n > 0.0)
+}
+
+fn extract_reported_generation_tps(v: &Value) -> Option<f64> {
+    v.pointer("/timings/predicted_per_second")
+        .or_else(|| v.pointer("/usage/generation_tokens_per_second"))
+        .or_else(|| v.pointer("/usage/completion_tokens_per_second"))
+        .or_else(|| v.pointer("/usage/generation_tok_per_sec"))
+        .and_then(Value::as_f64)
+        .filter(|&n| n.is_finite() && n > 0.0)
+}
+
+fn extract_cached_tokens(v: &Value) -> Option<u64> {
+    v.pointer("/usage/prompt_tokens_details/cached_tokens")
+        .or_else(|| v.pointer("/timings/cache_n"))
+        .or_else(|| v.pointer("/message/usage/cache_read_input_tokens"))
+        .or_else(|| v.pointer("/usage/cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+}
+
+fn extract_system_fingerprint(v: &Value) -> Option<String> {
+    v.get("system_fingerprint")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Debug, Default)]
+struct NonStreamingUsage {
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    cached_tokens: u32,
+    prompt_tok_per_sec: f64,
+    generation_tok_per_sec: f64,
+    system_fingerprint: Option<String>,
+}
+
+fn extract_non_streaming_usage(resp_bytes: &[u8]) -> NonStreamingUsage {
+    let Ok(v) = serde_json::from_slice::<Value>(resp_bytes) else {
+        return NonStreamingUsage::default();
+    };
+    let prompt_tokens = v
+        .pointer("/usage/prompt_tokens")
+        .or_else(|| v.pointer("/usage/input_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let completion_tokens = v
+        .pointer("/usage/completion_tokens")
+        .or_else(|| v.pointer("/usage/output_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
+    let cached_tokens = extract_cached_tokens(&v).unwrap_or(0) as u32;
+    let prompt_tok_per_sec = extract_reported_prompt_tps(&v)
+        .map(round_two_decimals)
+        .unwrap_or(0.0);
+    let generation_tok_per_sec = extract_reported_generation_tps(&v)
+        .map(round_two_decimals)
+        .unwrap_or(0.0);
+    let system_fingerprint = extract_system_fingerprint(&v);
+    NonStreamingUsage {
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        prompt_tok_per_sec,
+        generation_tok_per_sec,
+        system_fingerprint,
+    }
+}
+
+/// Non-buffering line-oriented SSE observer extracting token usage, cached tokens,
+/// TTFT, and throughput across OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` streams.
 #[derive(Debug, Default)]
 pub struct SseUsageObserver {
     line_buf: Vec<u8>,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    pub cached_tokens: u32,
     pub ttft_ms: Option<u64>,
+    upstream_ttft_ms: Option<u64>,
+    reported_prompt_tok_per_sec: Option<f64>,
+    reported_generation_tok_per_sec: Option<f64>,
+    pub system_fingerprint: Option<String>,
 }
 
 const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
@@ -692,7 +834,17 @@ impl SseUsageObserver {
         Self::default()
     }
 
+    #[cfg(test)]
     pub fn observe_chunk(&mut self, chunk: &[u8], elapsed_ms: u64) {
+        self.observe_chunk_with_upstream(chunk, elapsed_ms, elapsed_ms);
+    }
+
+    pub fn observe_chunk_with_upstream(
+        &mut self,
+        chunk: &[u8],
+        client_elapsed_ms: u64,
+        upstream_elapsed_ms: u64,
+    ) {
         self.line_buf.extend_from_slice(chunk);
         if self.line_buf.len() > MAX_SSE_LINE_BYTES && !self.line_buf.contains(&b'\n') {
             self.line_buf.clear();
@@ -701,18 +853,55 @@ impl SseUsageObserver {
 
         while let Some(nl) = self.line_buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.line_buf.drain(..=nl).collect();
-            self.inspect_line(&line, elapsed_ms);
+            self.inspect_line(&line, client_elapsed_ms, upstream_elapsed_ms);
         }
     }
 
+    #[cfg(test)]
     pub fn finish(&mut self, elapsed_ms: u64) {
+        self.finish_with_upstream(elapsed_ms, elapsed_ms);
+    }
+
+    pub fn finish_with_upstream(&mut self, client_elapsed_ms: u64, upstream_elapsed_ms: u64) {
         if !self.line_buf.is_empty() {
             let trailing = std::mem::take(&mut self.line_buf);
-            self.inspect_line(&trailing, elapsed_ms);
+            self.inspect_line(&trailing, client_elapsed_ms, upstream_elapsed_ms);
         }
     }
 
-    fn inspect_line(&mut self, raw_line: &[u8], elapsed_ms: u64) {
+    pub fn resolved_speeds(&self, upstream_total_ms: u64) -> (f64, f64) {
+        let prompt_tps = if let Some(reported) = self.reported_prompt_tok_per_sec {
+            round_two_decimals(reported)
+        } else if let Some(up_ttft_ms) = self.upstream_ttft_ms
+            && up_ttft_ms > 0
+        {
+            let uncached = self.prompt_tokens.saturating_sub(self.cached_tokens);
+            if uncached > 0 {
+                round_two_decimals((uncached as f64) / (up_ttft_ms as f64 / 1000.0))
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let gen_tps = if let Some(reported) = self.reported_generation_tok_per_sec {
+            round_two_decimals(reported)
+        } else if let Some(up_ttft_ms) = self.upstream_ttft_ms {
+            let gen_ms = upstream_total_ms.saturating_sub(up_ttft_ms);
+            if self.completion_tokens > 1 && gen_ms > 0 {
+                round_two_decimals(((self.completion_tokens - 1) as f64) / (gen_ms as f64 / 1000.0))
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        (prompt_tps, gen_tps)
+    }
+
+    fn inspect_line(&mut self, raw_line: &[u8], client_elapsed_ms: u64, upstream_elapsed_ms: u64) {
         let Ok(text) = std::str::from_utf8(raw_line) else {
             return;
         };
@@ -730,7 +919,14 @@ impl SseUsageObserver {
         };
 
         if self.ttft_ms.is_none() && Self::event_carries_token_or_tool_delta(&v) {
-            self.ttft_ms = Some(elapsed_ms.max(1));
+            self.ttft_ms = Some(client_elapsed_ms.max(1));
+            self.upstream_ttft_ms = Some(upstream_elapsed_ms.max(1));
+        }
+
+        if self.system_fingerprint.is_none()
+            && let Some(fp) = extract_system_fingerprint(&v)
+        {
+            self.system_fingerprint = Some(fp);
         }
 
         // OpenAI `/v1/chat/completions` usage block (`stream_options.include_usage`)
@@ -760,6 +956,19 @@ impl SseUsageObserver {
             && (ot > 0 || self.completion_tokens == 0)
         {
             self.completion_tokens = ot as u32;
+        }
+
+        if let Some(cached) = extract_cached_tokens(&v)
+            && (cached > 0 || self.cached_tokens == 0)
+        {
+            self.cached_tokens = cached as u32;
+        }
+
+        if let Some(ptps) = extract_reported_prompt_tps(&v) {
+            self.reported_prompt_tok_per_sec = Some(ptps);
+        }
+        if let Some(gtps) = extract_reported_generation_tps(&v) {
+            self.reported_generation_tok_per_sec = Some(gtps);
         }
     }
 
@@ -826,19 +1035,25 @@ impl SseUsageObserver {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_usage_async(
-    state: &PublicGatewayState,
+struct UsageEventSubmission {
     api_key_id: String,
     deployment_id: String,
     model_id: String,
+    provider_id: Option<String>,
     worker_id: String,
+    engine: Option<String>,
+    engine_version: Option<String>,
     prompt_tokens: u32,
     completion_tokens: u32,
+    cached_tokens: u32,
+    prompt_tok_per_sec: f64,
+    generation_tok_per_sec: f64,
     ttft_ms: u64,
     cold_start_ms: u64,
     total_latency_ms: u64,
-) {
+}
+
+fn record_usage_async(state: &PublicGatewayState, event: UsageEventSubmission) {
     let http = state.http.clone();
     let url = format!("{}/internal/usage", state.control_plane_url);
     let secret = state.internal_secret.clone();
@@ -847,15 +1062,21 @@ fn record_usage_async(
             .post(&url)
             .header("x-internal-secret", secret)
             .json(&json!({
-                "apiKeyId": api_key_id,
-                "deploymentId": deployment_id,
-                "modelId": model_id,
-                "workerId": worker_id,
-                "promptTokens": prompt_tokens,
-                "completionTokens": completion_tokens,
-                "ttftMs": ttft_ms,
-                "coldStartMs": cold_start_ms,
-                "totalLatencyMs": total_latency_ms,
+                "apiKeyId": event.api_key_id,
+                "deploymentId": event.deployment_id,
+                "modelId": event.model_id,
+                "providerId": event.provider_id,
+                "workerId": event.worker_id,
+                "engine": event.engine,
+                "engineVersion": event.engine_version,
+                "promptTokens": event.prompt_tokens,
+                "completionTokens": event.completion_tokens,
+                "cachedTokens": event.cached_tokens,
+                "promptTokPerSec": event.prompt_tok_per_sec,
+                "generationTokPerSec": event.generation_tok_per_sec,
+                "ttftMs": event.ttft_ms,
+                "coldStartMs": event.cold_start_ms,
+                "totalLatencyMs": event.total_latency_ms,
             }))
             .send()
             .await;
@@ -1356,6 +1577,288 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(coord.fleet_snapshot().await[0].in_flight, 0);
+
+        gw_srv.abort();
+        up_srv.abort();
+        cp_srv.abort();
+    }
+
+    #[test]
+    fn sse_observer_extracts_cached_tokens_engine_timings_and_stream_fallback_speeds() {
+        // 1. Engine-reported timings + OpenAI prompt_tokens_details.cached_tokens + system_fingerprint
+        let mut obs = SseUsageObserver::new();
+        obs.observe_chunk_with_upstream(
+            b"data: {\"system_fingerprint\":\"b13597-metal\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            1250,
+            50,
+        );
+        obs.observe_chunk_with_upstream(
+            b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":41,\"prompt_tokens_details\":{\"cached_tokens\":800}},\"timings\":{\"prompt_per_second\":2450.75,\"predicted_per_second\":82.4}}\n\ndata: [DONE]\n\n",
+            1750,
+            550,
+        );
+        obs.finish_with_upstream(1750, 550);
+        assert_eq!(obs.ttft_ms, Some(1250));
+        assert_eq!(obs.cached_tokens, 800);
+        assert_eq!(obs.system_fingerprint.as_deref(), Some("b13597-metal"));
+        assert_eq!(obs.resolved_speeds(550), (2450.75, 82.4));
+
+        // 2. Stream-window fallback speeds + Anthropic cache_read_input_tokens preserved across message_delta
+        let mut anth = SseUsageObserver::new();
+        anth.observe_chunk_with_upstream(
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":500,\"cache_read_input_tokens\":300}}}\n\n",
+            40,
+            40,
+        );
+        anth.observe_chunk_with_upstream(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n",
+            100,
+            100,
+        );
+        anth.observe_chunk_with_upstream(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":21}}\n\n",
+            600,
+            600,
+        );
+        anth.finish_with_upstream(600, 600);
+        assert_eq!(anth.cached_tokens, 300);
+        // Uncached prompt = 500 - 300 = 200 tokens over 0.1s -> 2000 tok/s;
+        // Generation = (21 - 1) = 20 tokens over (600 - 100)ms = 0.5s -> 40 tok/s
+        assert_eq!(anth.resolved_speeds(600), (2000.0, 40.0));
+
+        // 3. Fully cached prompt without engine timings avoids dividing by cache-lookup time
+        let mut full_cache = SseUsageObserver::new();
+        full_cache.observe_chunk_with_upstream(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":11,\"prompt_tokens_details\":{\"cached_tokens\":400}}}\n\n",
+            20,
+            20,
+        );
+        full_cache.finish_with_upstream(220, 220);
+        assert_eq!(full_cache.resolved_speeds(220), (0.0, 50.0));
+    }
+
+    #[tokio::test]
+    async fn proxy_records_engine_cached_tokens_speeds_and_zero_non_streaming_ttft() {
+        let (usage_tx, mut usage_rx) = mpsc::unbounded_channel::<Value>();
+
+        let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cp_addr = cp_listener.local_addr().unwrap();
+        let usage_tx_cp = usage_tx.clone();
+        let cp_app = Router::new()
+            .route(
+                "/internal/verify-key",
+                post(|| async {
+                    Json(json!({
+                        "valid": true,
+                        "keyId": "key-telemetry-test",
+                        "allowedModels": ["qwen-coder"]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/usage",
+                post(move |Json(body): Json<Value>| {
+                    let tx = usage_tx_cp.clone();
+                    async move {
+                        let _ = tx.send(body);
+                        (StatusCode::CREATED, Json(json!({ "id": "u-1" })))
+                    }
+                }),
+            );
+        let cp_srv = tokio::spawn(async move {
+            let _ = axum::serve(cp_listener, cp_app).await;
+        });
+
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_app = Router::new().route(
+            "/v1/chat/completions",
+            post(|Json(req): Json<Value>| async move {
+                if req.get("stream").and_then(Value::as_bool) == Some(true) {
+                    let sse = concat!(
+                        "data: {\"system_fingerprint\":\"b13597\",\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+                        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":256,\"completion_tokens\":16,\"prompt_tokens_details\":{\"cached_tokens\":192}},\"timings\":{\"prompt_per_second\":1920.5,\"predicted_per_second\":68.25}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap()
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::SERVER, "splash/0.4.2")
+                        .body(Body::from(
+                            json!({
+                                "choices": [{ "message": { "role": "assistant", "content": "OK" } }],
+                                "usage": {
+                                    "prompt_tokens": 120,
+                                    "completion_tokens": 10,
+                                    "prompt_tokens_details": { "cached_tokens": 60 }
+                                },
+                                "timings": {
+                                    "prompt_per_second": 1500.0,
+                                    "predicted_per_second": 75.0
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let up_srv = tokio::spawn(async move {
+            let _ = axum::serve(up_listener, up_app).await;
+        });
+
+        let cp_url = format!("http://{cp_addr}");
+        let coord = ScaleToZeroCoordinator::new(
+            cp_url.clone(),
+            "sec".to_string(),
+            "http://127.0.0.1:8081".to_string(),
+            None,
+        );
+        coord.seed_pending_join_for_test(
+            "join-tel".to_string(),
+            WorkerBootstrapPayload {
+                deployment_id: "dep-tel".to_string(),
+                model_id: "qwen-coder".to_string(),
+                s3_uri: "s3://w/m.gguf".to_string(),
+                s3_endpoint_url: None,
+                s3_region: "us-east-1".to_string(),
+                s3_access_key_id: None,
+                s3_secret_access_key: None,
+                engine: EngineKind::Splash,
+                vram_required_mb: 4096,
+                engine_config: ModelEngineConfig {
+                    context_length: 32768,
+                    tool_call_grammar: true,
+                    cache_reuse_tokens: 256,
+                    speculative_decoding: None,
+                    extra_args: vec![],
+                },
+                lora_adapters: vec![],
+                gang: None,
+                gateway_control_url: "http://127.0.0.1:8081".to_string(),
+                join_token: "join-tel".to_string(),
+                cluster_token: None,
+            },
+        );
+        assert!(
+            coord
+                .register_node(NodeRegistrationRequest {
+                    worker_id: "wrk-tel".to_string(),
+                    provider_instance_id: "i-tel".to_string(),
+                    deployment_id: "dep-tel".to_string(),
+                    model_id: "qwen-coder".to_string(),
+                    inference_base_url: format!("http://{up_addr}"),
+                    join_token: "join-tel".to_string(),
+                })
+                .await
+                .unwrap()
+        );
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_state = PublicGatewayState {
+            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
+            coordinator: coord,
+            http: reqwest::Client::new(),
+            control_plane_url: cp_url,
+            internal_secret: "sec".to_string(),
+        };
+        let gw_app = Router::new()
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .with_state(gw_state);
+        let gw_srv = tokio::spawn(async move {
+            let _ = axum::serve(gw_listener, gw_app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // Streaming call
+        let s_resp = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_tel")
+            .json(&json!({ "model": "qwen-coder", "stream": true, "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(s_resp.status(), reqwest::StatusCode::OK);
+        let _ = s_resp.text().await.unwrap();
+
+        let ev_stream = tokio::time::timeout(Duration::from_secs(3), usage_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ev_stream.get("engine").and_then(Value::as_str),
+            Some("splash")
+        );
+        assert_eq!(
+            ev_stream.get("engineVersion").and_then(Value::as_str),
+            Some("b13597")
+        );
+        assert!(
+            ev_stream
+                .get("providerId")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        assert_eq!(
+            ev_stream.get("cachedTokens").and_then(Value::as_u64),
+            Some(192)
+        );
+        assert_eq!(
+            ev_stream.get("promptTokPerSec").and_then(Value::as_f64),
+            Some(1920.5)
+        );
+        assert_eq!(
+            ev_stream.get("generationTokPerSec").and_then(Value::as_f64),
+            Some(68.25)
+        );
+        assert!(ev_stream.get("ttftMs").and_then(Value::as_u64).unwrap_or(0) >= 1);
+
+        // Non-streaming call records ttftMs == 0 and captures Server header as engineVersion fallback
+        let ns_resp = client
+            .post(format!("http://{gw_addr}/v1/chat/completions"))
+            .header("authorization", "Bearer ngpu_sk_tel")
+            .json(&json!({ "model": "qwen-coder", "stream": false, "messages": [] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ns_resp.status(), reqwest::StatusCode::OK);
+        let _ = ns_resp.text().await.unwrap();
+
+        let ev_non_stream = tokio::time::timeout(Duration::from_secs(3), usage_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_non_stream.get("ttftMs").and_then(Value::as_u64), Some(0));
+        assert_eq!(
+            ev_non_stream.get("engine").and_then(Value::as_str),
+            Some("splash")
+        );
+        assert_eq!(
+            ev_non_stream.get("engineVersion").and_then(Value::as_str),
+            Some("splash/0.4.2")
+        );
+        assert_eq!(
+            ev_non_stream.get("cachedTokens").and_then(Value::as_u64),
+            Some(60)
+        );
+        assert_eq!(
+            ev_non_stream.get("promptTokPerSec").and_then(Value::as_f64),
+            Some(1500.0)
+        );
+        assert_eq!(
+            ev_non_stream
+                .get("generationTokPerSec")
+                .and_then(Value::as_f64),
+            Some(75.0)
+        );
 
         gw_srv.abort();
         up_srv.abort();

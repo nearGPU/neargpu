@@ -6,7 +6,7 @@
 
 ## 2. Gateway & Tunnel Engine, Cached-Token & Throughput Attribution
 
-- [ ] 2.1 Add optional `server` header forwarding on `NodeToGatewayFrame::HttpResponseHead` (`crates/protocol/src/lib.rs`, `crates/node-agent/src/tunnel.rs`) and `engine` on `PersistedWorkerLease` / `WarmWorker` (`crates/gateway/src/coordinator.rs`), extract `cachedTokens`, `promptTokPerSec`, `generationTokPerSec`, and `engineVersion` across streamed and non-streaming `/v1/chat/completions` and `/v1/messages` responses (with `ttftMs: 0` on non-streaming responses) in `crates/gateway/src/{proxy,tunnel}.rs`, add Rust unit and HTTP tests in `crates/protocol` and `crates/gateway`, and update `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 2.1 Add optional `server` header forwarding on `NodeToGatewayFrame::HttpResponseHead` (`crates/protocol/src/lib.rs`, `crates/node-agent/src/tunnel.rs`) and `engine` on `PersistedWorkerLease` / `WarmWorker` (`crates/gateway/src/coordinator.rs`), extract `cachedTokens`, `promptTokPerSec`, `generationTokPerSec`, and `engineVersion` across streamed and non-streaming `/v1/chat/completions` and `/v1/messages` responses (with `ttftMs: 0` on non-streaming responses) in `crates/gateway/src/{proxy,tunnel}.rs`, add Rust unit and HTTP tests in `crates/protocol` and `crates/gateway`, and update `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 3. Benchmark Scorecard Enrichment, Dynamic Context Window & Multi-Stream Session Replay
 

@@ -366,8 +366,8 @@ OpenAI Chat Completions endpoint supporting both JSON (`"stream": false`) and Se
 
 **Cold-Start Behavior:**
 
-- **Streaming (`"stream": true`) while scaled to zero:** Immediately responds `200 OK` with `Content-Type: text/event-stream`, sends `: keepalive waking private gpu worker\n\n` followed by `: keepalive loading model weights\n\n` every `1.5s` while single-flight provisioning completes, then seamlessly pipes `data: {...}` token deltas from the worker.
-- **Non-streaming (`"stream": false`) while scaled to zero:** Holds the HTTP connection until the worker registers, executes the completion, records exact `prompt_tokens` and `completion_tokens`, and returns the JSON response.
+- **Streaming (`"stream": true`) while scaled to zero:** Immediately responds `200 OK` with `Content-Type: text/event-stream`, sends `: keepalive waking private gpu worker\n\n` followed by `: keepalive loading model weights\n\n` every `1.5s` while single-flight provisioning completes, then seamlessly pipes `data: {...}` token deltas from the worker while recording `ttftMs`, `cachedTokens`, `promptTokPerSec`, `generationTokPerSec`, `engine`, `engineVersion`, and `providerId`.
+- **Non-streaming (`"stream": false`) while scaled to zero:** Holds the HTTP connection until the worker registers, executes the completion, records exact `promptTokens`, `completionTokens`, `cachedTokens`, any engine-reported `promptTokPerSec`/`generationTokPerSec`, and `ttftMs: 0` alongside `totalLatencyMs`, and returns the JSON response.
 - **Concurrent requests during cold start:** Coalesced onto a single `Notify` wake barrier so only one GPU instance is spawned per cold burst.
 
 ```bash

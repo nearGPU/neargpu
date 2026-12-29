@@ -2,7 +2,7 @@ use crate::tunnel::TunnelRegistry;
 use anyhow::{Context, Result, anyhow};
 use dashmap::DashMap;
 use neargpu_protocol::{
-    NodeRegistrationRequest, PersistedWorkerLease, ProviderKind, ProviderRecord,
+    EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderKind, ProviderRecord,
     ResolvedDeploymentTopology, WorkerBootstrapPayload,
 };
 use neargpu_provisioner::{InstanceHandle, SpawnWorkerRequest, build_provider_from_record};
@@ -54,6 +54,7 @@ pub struct WarmWorker {
     pub deployment_id: String,
     pub model_id: String,
     pub inference_base_url: String,
+    pub engine: Option<EngineKind>,
     pub provider_record: ProviderRecord,
     pub explicit_target: Option<String>,
     pub max_concurrent: usize,
@@ -359,6 +360,7 @@ impl ScaleToZeroCoordinator {
             "providerId": worker.provider_record.id,
             "providerInstanceId": worker.provider_instance_id(),
             "inferenceBaseUrl": worker.inference_base_url,
+            "engine": worker.engine.as_ref().map(EngineKind::as_str),
             "idleTimeoutSec": worker.idle_timeout_sec.max(1),
         });
         let res = self
@@ -498,6 +500,14 @@ impl ScaleToZeroCoordinator {
                     ts.max_replicas = ts.max_replicas.max(max_replicas);
                 }
 
+                let resolved_engine = lease.engine.or_else(|| {
+                    targeted_topo
+                        .as_ref()
+                        .or(default_topo.as_ref())
+                        .ok()
+                        .map(|topo| topo.model.engine.clone())
+                });
+
                 if !guard.workers.iter().any(|w| w.worker_id == lease.worker_id) {
                     info!(
                         worker_id = %lease.worker_id,
@@ -511,6 +521,7 @@ impl ScaleToZeroCoordinator {
                         deployment_id: lease.deployment_id.unwrap_or_default(),
                         model_id: lease.model_id,
                         inference_base_url: lease.inference_base_url,
+                        engine: resolved_engine,
                         provider_record,
                         explicit_target,
                         max_concurrent,
@@ -597,6 +608,7 @@ impl ScaleToZeroCoordinator {
                 deployment_id: req.deployment_id,
                 model_id: req.model_id.clone(),
                 inference_base_url: req.inference_base_url,
+                engine: Some(pending.bootstrap.engine),
                 provider_record: pending.provider_record,
                 explicit_target: pending.target_provider,
                 max_concurrent: pending.max_concurrent,
@@ -1037,6 +1049,7 @@ impl ScaleToZeroCoordinator {
                             deployment_id: topo.deployment.id,
                             model_id: topo.model.id.clone(),
                             inference_base_url: format!("tunnel://{worker_id}"),
+                            engine: Some(topo.model.engine),
                             provider_record: candidate,
                             explicit_target: target_key.clone(),
                             max_concurrent,

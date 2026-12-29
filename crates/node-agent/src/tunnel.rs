@@ -307,12 +307,20 @@ async fn forward_http_request_to_local_engine(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/json")
         .to_string();
+    let server = resp
+        .headers()
+        .get(reqwest::header::SERVER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     if out_tx
         .send(NodeToGatewayFrame::HttpResponseHead {
             stream_id: stream_id.clone(),
             status,
             content_type,
+            server,
         })
         .is_err()
     {

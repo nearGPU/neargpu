@@ -24,6 +24,17 @@ pub enum EngineKind {
     Splash,
 }
 
+impl EngineKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::LlamaServer => "llama-server",
+            Self::MistralRs => "mistral-rs",
+            Self::Mlx => "mlx",
+            Self::Splash => "splash",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum GangTransport {
@@ -297,6 +308,8 @@ pub struct PersistedWorkerLease {
     pub provider_id: String,
     pub provider_instance_id: String,
     pub inference_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineKind>,
     pub idle_timeout_sec: u64,
     #[serde(default)]
     pub provider: Option<ProviderRecord>,
@@ -338,6 +351,8 @@ pub enum NodeToGatewayFrame {
         stream_id: String,
         status: u16,
         content_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     HttpResponseChunk {
@@ -487,8 +502,30 @@ mod tests {
 
         let splash_json = serde_json::to_string(&EngineKind::Splash).unwrap();
         assert_eq!(splash_json, "\"splash\"");
+        assert_eq!(EngineKind::Splash.as_str(), "splash");
+        assert_eq!(EngineKind::LlamaServer.as_str(), "llama-server");
+        assert_eq!(EngineKind::MistralRs.as_str(), "mistral-rs");
+        assert_eq!(EngineKind::Mlx.as_str(), "mlx");
         let parsed_splash: EngineKind = serde_json::from_str(&splash_json).unwrap();
         assert_eq!(parsed_splash, EngineKind::Splash);
+
+        // Verify HttpResponseHead backwards-compatibility without `server` and with `server`
+        let legacy_head: NodeToGatewayFrame = serde_json::from_str(
+            r#"{"type":"httpResponseHead","streamId":"s-1","status":200,"contentType":"text/event-stream"}"#,
+        )
+        .unwrap();
+        match legacy_head {
+            NodeToGatewayFrame::HttpResponseHead { server, .. } => assert_eq!(server, None),
+            _ => panic!("expected HttpResponseHead"),
+        }
+        let server_head = NodeToGatewayFrame::HttpResponseHead {
+            stream_id: "s-2".to_string(),
+            status: 200,
+            content_type: "text/event-stream".to_string(),
+            server: Some("splash/0.4.2".to_string()),
+        };
+        let server_head_raw = serde_json::to_string(&server_head).unwrap();
+        assert!(server_head_raw.contains(r#""server":"splash/0.4.2""#));
 
         let cancel_frame = GatewayToNodeFrame::CancelHttpRequest {
             stream_id: "stream-99".to_string(),
