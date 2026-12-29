@@ -1,6 +1,8 @@
 mod auth_cache;
 mod coordinator;
 mod proxy;
+#[cfg(test)]
+mod standby_engine_tests;
 mod tunnel;
 
 use anyhow::Result;

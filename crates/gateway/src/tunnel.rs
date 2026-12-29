@@ -11,7 +11,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures_util::{SinkExt, StreamExt, future::join_all};
+use futures_util::{SinkExt, StreamExt, future::join_all, stream::FuturesUnordered};
 use neargpu_protocol::{
     GangBootstrapConfig, GangPeerSpec, GangTransport, GatewayToNodeFrame, NodeToGatewayFrame,
     ProviderRecord, WorkerBootstrapPayload,
@@ -35,6 +35,10 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How long a gang start goes on listening after its first failure. One rank that fails can break the
+/// others within milliseconds, and the error lists all of them in the order they came.
+const GANG_FAILURE_WINDOW: Duration = Duration::from_millis(500);
 
 fn env_timeout_ms(var_name: &str, default_secs: u64) -> u64 {
     let secs = std::env::var(var_name)
@@ -386,6 +390,12 @@ impl TunnelRegistry {
     }
 
     #[cfg(test)]
+    pub fn set_standby_spawn_timeout_ms(&self, millis: u64) {
+        self.standby_spawn_timeout_ms
+            .store(millis.max(1), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
     pub fn set_upstream_header_timeout_ms(&self, millis: u64) {
         self.upstream_header_timeout_ms
             .store(millis.max(1), Ordering::Relaxed);
@@ -494,8 +504,6 @@ impl TunnelRegistry {
         let world_size = members.len() as u32;
 
         let mut waiters = Vec::with_capacity(members.len());
-        let mut send_error: Option<anyhow::Error> = None;
-
         for (idx, node) in members.iter().enumerate() {
             let rank = idx as u32;
             let request_id = Uuid::new_v4().to_string();
@@ -512,62 +520,60 @@ impl TunnelRegistry {
                 peers: peers.clone(),
             });
 
-            if let Err(err) = node.session.send_frame(GatewayToNodeFrame::SpawnEngine {
-                request_id: request_id.clone(),
-                worker_id: worker_id.clone(),
-                bootstrap: Box::new(rank_bootstrap),
-            }) {
+            if node
+                .session
+                .send_frame(GatewayToNodeFrame::SpawnEngine {
+                    request_id: request_id.clone(),
+                    worker_id: worker_id.clone(),
+                    bootstrap: Box::new(rank_bootstrap),
+                })
+                .is_err()
+            {
+                // The wait below then ends at once for this member
                 node.session.pending_control.remove(&request_id);
-                send_error = Some(err);
-                break;
             }
-            waiters.push((node.node_id.clone(), request_id, rx));
+            waiters.push((node, request_id, rx));
         }
 
-        if let Some(err) = send_error {
-            for (nid, req_id, _) in &waiters {
-                if let Some(n) = self.standby_nodes.get(nid) {
-                    n.session.pending_control.remove(req_id);
-                }
+        let mut deadline = tokio::time::Instant::now() + self.standby_spawn_timeout();
+        let mut starting: Vec<&str> = members.iter().map(|n| n.node_id.as_str()).collect();
+        let mut failures: Vec<String> = Vec::new();
+        let mut answers: FuturesUnordered<_> = waiters
+            .iter_mut()
+            .map(|(node, _, rx)| async { (node.node_id.as_str(), rx.await) })
+            .collect();
+        while let Ok(Some((node_id, answer))) =
+            tokio::time::timeout_at(deadline, answers.next()).await
+        {
+            starting.retain(|id| *id != node_id);
+            let reason = match answer {
+                Ok(Ok(())) => continue,
+                Ok(Err(reason)) => reason,
+                Err(_) => "tunnel disconnected".to_string(),
+            };
+            if failures.is_empty() {
+                deadline = deadline.min(tokio::time::Instant::now() + GANG_FAILURE_WINDOW);
+            }
+            failures.push(format!(
+                "gang member '{node_id}' failed booting engine: {reason}"
+            ));
+        }
+        drop(answers);
+
+        if !starting.is_empty() {
+            let late = format!("'{}'", starting.join("', '"));
+            failures.push(if failures.is_empty() {
+                format!("timed out waiting for gang member {late} engine readiness")
+            } else {
+                format!("still starting: {late}")
+            });
+        }
+        if !failures.is_empty() {
+            for (node, request_id, _) in &waiters {
+                node.session.pending_control.remove(request_id);
             }
             let _ = self.stop_standby_worker(&worker_id).await;
-            return Err(err);
-        }
-
-        let spawn_timeout = self.standby_spawn_timeout();
-        let outcomes = join_all(waiters.into_iter().map(|(nid, req_id, rx)| async move {
-            let res = tokio::time::timeout(spawn_timeout, rx).await;
-            (nid, req_id, res)
-        }))
-        .await;
-
-        let mut failure_msg: Option<String> = None;
-        for (nid, req_id, res) in outcomes {
-            match res {
-                Ok(Ok(Ok(()))) => {}
-                Ok(Ok(Err(engine_err))) => {
-                    if failure_msg.is_none() {
-                        failure_msg = Some(format!(
-                            "gang member '{nid}' failed booting engine: {engine_err}"
-                        ));
-                    }
-                }
-                Ok(Err(_)) | Err(_) => {
-                    if let Some(n) = self.standby_nodes.get(&nid) {
-                        n.session.pending_control.remove(&req_id);
-                    }
-                    if failure_msg.is_none() {
-                        failure_msg = Some(format!(
-                            "timed out waiting for gang member '{nid}' engine readiness"
-                        ));
-                    }
-                }
-            }
-        }
-
-        if let Some(err_msg) = failure_msg {
-            let _ = self.stop_standby_worker(&worker_id).await;
-            return Err(anyhow!("{err_msg}"));
+            return Err(anyhow!("{}", failures.join("; ")));
         }
 
         self.worker_sessions
@@ -678,31 +684,27 @@ impl TunnelRegistry {
             return Err(err);
         }
 
-        let wait_res = tokio::time::timeout(self.standby_spawn_timeout(), rx).await;
-        match wait_res {
+        let failure = match tokio::time::timeout(self.standby_spawn_timeout(), rx).await {
             Ok(Ok(Ok(()))) => {
                 self.worker_sessions
                     .insert(worker_id.clone(), Arc::clone(&node.session));
-                Ok(Some((node.node_id.clone(), worker_id)))
+                return Ok(Some((node.node_id.clone(), worker_id)));
             }
-            Ok(Ok(Err(engine_err))) => {
-                self.standby_members_by_worker.remove(&worker_id);
-                *node.active_worker_id.lock().await = None;
-                Err(anyhow!(
-                    "standby node '{}' failed booting engine: {engine_err}",
-                    node.node_id
-                ))
-            }
+            Ok(Ok(Err(engine_err))) => format!(
+                "standby node '{}' failed booting engine: {engine_err}",
+                node.node_id
+            ),
             Ok(Err(_)) | Err(_) => {
                 node.session.pending_control.remove(&request_id);
-                self.standby_members_by_worker.remove(&worker_id);
-                *node.active_worker_id.lock().await = None;
-                Err(anyhow!(
+                format!(
                     "timed out waiting for standby node '{}' engine readiness",
                     node.node_id
-                ))
+                )
             }
-        }
+        };
+        // Without this, an engine that is still loading would keep its memory with nobody using it
+        let _ = self.stop_standby_worker(&worker_id).await;
+        Err(anyhow!(failure))
     }
 
     pub async fn stop_standby_worker(&self, worker_id: &str) -> Result<()> {
