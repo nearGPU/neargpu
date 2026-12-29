@@ -14,7 +14,7 @@
 
 ## 4. Offline End-to-End Telemetry & Multi-Stream Replay Verification
 
-- [ ] 4.1 Extend `scripts/e2e-offline.ts` to assert `engine`, `providerId`, `cachedTokens`, `promptTokPerSec`, `generationTokPerSec`, and `ttftMs === 0` (non-streaming) across offline `llama-server` and `splash` stages and run an offline multi-stream `session-replay` check, verifying `bun run check` and `bun run e2e:offline` pass
+- [x] 4.1 Extend `scripts/e2e-offline.ts` to assert `engine`, `providerId`, `cachedTokens`, `promptTokPerSec`, `generationTokPerSec`, and `ttftMs === 0` (non-streaming) across offline `llama-server` and `splash` stages and run an offline multi-stream `session-replay` check, verifying `bun run check` and `bun run e2e:offline` pass
 
 ## Workflow follow-up
 

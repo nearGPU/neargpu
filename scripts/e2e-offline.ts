@@ -1184,13 +1184,19 @@ async function main() {
       promptTokens: number;
       completionTokens: number;
       avgTtftMs: number | null;
+      avgPromptTokPerSec: number | null;
+      avgGenerationTokPerSec: number | null;
+      engines: string[];
     }>(["usage", "--model", "qwen-hybrid"]);
     assert(
       hybridUsage.events === 6 &&
         hybridUsage.promptTokens > 0 &&
         hybridUsage.completionTokens > 0 &&
-        (hybridUsage.avgTtftMs ?? 0) > 0,
-      `Expected 6 usage events for qwen-hybrid (tunnel + 4 explicit multi-provider requests + failover), got ${JSON.stringify(hybridUsage)}`,
+        (hybridUsage.avgTtftMs ?? 0) > 0 &&
+        (hybridUsage.avgPromptTokPerSec ?? 0) > 0 &&
+        (hybridUsage.avgGenerationTokPerSec ?? 0) > 0 &&
+        hybridUsage.engines.includes("llama-server"),
+      `Expected 6 usage events for qwen-hybrid with llama-server engine and tok/s telemetry, got ${JSON.stringify(hybridUsage)}`,
     );
 
     const keyUsageData = (await (
@@ -1199,8 +1205,12 @@ async function main() {
       )
     ).json()) as {
       usage: Array<{
+        providerId: string | null;
+        engine: string | null;
         promptTokens: number;
         completionTokens: number;
+        promptTokPerSec: number;
+        generationTokPerSec: number;
         ttftMs: number;
         coldStartMs: number;
       }>;
@@ -1209,13 +1219,23 @@ async function main() {
       keyUsageData.usage.length >= 5,
       `Expected >=5 usage events for primary key, got ${keyUsageData.usage.length}`,
     );
-    const coldStreamEvent = keyUsageData.usage.find((u) => u.coldStartMs > 0);
+    const coldStreamEvent = keyUsageData.usage.find((u) => u.coldStartMs > 0 && u.ttftMs > 0);
     assert(
       coldStreamEvent !== undefined &&
+        coldStreamEvent.engine === "llama-server" &&
+        typeof coldStreamEvent.providerId === "string" &&
+        coldStreamEvent.providerId.length > 0 &&
         coldStreamEvent.promptTokens > 0 &&
         coldStreamEvent.completionTokens > 0 &&
         coldStreamEvent.ttftMs > 0,
-      `Expected non-zero promptTokens, completionTokens, and ttftMs on cold-start SSE event`,
+      `Expected non-zero promptTokens, completionTokens, engine, providerId, and ttftMs on cold-start SSE event`,
+    );
+    const nonStreamLlamaEvent = keyUsageData.usage.find(
+      (u) => u.engine === "llama-server" && u.ttftMs === 0,
+    );
+    assert(
+      nonStreamLlamaEvent !== undefined && nonStreamLlamaEvent.promptTokens > 0,
+      `Expected non-streaming llama-server usage event to record ttftMs === 0, got ${JSON.stringify(keyUsageData.usage)}`,
     );
 
     console.log(
@@ -2053,6 +2073,32 @@ const server = Bun.serve({
       const orderTag =
         zIdx >= 0 && zIdx < bIdx && bIdx < aIdx ? "KEY_ORDER_ZEBRA_BETA_ALPHA" : "KEY_ORDER_BROKEN";
       const text = \`SPLASH_OPENAI_STREAM_OK \${orderTag}\`;
+      if (body.stream === false) {
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-splash-sync",
+            object: "chat.completion",
+            model: servedName,
+            choices: [{ index: 0, message: { role: "assistant", content: "SPLASH_SYNC_OK" }, finish_reason: "stop" }],
+            usage: {
+              prompt_tokens: 36,
+              completion_tokens: 8,
+              total_tokens: 44,
+              prompt_tokens_details: { cached_tokens: 18 },
+            },
+            timings: {
+              prompt_per_second: 1980.0,
+              predicted_per_second: 81.5,
+            },
+          }),
+          {
+            headers: {
+              "Content-Type": "application/json",
+              Server: "splash-e2e/0.4.2",
+            },
+          },
+        );
+      }
       const chunk = JSON.stringify({
         id: "chatcmpl-splash",
         object: "chat.completion.chunk",
@@ -2064,16 +2110,28 @@ const server = Bun.serve({
         object: "chat.completion.chunk",
         model: servedName,
         choices: [],
-        usage: { prompt_tokens: 42, completion_tokens: 9, total_tokens: 51 },
+        usage: {
+          prompt_tokens: 42,
+          completion_tokens: 9,
+          total_tokens: 51,
+          prompt_tokens_details: { cached_tokens: 24 },
+        },
+        timings: {
+          prompt_per_second: 2240.5,
+          predicted_per_second: 84.2,
+        },
       });
       return new Response(\`data: \${chunk}\\n\\ndata: \${usage}\\n\\ndata: [DONE]\\n\\n\`, {
-        headers: { "Content-Type": "text/event-stream" },
+        headers: {
+          "Content-Type": "text/event-stream",
+          Server: "splash-e2e/0.4.2",
+        },
       });
     }
     if (u.pathname === "/v1/messages" && req.method === "POST") {
       const sse = [
         'event: message_start',
-        'data: {"type":"message_start","message":{"id":"msg_splash_1","type":"message","role":"assistant","model":"qwen-splash-e2e","usage":{"input_tokens":55,"output_tokens":1}}}',
+        'data: {"type":"message_start","message":{"id":"msg_splash_1","type":"message","role":"assistant","model":"qwen-splash-e2e","usage":{"input_tokens":55,"cache_read_input_tokens":30,"output_tokens":1}}}',
         '',
         'event: content_block_start',
         'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}',
@@ -2089,7 +2147,12 @@ const server = Bun.serve({
         '',
         '',
       ].join("\\n");
-      return new Response(sse, { headers: { "Content-Type": "text/event-stream" } });
+      return new Response(sse, {
+        headers: {
+          "Content-Type": "text/event-stream",
+          Server: "splash-e2e/0.4.2",
+        },
+      });
     }
     return new Response("Not Found", { status: 404 });
   },
@@ -2196,6 +2259,43 @@ process.on("SIGTERM", async () => {
       `Expected SPLASH_ANTHROPIC_STREAM_OK in Anthropic SSE stream, got "${splashAnthSse}"`,
     );
 
+    // 14B-2. Non-streaming Splash request (`ttftMs === 0`) + multi-stream `session-replay` (`--streams 1,2`)
+    const splashSyncRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: "qwen-splash-e2e",
+        stream: false,
+        messages: [{ role: "user", content: "Verify Splash non-streaming telemetry" }],
+      }),
+    });
+    assert(splashSyncRes.ok, `Splash non-streaming completion failed: ${splashSyncRes.status}`);
+
+    const splashReplayOut = await runBenchmark({
+      suite: "session-replay",
+      harness: "agent-loop",
+      modelId: "qwen-splash-e2e",
+      streams: [1, 2],
+      gatewayUrl: GATEWAY_PUBLIC_URL,
+      controlPlaneUrl: CONTROL_PLANE_URL,
+      outputDir: join(cliTmpDir, "splash-session-replay"),
+      usageFlushDelayMs: 120,
+    });
+    assert(
+      splashReplayOut.scorecard.passRatePct === 100 &&
+        splashReplayOut.scorecard.engine === "splash" &&
+        splashReplayOut.scorecard.engineVersion === "splash-e2e/0.4.2" &&
+        splashReplayOut.scorecard.engineConfig?.contextLength === 65536 &&
+        (splashReplayOut.scorecard.telemetry.cachedTokens ?? 0) > 0 &&
+        (splashReplayOut.scorecard.telemetry.avgPromptTokPerSec ?? 0) > 0 &&
+        (splashReplayOut.scorecard.telemetry.avgGenerationTokPerSec ?? 0) > 0 &&
+        splashReplayOut.scorecard.sessionReplay?.tiers.length === 2,
+      `Expected 100% session-replay scorecard with splash engine/cache/tok-s telemetry, got ${JSON.stringify(splashReplayOut.scorecard)}`,
+    );
+
     // 14C. Mid-stream client disconnect (`AbortController.abort()`) -> `CancelHttpRequest` aborts Splash stream immediately!
     const cancelAc = new AbortController();
     const cancelStreamRes = await fetch(`${GATEWAY_PUBLIC_URL}/v1/chat/completions`, {
@@ -2279,12 +2379,43 @@ process.on("SIGTERM", async () => {
       events: number;
       promptTokens: number;
       completionTokens: number;
-    }>(["usage", "--model", "qwen-splash-e2e"]);
+      cachedTokens: number;
+      avgPromptTokPerSec: number | null;
+      avgGenerationTokPerSec: number | null;
+      engines: string[];
+      usage: Array<{
+        engine: string | null;
+        engineVersion: string | null;
+        providerId: string | null;
+        cachedTokens: number;
+        ttftMs: number;
+      }>;
+    }>([
+      "usage",
+      "--model",
+      "qwen-splash-e2e",
+      "--engine",
+      "splash",
+      "--provider",
+      "splash-mac-e2e",
+    ]);
     assert(
-      splashUsage.events >= 2 &&
-        splashUsage.promptTokens >= 97 &&
-        splashUsage.completionTokens >= 20,
-      `Expected OpenAI + Anthropic telemetry events for qwen-splash-e2e, got ${JSON.stringify(splashUsage)}`,
+      splashUsage.events >= 12 &&
+        splashUsage.promptTokens >= 133 &&
+        splashUsage.completionTokens >= 28 &&
+        splashUsage.cachedTokens > 0 &&
+        (splashUsage.avgPromptTokPerSec ?? 0) > 0 &&
+        (splashUsage.avgGenerationTokPerSec ?? 0) > 0 &&
+        splashUsage.engines.includes("splash") &&
+        splashUsage.usage.some(
+          (u) =>
+            u.ttftMs === 0 &&
+            u.engine === "splash" &&
+            u.engineVersion === "splash-e2e/0.4.2" &&
+            u.providerId === "splash-mac-e2e" &&
+            u.cachedTokens === 18,
+        ),
+      `Expected enriched OpenAI + Anthropic + session-replay telemetry events for qwen-splash-e2e, got ${JSON.stringify(splashUsage)}`,
     );
 
     splashStandbyProc.kill("SIGTERM");
