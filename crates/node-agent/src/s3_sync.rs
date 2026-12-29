@@ -7,9 +7,11 @@ use neargpu_provisioner::aws_client::{AwsEndpointOptions, build_s3_client_with_c
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     io::SeekFrom,
     path::{Component, Path, PathBuf},
     process::Stdio,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::{
@@ -478,6 +480,10 @@ pub async fn ensure_weights_from_s3(
     .await
 }
 
+/// One lock for every file that this worker has fetched or is fetching.
+static DOWNLOADS: LazyLock<std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(Default::default);
+
 pub async fn ensure_weights_from_s3_with_overflow(
     s3_uri: &str,
     endpoint_url: Option<String>,
@@ -502,6 +508,23 @@ pub async fn ensure_weights_from_s3_with_overflow(
     tokio::fs::create_dir_all(&target_dir).await?;
     let local_file = target_dir.join(&safe_key);
     let unpacked_dir = target_dir.join(format!("{safe_key}.dir"));
+
+    // An engine start that was given up leaves its download running. Wait for that one instead of
+    // writing into the same file. The checks below then find it complete.
+    let download = Arc::clone(
+        DOWNLOADS
+            .lock()
+            .unwrap()
+            .entry(local_file.clone())
+            .or_default(),
+    );
+    let _only_download = match download.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            info!(s3_uri = %s3_uri, "waiting for a download of the same file");
+            download.lock().await
+        }
+    };
 
     let manifest_key = manifest_key_for(&key);
     let manifest_obj = client

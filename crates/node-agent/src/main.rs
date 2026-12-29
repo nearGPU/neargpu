@@ -37,10 +37,17 @@ pub fn build_s3_credentials_override(
     }
 }
 
-pub async fn sync_and_start_engine(
+/// Where the files of a model are on this machine.
+struct ModelFiles {
+    weights_path: PathBuf,
+    draft_weights_path: Option<PathBuf>,
+    lora_mounts: Vec<(PathBuf, f64)>,
+}
+
+async fn sync_model_files(
     bootstrap: &WorkerBootstrapPayload,
     cache_dir: &Path,
-) -> Result<engine::RunningEngine> {
+) -> Result<ModelFiles> {
     let runtime_s3_creds = build_s3_credentials_override(bootstrap);
     let overflow_fetch = s3_sync::OverflowFetchConfig {
         gateway_control_url: Some(bootstrap.gateway_control_url.clone()),
@@ -92,15 +99,40 @@ pub async fn sync_and_start_engine(
         lora_mounts.push((local_lora, adapter.scale));
     }
 
+    Ok(ModelFiles {
+        weights_path,
+        draft_weights_path,
+        lora_mounts,
+    })
+}
+
+pub async fn sync_and_start_engine(
+    bootstrap: &WorkerBootstrapPayload,
+    cache_dir: &Path,
+) -> Result<engine::RunningEngine> {
+    // The download has a task of its own, which goes on when the start is given up. Otherwise a
+    // model that takes longer to download than the Gateway waits would start from zero every time.
+    let download = {
+        let (bootstrap, cache_dir) = (bootstrap.clone(), cache_dir.to_path_buf());
+        tokio::spawn(async move {
+            let synced = sync_model_files(&bootstrap, &cache_dir).await;
+            if let Err(err) = &synced {
+                warn!(model_id = %bootstrap.model_id, "could not fetch the model: {err:#}");
+            }
+            synced
+        })
+    };
+    let files = download.await??;
+
     let backend = build_engine_backend(&bootstrap.engine);
     backend
         .start(
             &bootstrap.model_id,
-            &weights_path,
+            &files.weights_path,
             bootstrap.vram_required_mb,
             &bootstrap.engine_config,
-            draft_weights_path.as_deref(),
-            &lora_mounts,
+            files.draft_weights_path.as_deref(),
+            &files.lora_mounts,
             bootstrap.gang.as_ref(),
             cache_dir,
         )

@@ -627,6 +627,7 @@ Clients then use `http://<this-mac>:8080/v1` with their key (see [`docs/harnesse
 
 - **`seed-s3` fails with connection refused on `:9297`:** Ensure Docker is running and `bun run emulator:up` shows `neargpu-aws-emulator` healthy.
 - **`aws/aws-emulator` container restarted and TLS fails:** Restarting the container without `.data/aws-emulator` volume persistence regenerates `ca.pem` and `emulator_credentials`. Always start via `bun run emulator:up` so `.data/aws-emulator/9297/` stays mounted in the workspace.
+- **The first request for a large model fails with `timed out waiting for`:** loading took longer than the Gateway waits (`STANDBY_SPAWN_TIMEOUT_SEC`, 300 seconds). The worker gives up the start but goes on downloading. Once its log says `finished concurrent S3`, send the request again.
 - **Replacing the default model locally:** Seed your new `.gguf` and update `qwen-coder` in place with `bun run ngpu models update qwen-coder --file <path.gguf> --s3-uri s3://inference-weights/<file>.gguf --s3-endpoint-url https://127.0.0.1:9297` (or set `DEFAULT_MODEL_S3_URI` before starting `control-plane` on a fresh database).
 - **`ngpu login --sign-up` fails with `User already exists`:** the email is `operator@local.inference`, which local seeding creates. Sign up with another email.
 - **`ngpu login --sign-up` fails with `Sign-up is closed`:** the Control Plane runs with `SEED_LOCAL_DEFAULTS=0` and has an account already. Sign in with that one, or start the Control Plane with `ALLOW_SIGN_UP=1` for as long as you sign up.

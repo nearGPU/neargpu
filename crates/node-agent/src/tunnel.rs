@@ -432,6 +432,25 @@ enum StandbyExit {
     Shutdown,
 }
 
+/// An engine that is being started while the session goes on. Dropping it gives up the start and
+/// ends an engine process that is already running. A download goes on.
+struct StartingEngine {
+    request_id: String,
+    worker_id: String,
+    model_id: String,
+    start: Pin<Box<dyn Future<Output = Result<SpawnedLocalEngine>> + Send>>,
+}
+
+impl StartingEngine {
+    fn give_up(self, out_tx: &mpsc::UnboundedSender<NodeToGatewayFrame>) {
+        info!(worker_id = %self.worker_id, "giving up the engine start");
+        let _ = out_tx.send(NodeToGatewayFrame::EngineError {
+            request_id: self.request_id,
+            message: "the start was given up".to_string(),
+        });
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StandbyTunnelConfig {
     pub gateway_url: String,
@@ -538,6 +557,7 @@ async fn run_single_standby_session(
     let header_timeout = resolve_upstream_header_timeout();
     let stream_idle_timeout = resolve_upstream_stream_idle_timeout();
     let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+    let mut starting_engine: Option<StartingEngine> = None;
     let mut active_engine: Option<(String, SpawnedLocalEngine)> = None;
 
     let mut ping_tick = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
@@ -560,6 +580,34 @@ async fn run_single_standby_session(
                     break Err(anyhow!("tunnel send failed: {e}"));
                 }
             }
+            (started, spawned) = async {
+                let spawned = starting_engine.as_mut().unwrap().start.as_mut().await;
+                (starting_engine.take().unwrap(), spawned)
+            }, if starting_engine.is_some() => {
+                let StartingEngine { request_id, worker_id, model_id, .. } = started;
+                match spawned {
+                    Ok(spawned) => {
+                        info!(
+                            worker_id = %worker_id,
+                            model_id = %model_id,
+                            local_base_url = %spawned.base_url,
+                            "standby node booted local engine for reverse tunnel"
+                        );
+                        active_engine = Some((worker_id.clone(), spawned));
+                        let _ = out_tx.send(NodeToGatewayFrame::EngineReady {
+                            request_id,
+                            worker_id,
+                            model_id,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = out_tx.send(NodeToGatewayFrame::EngineError {
+                            request_id,
+                            message: format!("{err:#}"),
+                        });
+                    }
+                }
+            }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
@@ -569,44 +617,27 @@ async fn run_single_standby_session(
                         match frame {
                             GatewayToNodeFrame::SpawnEngine { request_id, worker_id, bootstrap } => {
                                 abort_all_tracked_streams(&active_streams);
+                                if let Some(starting) = starting_engine.take() {
+                                    starting.give_up(&out_tx);
+                                }
                                 if let Some((_, mut prev)) = active_engine.take() {
                                     prev.stop().await;
                                 }
-                                let model_id = bootstrap.model_id.clone();
-                                let spawned = tokio::select! {
-                                    biased;
-                                    _ = &mut shutdown => {
-                                        info!(worker_id = %worker_id, "received shutdown signal while starting the engine");
-                                        let _ = sink.send(Message::Close(None)).await;
-                                        break Ok(StandbyExit::Shutdown);
-                                    }
-                                    spawned = spawner.spawn_engine(&bootstrap) => spawned,
-                                };
-                                match spawned {
-                                    Ok(spawned) => {
-                                        info!(
-                                            worker_id = %worker_id,
-                                            model_id = %model_id,
-                                            local_base_url = %spawned.base_url,
-                                            "standby node booted local engine for reverse tunnel"
-                                        );
-                                        active_engine = Some((worker_id.clone(), spawned));
-                                        let _ = out_tx.send(NodeToGatewayFrame::EngineReady {
-                                            request_id,
-                                            worker_id,
-                                            model_id,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let _ = out_tx.send(NodeToGatewayFrame::EngineError {
-                                            request_id,
-                                            message: err.to_string(),
-                                        });
-                                    }
-                                }
+                                let spawner = Arc::clone(&spawner);
+                                starting_engine = Some(StartingEngine {
+                                    request_id,
+                                    worker_id,
+                                    model_id: bootstrap.model_id.clone(),
+                                    start: Box::pin(async move {
+                                        spawner.spawn_engine(&bootstrap).await
+                                    }),
+                                });
                             }
                             GatewayToNodeFrame::StopEngine { request_id, worker_id } => {
                                 abort_all_tracked_streams(&active_streams);
+                                if let Some(starting) = starting_engine.take() {
+                                    starting.give_up(&out_tx);
+                                }
                                 if let Some((_, mut eng)) = active_engine.take() {
                                     info!(worker_id = %worker_id, "stopping standby local engine to free GPU memory");
                                     eng.stop().await;
