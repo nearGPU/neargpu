@@ -17,7 +17,7 @@ As an example, we will take a `qwen-coder` coding deployment from a single clien
 3. **Step 3 (Platform operator):** Pool a spare Apple Silicon Mac over an outbound WebSocket tunnel and configure automatic cloud GPU failover when local capacity sleeps or saturates.
 4. **Step 4 (ML systems engineer):** Enable zero-draft N-gram speculative decoding, run domain-calibrated `imatrix` quantization, and block accuracy regressions with `@neargpu/bench`.
 
-All commands run directly from the repository root (`package.json`, `crates/gateway`, `crates/node-agent`, `packages/cli`, and `packages/bench`).
+All commands below run from the repository root (`package.json`, `crates/gateway`, `crates/node-agent`, `packages/cli`, and `packages/bench`). On operator laptops or remote standby worker hosts without a checkout, you can also install the published binaries directly with `npm install -g @neargpu/cli` (`ngpu` on Node.js 20+ or Bun) and `cargo install neargpu-gateway neargpu-node-agent` (see [`releasing.md`](./releasing.md)).
 
 ### Step 1: Connect a coding agent to a running gateway (harness user)
 
@@ -157,7 +157,7 @@ bun run ngpu fleet
 # Warm workers: 0 | Standby nodes: 0
 ```
 
-The `llama-server` process exits cleanly and returns unified GPU memory to zero until your next prompt.
+The `llama-server` process exits cleanly and returns unified GPU memory to zero until your next prompt. For an even lighter single-Mac setup that skips `neargpu-local-reconciler` and joins the local Mac directly over `/internal/tunnel` (with optional LAN sharing over SSH, `portless`, or Tailscale Serve), see [Single Mac as Gateway and Worker](./local-development.md#8-single-mac-as-gateway-and-worker-standby-tunnel-no-reconciler). You can also tune context length, speculative decoding, or custom engine flags in place without re-uploading weights via `bun run ngpu models update qwen-fast-unload --context-length 65536 --extra-arg --reasoning-effort --extra-arg low` (changes apply on the next wake after idle unload).
 
 ### Step 3: Pool a secondary Mac and spill over to cloud GPUs (platform operator)
 
@@ -190,14 +190,14 @@ bun run ngpu node join \
 
 This local-only topology breaks in two predictable situations: if the secondary Mac goes to sleep (or loses Wi-Fi), requests fail with `HTTP 502` (`no connected standby remote-node has >= 4096 MiB VRAM available`), and if three developers send concurrent long-context prompts when `--max-concurrent` is `2`, a single standby node saturates.
 
-To make capacity resilient without paying for idle cloud GPUs, register an on-demand cloud provider (such as RunPod, Akash Network, OpenStack, Prime Intellect, or AWS EC2) backed by zero-egress Cloudflare R2 storage and pass it in `--fallback-providers`:
+To make capacity resilient without paying for idle cloud GPUs, register an on-demand cloud provider (such as RunPod, AWS EC2, Akash Network, OpenStack Nova/Ironic, or Prime Intellect — see the per-provider setup guides in [`cloud-deployment.md`](./cloud-deployment.md#6-register-providers-local-first-failover-topologies--keys-bun-run-ngpu)) backed by zero-egress Cloudflare R2 storage and pass it in `--fallback-providers`:
 
 ```bash
 bun run ngpu providers add \
   --id runpod-burst \
   --name "RunPod Burst Pool" \
   --kind runpod \
-  --endpoint-url https://rest.runpod.io/v1 \
+  --endpoint-url https://api.runpod.io/v2 \
   --region global \
   --api-key "<RUNPOD_API_KEY>" \
   --s3-endpoint-url "https://<account-id>.r2.cloudflarestorage.com" \
@@ -220,7 +220,7 @@ bun run ngpu deployments create \
 > [!NOTE]
 > Provider credentials posted to `/api/v1/providers` are encrypted at rest in PostgreSQL using WebCrypto AES-256-GCM (`PROVIDER_CREDENTIALS_KEY`), and active cloud instances are recorded in `worker_leases` so a gateway restart re-adopts healthy GPUs and terminates orphans automatically.
 
-Inspect `bun run ngpu fleet` and `bun run ngpu usage --model qwen-fast-unload` during a traffic burst: the gateway wakes `mac-studio-01` first at `$0/hr`, bursts additional replicas onto `runpod-burst` only while concurrent requests exceed `2`, and reaps every cloud pod back to zero once idle.
+Inspect `bun run ngpu fleet` and `bun run ngpu usage --model qwen-fast-unload` (add `--provider` or `--engine` to slice by backend) during a traffic burst: the gateway wakes `mac-studio-01` first at `$0/hr`, bursts additional replicas onto `runpod-burst` only while concurrent requests exceed `2`, and reaps every cloud pod back to zero once idle.
 
 If you have two or more Macs cabled directly via Thunderbolt, you can also pool their unified memory into one logical scale-to-zero worker (`gang://<node0>,<node1>?transport=auto`) for models that do not fit on a single machine. Splitting the model takes [`mlx-lm` on every Mac](./local-development.md#install-mlx-lm-on-every-mac). With `transport=auto`, the gateway negotiates zero-copy RDMA (`jaccl`) when every member joins with `--rdma-device` on macOS 26.2+ Thunderbolt 5 hardware, falls back to TCP `ring` over Thunderbolt 3/4 IP Bridge (`--peer-addr 169.254.10.x`), fences all ranks atomically on idle or disconnect, and spills over to `--fallback-providers` whenever any member Mac is offline:
 
@@ -252,7 +252,7 @@ bun run ngpu keys create \
 
 ### Step 4: Accelerate decode speed and gate custom quantizations (ML systems engineer)
 
-When serving 30B+ coding models or adapting weights to an internal codebase, you can speed up multi-line code edits using zero-draft N-gram speculative decoding (`--spec-type ngram-mod`), mount S3-backed LoRA `.gguf` adapters (`ngpu adapters push`), or run importance-matrix quantization (`ngpu adapt quantize`).
+When serving 30B+ coding models or adapting weights to an internal codebase, you can speed up multi-line code edits using zero-draft N-gram speculative decoding (`--spec-type ngram-mod`) or S3-synced draft models (`draft-dflash2` / `draft-eagle3` with `--spec-draft-sampling probabilistic`), opt into Apple Silicon `--engine splash` for SSD-persisted prefix checkpoints across scale-to-zero cycles, mount S3-backed LoRA `.gguf` adapters (`ngpu adapters push`), or run importance-matrix quantization (`ngpu adapt quantize`).
 
 ```bash
 # Register a speculative-decoding model variant (zero extra draft VRAM)
@@ -312,7 +312,7 @@ When the candidate preserves or improves `% Resolved`, `ngpu adapt gate` exits `
 Promotion gate PASSED (promoted): 50.00% -> 50.00% (delta +0.00%, ttftDelta -215ms)
 ```
 
-If `% Resolved` drops below the baseline, the command exits `1` and marks the job `rejected`, giving CI pipelines and operators an objective promotion check.
+If `% Resolved` drops below the baseline, the command exits `1` and marks the job `rejected`, giving CI pipelines and operators an objective promotion check. To benchmark multi-turn KV-cache hit ratio, warm TTFT, and per-stream vs cluster-wide `tok/s` across `1`, `2`, and `4` concurrent streams (for example comparing `--engine llama-server` against `--engine splash` or `--engine mlx`), run `bun run bench --suite session-replay --streams 1,2,4 --model <model-id>` (see [`benchmarks.md`](./benchmarks.md#25-multi-stream-recorded-session-replay---suite-session-replay)).
 
 ## Next steps
 

@@ -3,8 +3,8 @@
 The Rust Scale-to-Zero Gateway exposes drop-in **OpenAI Chat Completions (`/v1/chat/completions`)** and **Anthropic Messages (`/v1/messages`)** endpoints designed specifically for interactive multi-turn coding harnesses:
 
 - **Cold-start immunity:** Streaming requests opened while `scale = 0` immediately receive `200 OK` SSE `: keepalive` frames while the GPU node boots and loads weights, preventing client socket timeouts.
-- **Sticky KV cache affinity:** `crates/gateway` hashes `model + system + tools + messages[0..2]` (`compute_prefix_hash`) and routes subsequent turns of the same coding session to the same warm `llama-server` slot (`--cache-reuse`).
-- **Grammar-constrained tool calls:** `llama-server` launches with `--jinja` enabled (`toolCallGrammar: true`) so Open-Weights models (`Qwen3-Coder`, `Qwen3-Instruct`, `DeepSeek`, `GLM`) emit valid JSON tool invocations.
+- **Sticky KV cache affinity:** `crates/gateway` hashes `model + system + tools + messages[0..2]` (`compute_prefix_hash`) and routes subsequent turns of the same coding session to the same warm worker slot (`llama-server --cache-reuse`, Apple Silicon `splash serve --persistent-cache` across scale-to-zero cycles, or sharded `mlx-lm` / `mistral-rs` gangs).
+- **Grammar-constrained tool calls:** `llama-server` launches with `--jinja` enabled (`toolCallGrammar: true`) and `splash`, `mlx-lm`'s server, and `mistral-rs` preserve structured OpenAI tool schemas so open-weights models (`Qwen3-Coder`, `Qwen3-Instruct`, `DeepSeek`, `GLM`) emit valid JSON tool invocations.
 
 ---
 
@@ -207,7 +207,7 @@ SSL_CERT_FILE=~/.ngpu-ca-bundle.pem fx
 
 ## 4. Anthropic Messages API (`/v1/messages`) Clients
 
-`crates/gateway` also proxies `/v1/messages` and `/v1/messages/count_tokens` directly to `llama-server`'s native Anthropic Messages endpoint while authenticating `x-api-key` (or `Authorization: Bearer`) and holding cold-start SSE streams open.
+`crates/gateway` also proxies `/v1/messages` and `/v1/messages/count_tokens` directly to `llama-server` and `splash serve` native Anthropic Messages endpoints while authenticating `x-api-key` (or `Authorization: Bearer`) and holding cold-start SSE streams open (`--engine mlx` folders run on `mlx-lm`'s server, which serves `/v1/chat/completions` only).
 
 Any SDK or CLI tool that speaks the Anthropic Messages protocol can connect using:
 
@@ -247,17 +247,19 @@ To have `OpenCode` always target your standby Mac while `Pi` spins up cloud GPUs
 
 ```bash
 # Key 1: defaults bare `qwen-coder` requests to `mac-studio`
-curl -X POST http://127.0.0.1:3001/api/v1/keys \
-  -H "Authorization: Bearer <SESSION_TOKEN>" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "opencode-mac", "allowedModels": ["qwen-coder"], "providerId": "mac-studio"}'
+bun run ngpu keys create \
+  --name opencode-mac \
+  --models qwen-coder \
+  --provider mac-studio
 
 # Key 2: defaults bare `qwen-coder` requests to `runpod-prod`
-curl -X POST http://127.0.0.1:3001/api/v1/keys \
-  -H "Authorization: Bearer <SESSION_TOKEN>" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "pi-cloud", "allowedModels": ["qwen-coder"], "providerId": "runpod-prod"}'
+bun run ngpu keys create \
+  --name pi-cloud \
+  --models qwen-coder \
+  --provider runpod-prod
 ```
+
+_(Automation scripts can also call `POST /api/v1/keys` directly with `{"name": "opencode-mac", "allowedModels": ["qwen-coder"], "providerId": "mac-studio"}`; see [`api-reference.md`](./api-reference.md#post-apiv1keys).)_
 
 Warm worker pools in the Gateway are isolated per `(modelId, providerId)`, so both harnesses run concurrently against their respective GPUs without cross-routing. If you join multiple standby Macs via `ngpu node join --node-id <nodeId>`, set `"endpointUrl": "node://<nodeId>"` when registering each `"remote-node"` provider to bind each provider ID strictly to its corresponding Mac.
 
@@ -281,11 +283,15 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 
 ## 6. Tuning Models & Deployments for Agentic Coding Loops
 
-When registering models (`POST /api/v1/models`) and deployments (`POST /api/v1/deployments`) for heavy multi-file coding sessions, tune these three parameters:
+When registering models (`ngpu models push` / `ngpu models update`) and deployments (`ngpu deployments create`) for heavy multi-file coding sessions, tune these five settings:
 
 1. **`idleTimeoutSec` (`600`–`900` seconds recommended):**
-   Agentic harnesses pause between turns while running local `cargo test` builds, linters, or waiting for developer review. Setting `idleTimeoutSec` to `600`–`900` (10–15 minutes) keeps the GPU worker and its in-VRAM KV cache warm throughout an active coding task, then terminates the instance automatically once you step away.
+   Agentic harnesses pause between turns while running local `cargo test` builds, linters, or waiting for developer review. Setting `--idle-timeout` to `600`–`900` (10–15 minutes) keeps the GPU worker and its in-VRAM KV cache warm throughout an active coding task, then terminates the instance automatically once you step away. On Apple Silicon standby workers running `--engine splash`, persistent prefix checkpoints flush to `<WORKER_CACHE_DIR>/splash-cache` on graceful `SIGTERM` so warm prefix reuse survives even after scale-to-zero.
 2. **`engineConfig.contextLength` (`32768`–`65536+`):**
-   Coding harnesses inject system instructions, tool JSON schemas, and multi-turn file reads that regularly exceed `16k` tokens. Ensure `contextLength` in `POST /api/v1/models` matches the limit configured in your harness (`32768` for 4B–8B local models; `65536`–`131072` for 30B+ cloud GPU deployments with sufficient VRAM).
+   Coding harnesses inject system instructions, tool JSON schemas, and multi-turn file reads that regularly exceed `16k` tokens. Ensure `--context-length` matches the limit configured in your harness (`32768` for 4B–8B local models; `65536`–`131072` for 30B+ deployments with sufficient VRAM). On `llama-server`, `--context-length` sizes one shared pool across all concurrent slots; on `splash`, it sets the per-request ceiling; on `mlx-lm`'s server, it sets `--max-tokens` for replies while `--extra-arg=--prompt-cache-bytes=8GB` bounds cached conversation memory. You can adjust an existing model in place without re-uploading weights via `bun run ngpu models update qwen-coder --context-length 65536` (applied on the next worker wake).
 3. **`engineConfig.cacheReuseTokens` (`256` default):**
-   Controls `llama-server --cache-reuse <N>`, allowing KV cache prefix reuse even when middle chunks shift slightly during context compaction, pairing with the Gateway's sticky prefix-hash router to keep multi-turn time-to-first-token (TTFT) under ~100 ms.
+   Controls `llama-server --cache-reuse <N>`, enabling KV cache prefix reuse even when middle chunks shift slightly during context compaction and pairing with the Gateway's sticky prefix-hash router to keep multi-turn time-to-first-token (TTFT) under ~100 ms. Inspect live cache efficiency with `bun run ngpu usage --model qwen-coder`.
+4. **Reasoning effort & custom engine flags (`--extra-arg`):**
+   Thinking models can spend hundreds of reasoning tokens before emitting a short tool call. Pass repeatable `--extra-arg` flags on `ngpu models push` or `ngpu models update` (for example, `bun run ngpu models update qwen-coder --extra-arg --reasoning-effort --extra-arg low`) to set model-wide defaults.
+5. **Streaming timeouts, error framing & instant slot cancellation:**
+   Always keep `"stream": true` enabled in harnesses (the default in `OpenCode`, `Pi`, and `fx`). The Gateway waits up to `UPSTREAM_HEADER_TIMEOUT_SEC` (default `600s`) for initial headers, resets `UPSTREAM_STREAM_IDLE_TIMEOUT_SEC` (default `300s` of silence) on every chunk, and emits an endpoint-native SSE error event (without `[DONE]`) if an engine refuses a wake request or stops mid-reply so harnesses never mistake a broken stream for a finished answer. When you abort a turn in your harness, the Gateway immediately sends `CancelHttpRequest` over `/internal/tunnel` so the worker stops generating and frees its slot right away.

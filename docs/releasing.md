@@ -12,6 +12,7 @@ Four Rust crates and one npm package are published. Everything else stays in the
 
 `neargpu-local-reconciler` (`publish = false`) and the `private` workspaces (`@neargpu/bench`, `@neargpu/db`, `@neargpu/control-plane`) are not published. The Control Plane still runs from a checkout.
 
+<!-- prettier-ignore -->
 > [!CAUTION]
 > A crates.io version is permanent: it can be yanked but never deleted or replaced. npm allows `npm unpublish` only within 72 hours. Run the dry runs below before every release.
 

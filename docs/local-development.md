@@ -10,7 +10,9 @@ This guide walks through running the complete scale-to-zero private inference pl
 - **Rust toolchain** (`cargo` / `rustc` with `edition = "2024"`)
 - **Docker** (for the `aws/aws-emulator` container on `:9297`)
 - **`llama-server`** (`brew install llama.cpp` on macOS, or `LLAMA_SERVER_BIN` pointing to your binary)
+- Optional Apple Silicon engines: **`mlx-lm`** (`>= 0.32` on Python 3.11+, probed via `MLX_PYTHON_BIN` / `python3` to split `--engine mlx` folders across Thunderbolt `gang://` Macs) or **`splash`** (`SPLASH_BIN` for `--engine splash` single-Mac persistent SSD caching)
 - Optional coding harnesses for interactive testing: **OpenCode** (`brew install opencode`), **Pi**, or **`fx`**
+- _(Tip: On a secondary worker machine that does not need a repository checkout, you can install `npm install -g @neargpu/cli` and `cargo install neargpu-node-agent` directly; see [`releasing.md`](./releasing.md).)_
 
 ---
 
@@ -62,7 +64,7 @@ curl -fL -C - \
 
 _(On a 64 GB Apple Silicon Mac, `unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF` `Q4_K_M` (~18.5 GB MoE) is an ideal daily-driver coding model.)_
 
-Seed the model into `aws/aws-emulator` S3 (`s3://inference-weights/...`):
+Seed the `.gguf` file (or an unpacked MLX / `.safetensors` checkpoint directory, which `seed-s3` packs automatically into concurrent 16 MiB tar shards + `.manifest.json`) into `aws/aws-emulator` S3 (`s3://inference-weights/...`):
 
 ```bash
 AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
@@ -173,7 +175,7 @@ bun run ngpu models push \
 bun run ngpu keys create --name macbook-opencode --models qwen-coder
 bun run ngpu keys list
 bun run ngpu fleet
-bun run ngpu usage --model qwen-coder
+bun run ngpu usage --model qwen-coder --engine llama-server
 ```
 
 ### Pool a second Mac over outbound WebSocket (`/internal/tunnel`)
@@ -414,7 +416,7 @@ bun run ngpu adapt gate \
 
 ## 7. One-Command Automated Offline E2E Suite
 
-To verify the complete offline lifecycle (including Better Auth sign-up, `ngpu` CLI operations, `x-cluster-token` enforcement, reverse-WebSocket standby Metal inference, automatic failover to `aws/aws-emulator` EC2, live `opencode run` + `local-polyglot` benchmark, and idle scale-down to 0) in a single self-cleaning command:
+To verify the complete 15-stage offline lifecycle (including Better Auth sign-up, `ngpu` CLI operations, `x-cluster-token` enforcement, reverse-WebSocket standby Metal inference, automatic failover to `aws/aws-emulator` EC2, live `opencode run` + `local-polyglot` benchmark, multi-stream `session-replay` across `1,2,4` concurrent streams, `imatrix` adaptation + promotion gate, enriched engine/cached-token/`tok/s` usage telemetry, and idle scale-down to 0) in a single self-cleaning command:
 
 ```bash
 bun run e2e:offline

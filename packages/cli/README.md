@@ -26,9 +26,25 @@ ngpu fleet
 
 The config file lives at `~/.config/neargpu/config.json` and is written with mode `0600`.
 
+## Commands
+
+- `ngpu login` — Authenticate with email/password (`--sign-up`) or browser device code (`--device`)
+- `ngpu providers list | add` — Register standby Macs (`remote-node`, `node://`, `gang://`) and cloud GPU providers (`runpod`, `aws-ec2`, `akash`, `openstack`, `prime-intellect`)
+- `ngpu models list | push | update | delete` — Shard `.gguf` / `.safetensors` files or MLX directories into S3/R2 and configure engines (`llama-server`, `splash`, `mlx`, `mistral-rs`), speculative decoding, and `--extra-arg` flags
+- `ngpu adapters list | push | delete` — Manage S3/R2-backed `.gguf` LoRA adapters
+- `ngpu deployments list | create | delete` — Bind models to primary and fallback GPU providers with scale-to-zero idle timeouts
+- `ngpu adapt quantize | finetune | jobs | gate` — Run `imatrix` quantization or fine-tuning jobs and gate promotion on `@neargpu/bench` scorecards
+- `ngpu keys list | create | revoke` — Issue model-scoped and provider-pinned `ngpu_sk_...` API keys
+- `ngpu node join` — Join a standby GPU machine or Thunderbolt `gang://` rank outbound over WebSocket
+- `ngpu fleet` & `ngpu usage` — Inspect warm workers, standby nodes, cached prompt tokens, TTFT, and `tok/s` by model, provider, or engine
+
 ## Documentation
 
+- [Progressive developer guide](https://github.com/gesposito/neargpu/blob/main/docs/developer-guide.md)
 - [Local development](https://github.com/gesposito/neargpu/blob/main/docs/local-development.md)
+- [Cloud deployment & provider guides](https://github.com/gesposito/neargpu/blob/main/docs/cloud-deployment.md)
+- [Coding harness integration](https://github.com/gesposito/neargpu/blob/main/docs/harnesses.md)
+- [Agentic & SWE-bench evaluation](https://github.com/gesposito/neargpu/blob/main/docs/benchmarks.md)
 - [API and environment reference](https://github.com/gesposito/neargpu/blob/main/docs/api-reference.md)
 
 ## License

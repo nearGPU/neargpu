@@ -72,7 +72,8 @@ When you stop a process, stop the one you started: look up the process id for it
 curl http://127.0.0.1:3001/health          # Control Plane
 curl http://127.0.0.1:8080/health          # Gateway
 bun run ngpu fleet                         # standby nodes and warm workers
-bun run ngpu usage --model <model-id>      # request and token totals
+bun run ngpu usage --model <model-id>      # tokens, cached %, TTFT, tok/s (--engine, --provider)
+bun run bench --suite session-replay       # 1,2,4-stream multi-turn cache & tok/s replay
 llama-server --list-devices                # GPU memory the worker can use
 ```
 

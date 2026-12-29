@@ -18,7 +18,7 @@ On first deployment, setting `AUTO_BOOTSTRAP_SCHEMA=1` on the Control Plane auto
 DATABASE_URL="postgresql://..." bunx --cwd packages/db drizzle-kit push
 ```
 
-Generate three strong secrets (32+ random bytes each):
+Generate four strong secrets (32+ random bytes each):
 
 ```bash
 openssl rand -base64 32  # -> BETTER_AUTH_SECRET
@@ -34,7 +34,7 @@ openssl rand -base64 32  # -> GATEWAY_CLUSTER_TOKEN (authenticates remote GPU wo
 Pulling a 20–140 GB model from standard cloud object storage into external GPU clouds (RunPod, Akash, OpenStack, Prime Intellect) can incur heavy per-GB egress charges on every cold start. **Cloudflare R2** exposes an S3-compatible API with **`$0` egress fees**.
 
 1. Create an R2 bucket (e.g., `inference-weights`) and an R2 API token with Object Read & Write permissions.
-2. Seed your `.gguf` (or `.safetensors`) model into R2 as concurrent 16 MiB shards + manifest using `neargpu-node-agent`:
+2. Seed your `.gguf` / `.safetensors` file — or an entire multi-file MLX / `.safetensors` checkpoint directory (packed automatically into concurrent 16 MiB tar shards + `.manifest.json`) — into R2 using `neargpu-node-agent seed-s3` (or directly via `ngpu models push --file <file_or_dir>` in Step 6):
 
 ```bash
 AWS_ENDPOINT_URL="https://<cloudflare-account-id>.r2.cloudflarestorage.com" \
@@ -88,6 +88,10 @@ docker build -f infra/containers/control-plane.Dockerfile -t ghcr.io/<org>/nearg
 ```
 
 Run with `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `INTERNAL_CONTROL_SECRET`, and `PROVIDER_CREDENTIALS_KEY` (listens on `0.0.0.0:3001` with `SEED_LOCAL_DEFAULTS=0`).
+
+<!-- prettier-ignore -->
+> [!NOTE]
+> Across all three hosting adapters, public sign-up closes automatically as soon as the first operator account is created (`403 SIGN_UP_CLOSED`). On Cloudflare Workers (`src/worker.ts`), `ALLOW_SIGN_UP` is read strictly from per-request Worker `env` bindings (`wrangler secret put ALLOW_SIGN_UP` or `[vars]` in `wrangler.jsonc`), never from global `process.env`.
 
 ---
 
@@ -186,16 +190,42 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
    >
    > Delete the ones you don't know, and those of old benchmark runs (`bench-…@local.inference`): their password can be worked out from the run ID in `scorecard.md`. Deleting a user deletes their sessions and API keys too, and keeps the usage history.
 
-2. **Register Standby & Cloud GPU Providers** (`POST /api/v1/providers` encrypts `credentials` at rest with AES-256-GCM):
+2. **Register Standby & Cloud GPU Providers** (`POST /api/v1/providers` encrypts `credentials` at rest with AES-256-GCM using `PROVIDER_CREDENTIALS_KEY`).
+
+   Every cloud provider driver (`crates/provisioner`) boots workers with `WORKER_USE_TUNNEL=1` and `WORKER_BOOTSTRAP_JSON`, so **cloud GPU instances need zero inbound firewall ports** — workers dial outbound over HTTPS/WSS (`x-cluster-token`) to `GATEWAY_PUBLIC_CONTROL_URL`, pull sharded weights directly from your read-only R2/S3 credentials, and record their authoritative `provider_instance_id` in PostgreSQL `worker_leases` so Gateway restarts re-adopt active workers or terminate orphans without leaked GPU billing.
+
+   #### Provider A — Remote Apple Silicon Standby Pools & Thunderbolt Gangs (`--kind remote-node`)
+
+   Pools existing Apple Silicon Macs over outbound WebSocket (`/internal/tunnel`) at `$0/hr` marginal compute cost:
+
+   - **Shared pool (`--endpoint-url` omitted):** Claims any idle connected standby node with sufficient `--vram-mb` (preferring a node whose `--node-id` matches `--id`).
+   - **Pinned machine (`--endpoint-url node://<nodeId>`):** Routes strictly to one named standby Mac so you can target specific machines via `<model>@<provider>`.
+   - **Thunderbolt multi-Mac gang (`--endpoint-url "gang://<node0>,<node1>[,...]?transport=auto"`):** Pools unified memory across two or more Thunderbolt-cabled Macs (`jaccl` zero-copy RDMA on macOS 26.2+ Thunderbolt 5 with `--rdma-device`, or TCP `ring` over Thunderbolt 3/4 IP Bridge `--peer-addr 169.254.10.x`).
 
    ```bash
-   # Optional: local/remote Apple Silicon standby pool ($0 compute cost when awake)
+   # Single-Mac or multi-Mac standby pool
    bun run ngpu providers add \
      --id mac-pool \
      --name "Remote Apple Silicon Standby Pool" \
      --kind remote-node
 
-   # Cloud burst/failover provider (RunPod REST v2 + zero-egress Cloudflare R2)
+   # On each standby Mac (install via `cargo install neargpu-node-agent` or run from checkout):
+   ngpu node join \
+     --gateway-url https://gw.example.com \
+     --cluster-token "<GATEWAY_CLUSTER_TOKEN>" \
+     --node-id mac-studio-01 \
+     --vram-mb 53000
+   ```
+
+   #### Provider B — RunPod Secure & Community Cloud (`--kind runpod`)
+
+   Uses the RunPod Pod REST v2 API (`https://api.runpod.io/v2`, `POST /pods` / `GET /pods/{id}` / `DELETE /pods/{id}`):
+
+   - **Authentication:** Pass `--api-key "<RUNPOD_API_KEY>"` (encrypted in PostgreSQL) or set `RUNPOD_API_KEY` on the Gateway as a fallback.
+   - **GPU sizing (`--instance-type` on `ngpu deployments create`):** Maps directly to RunPod's `gpu.id` string — for example `"NVIDIA L40S"`, `"NVIDIA RTX A6000"`, `"NVIDIA GeForce RTX 4090"`, or `"NVIDIA H100 80GB HBM3"`.
+   - **Container & disk:** Boots `WORKER_CONTAINER_IMAGE` with `gpu.count = 1`, automatically sizes container disk to `max(40 GB, ceil(vramRequiredMb / 1024 * 2))`, and exposes zero inbound ports.
+
+   ```bash
    bun run ngpu providers add \
      --id runpod-prod \
      --name "RunPod Secure Cloud" \
@@ -209,11 +239,90 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
      --s3-secret-access-key "<R2_READONLY_SECRET>"
    ```
 
-   Other supported cloud `--kind` drivers:
-   - **`akash`** (Akash Network decentralized GPU grid): `--endpoint-url https://console-api.akash.network --api-key "<AKASH_CONSOLE_API_KEY>"`
-   - **`openstack`** (OpenStack Nova/Ironic clouds & bare-metal): `--endpoint-url https://<nova-endpoint>/v2.1 --api-key "<OS_AUTH_TOKEN>"`
-   - **`prime-intellect`**: `--endpoint-url https://api.primeintellect.ai/api/v1 --api-key "<PRIME_API_KEY>"`
-   - **`aws-ec2`** (`g6e.xlarge`, `g6e.12xlarge`, `p5.48xlarge`): `--region us-east-1 --aws-access-key-id "<ID>" --aws-secret-access-key "<SECRET>"` (with `AWS_GPU_WORKER_AMI` set on the Gateway)
+   #### Provider C — AWS EC2 GPU Instances (`--kind aws-ec2`)
+
+   Uses `aws-sdk-ec2` (`ec2:RunInstances`, `ec2:DescribeInstances`, `ec2:TerminateInstances`) with a dual-mode `#!/usr/bin/env bash` `cloud-init` `UserData` script:
+
+   - **IAM permissions:** The IAM user or role supplied via `--aws-access-key-id` / `--aws-secret-access-key` (or ambient task role if the Gateway runs on AWS ECS/EC2) requires `ec2:RunInstances`, `ec2:DescribeInstances`, `ec2:TerminateInstances`, and `ec2:CreateTags`. Instances are tagged automatically with `inference:managed=true`, `inference:deployment-id`, and `inference:model-id`.
+   - **Gateway AMI setting (`AWS_GPU_WORKER_AMI`):** Set `AWS_GPU_WORKER_AMI=<ami-id>` on the Gateway for your target `--region`. On boot, `cloud-init` runs `neargpu-node-agent` directly if preinstalled on `PATH` (set `WORKER_USE_TUNNEL=1` in `/etc/environment` when the Gateway is outside the VPC), or falls back automatically to `docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 -e WORKER_BOOTSTRAP_JSON "<WORKER_CONTAINER_IMAGE>"` (works out of the box on AWS Deep Learning Base GPU Ubuntu AMIs with Docker + NVIDIA Container Toolkit).
+   - **VPC & Security Group:** `AwsEc2Provider` launches into the region's default VPC. With `WORKER_USE_TUNNEL=1`, the default security group requires **zero inbound rules** — only outbound HTTPS (`443`) to your Gateway, container registry, and R2/S3 bucket.
+   - **GPU sizing (`--instance-type`):** Standard EC2 GPU instance types such as `g6.xlarge` (L4 24 GB), `g6e.xlarge` / `g6e.2xlarge` (L40S 48 GB), `g5.2xlarge` (A10G 24 GB), or `p5.48xlarge` (8x H100).
+
+   ```bash
+   bun run ngpu providers add \
+     --id aws-us-east \
+     --name "AWS EC2 L40S Burst" \
+     --kind aws-ec2 \
+     --region us-east-1 \
+     --aws-access-key-id "<AWS_ACCESS_KEY_ID>" \
+     --aws-secret-access-key "<AWS_SECRET_ACCESS_KEY>" \
+     --s3-endpoint-url "https://<acct>.r2.cloudflarestorage.com" \
+     --s3-region auto \
+     --s3-access-key-id "<R2_READONLY_KEY_ID>" \
+     --s3-secret-access-key "<R2_READONLY_SECRET>"
+   ```
+
+   #### Provider D — Akash Network Decentralized GPU Grid (`--kind akash`)
+
+   Uses the Akash Console Managed Wallet REST API (`https://console-api.akash.network`, `/v1/deployments`) to lease decentralized NVIDIA GPUs on demand without managing Cosmos wallets on the Gateway:
+
+   - **Authentication:** Pass `--api-key "<AKASH_CONSOLE_API_KEY>"` (`x-api-key`, or `AKASH_CONSOLE_API_KEY` env fallback on the Gateway).
+   - **Generated SDL v2.0 profile:** Requests `1` NVIDIA GPU with `ram >= max(8 GiB, ceil(vramRequiredMb / 1024))`, `8` vCPU, `2x` system RAM, and `64Gi` ephemeral storage, booting `WORKER_CONTAINER_IMAGE` with `WORKER_USE_TUNNEL=1` and **no `expose:` stanza** (zero public ports opened on decentralized hosts). On idle timeout, `DELETE /v1/deployments/{dseq}` closes the lease immediately.
+
+   ```bash
+   bun run ngpu providers add \
+     --id akash-grid \
+     --name "Akash Decentralized GPU Grid" \
+     --kind akash \
+     --endpoint-url https://console-api.akash.network \
+     --region global \
+     --api-key "<AKASH_CONSOLE_API_KEY>" \
+     --s3-endpoint-url "https://<acct>.r2.cloudflarestorage.com" \
+     --s3-region auto \
+     --s3-access-key-id "<R2_READONLY_KEY_ID>" \
+     --s3-secret-access-key "<R2_READONLY_SECRET>"
+   ```
+
+   #### Provider E — OpenStack Nova / Ironic Sovereign & Bare-Metal Clouds (`--kind openstack`)
+
+   Targets any OpenStack Compute API v2.1 endpoint (OVHcloud Public Cloud, Infomaniak, Chameleon Cloud, Genesis Cloud, or private Nova/Ironic bare-metal clusters):
+
+   - **Endpoint & authentication:** Pass your Keystone catalog's Nova v2.1 URL in `--endpoint-url` (for example `https://compute.gra9.cloud.ovh.net/v2.1/<tenant-id>`) and `--api-key "<OS_AUTH_TOKEN>"` (`X-Auth-Token`, or `OS_AUTH_TOKEN` env fallback).
+   - **Glance image (`OS_GPU_IMAGE_ID`) & `--instance-type`:** `--instance-type` maps to Nova `flavorRef`. Set `OS_GPU_IMAGE_ID=<glance-image-uuid-or-name>` on the Gateway (default `ubuntu-24.04-cuda-node-agent`). `OpenStackProvider` injects base64-encoded JSON `WorkerBootstrapPayload` as Nova `user_data`; configure a boot script or `cloud-init` unit in your Glance image to read `/var/lib/cloud/instance/user-data.txt` (or `http://169.254.169.254/openstack/latest/user_data`) into `WORKER_BOOTSTRAP_JSON` with `WORKER_USE_TUNNEL=1` and launch `neargpu-node-agent` (or `docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 -e WORKER_BOOTSTRAP_JSON <image>`).
+
+   ```bash
+   bun run ngpu providers add \
+     --id openstack-eu \
+     --name "OpenStack Sovereign GPU Pool" \
+     --kind openstack \
+     --endpoint-url "https://compute.region.example.org/v2.1/<project-id>" \
+     --region GRA9 \
+     --api-key "<OS_AUTH_TOKEN>" \
+     --s3-endpoint-url "https://<acct>.r2.cloudflarestorage.com" \
+     --s3-region auto \
+     --s3-access-key-id "<R2_READONLY_KEY_ID>" \
+     --s3-secret-access-key "<R2_READONLY_SECRET>"
+   ```
+
+   #### Provider F — Prime Intellect Multi-Cloud GPU Aggregator (`--kind prime-intellect`)
+
+   Uses the Prime Intellect Pods REST API (`https://api.primeintellect.ai/api/v1`, `POST /pods/` / `GET /pods/{id}` / `DELETE /pods/{id}`):
+
+   - **Authentication & GPU type:** Pass `--api-key "<PRIME_INTELLECT_API_KEY>"` (Bearer token, or `PRIME_INTELLECT_API_KEY` env fallback). `--instance-type` maps to `pod.gpuType` (`gpuCount: 1`, for example `"L40S_48GB"`, `"A100_80GB"`, `"H100_80GB"`, or `"RTX4090_24GB"`), running `WORKER_CONTAINER_IMAGE` with `WORKER_USE_TUNNEL=1`.
+
+   ```bash
+   bun run ngpu providers add \
+     --id prime-burst \
+     --name "Prime Intellect Aggregated GPUs" \
+     --kind prime-intellect \
+     --endpoint-url https://api.primeintellect.ai/api/v1 \
+     --region global \
+     --api-key "<PRIME_INTELLECT_API_KEY>" \
+     --s3-endpoint-url "https://<acct>.r2.cloudflarestorage.com" \
+     --s3-region auto \
+     --s3-access-key-id "<R2_READONLY_KEY_ID>" \
+     --s3-secret-access-key "<R2_READONLY_SECRET>"
+   ```
 
 3. **Push Weights to R2/S3 & Create an Autoscaling Failover Deployment:**
 
@@ -247,13 +356,17 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
    - **Multi-Mac Thunderbolt gang pooling (`gang://`):** To pool unified memory across two or more Thunderbolt-cabled Macs for 70B+ `--engine mlx` or `mistral-rs` models, register `--kind remote-node --endpoint-url "gang://mac-0,mac-1?transport=auto"`, push the MLX checkpoint directory (`ngpu models push --engine mlx --file <mlx-dir> ...`), and join each Mac with `--peer-addr 169.254.10.<n>` (plus `--rdma-device rdma_en2` on macOS 26.2+ Thunderbolt 5 RDMA hosts; Thunderbolt 3/4 hosts negotiate TCP `ring` automatically). Each Mac loads its share of the directory with `mlx-lm`'s server, which you [install on every Mac](./local-development.md#install-mlx-lm-on-every-mac); where it is missing, the start fails and the request goes to `runpod-prod`. Collective traffic stays strictly on the local Thunderbolt cable while `/v1/*` streams traverse Rank `0`'s outbound `wss://` tunnel. If any member Mac sleeps or disconnects, the Gateway immediately fences surviving siblings back to `0 MB` and fails over to `runpod-prod`.
    - **Local-first burst & crash-safe leases:** Requests wake connected standby Macs or Thunderbolt gangs first; when local nodes are offline or all active workers reach `--max-concurrent`, the Gateway bursts onto `runpod-prod` up to `--max-replicas` and records cloud `worker_leases` in PostgreSQL so Gateway restarts never leak billed cloud GPUs.
 
-4. **Issue a Scoped `ngpu_sk_...` API Key for Your Harnesses:**
+4. **Issue Scoped or Provider-Pinned `ngpu_sk_...` API Keys for Your Harnesses:**
 
    ```bash
+   # Uses the deployment's local-first -> cloud-failover order
    bun run ngpu keys create --name laptop-opencode --models qwen3-coder-30b
+
+   # Optional: pin a dedicated harness or CI key strictly to one cloud provider
+   bun run ngpu keys create --name ci-runpod --models qwen3-coder-30b --provider runpod-prod
    ```
 
-   Point `OpenCode`, `Pi`, or `fx` at `https://gw.example.com/v1` with that `ngpu_sk_...` key (see [`harnesses.md`](./harnesses.md)).
+   Point `OpenCode`, `Pi`, or `fx` at `https://gw.example.com/v1` with that `ngpu_sk_...` key, or switch backends per session via `qwen3-coder-30b@runpod-prod` or `x-ngpu-provider: runpod-prod` (see [`harnesses.md`](./harnesses.md)).
 
 ---
 
@@ -297,5 +410,42 @@ Once baseline telemetry and `@neargpu/bench` scorecards are established, acceler
      --adapters org-repo-lora:0.85
    ```
 
-3. **Domain-Calibrated `imatrix` Quantization & Fine-Tuning Gated on `@neargpu/bench`:**
+3. **In-Place Model Updates, Apple Silicon `--engine splash`, & Extra Engine Flags:**
+   Adjust context windows, speculative decoding, engine backends, or custom flags in place without re-seeding weights (applied automatically on the next wake after idle unload):
+
+   ```bash
+   bun run ngpu models update qwen3-coder-30b \
+     --context-length 131072 \
+     --extra-arg --reasoning-effort \
+     --extra-arg low
+   ```
+
+   On single-Mac Apple Silicon standby nodes, you can also register or switch models to `--engine splash` (`SPLASH_BIN`) with an uploaded `.safetensors` draft directory (`--spec-draft-file <draft-dir>`) for persistent SSD prefix caching across scale-to-zero cycles (see [Opt-in Splash engine](./local-development.md#opt-in-splash-engine-on-a-single-apple-silicon-mac---engine-splash)).
+
+4. **Domain-Calibrated `imatrix` Quantization & Fine-Tuning Gated on `@neargpu/bench`:**
    `infra/containers/worker-cuda.Dockerfile` bundles `llama-imatrix`, `llama-quantize`, and `llama-finetune` alongside `neargpu-node-agent` so you can run calibration or fine-tuning jobs on either a local Metal Mac or an ephemeral CUDA container (using `BF16`/`F16` base weights for production `imatrix` runs) and gate promotion via `bun run ngpu adapt gate` (see [`benchmarks.md`](./benchmarks.md)).
+
+---
+
+## 8. Verify Live Fleet, Enriched Usage Telemetry & Hosted Benchmarks
+
+Inspect connected standby nodes, active cloud leases, cached prompt token hit rates, TTFT, and `tok/s` by provider or engine:
+
+```bash
+bun run ngpu fleet
+bun run ngpu usage --model qwen3-coder-30b --provider runpod-prod --engine llama-server
+```
+
+Because public sign-up is closed on a hosted Control Plane, issue a scoped benchmark key once (`bun run ngpu keys create --name bench --models qwen3-coder-30b`) and pass `--api-key` and `--api-key-id` when running `@neargpu/bench` (`local-polyglot`, `swebench`, or `session-replay` across `1,2,4` concurrent streams):
+
+```bash
+bun run bench \
+  --suite session-replay \
+  --streams 1,2,4 \
+  --model qwen3-coder-30b \
+  --provider runpod-prod \
+  --gateway-url https://gw.example.com \
+  --control-plane-url https://cp.example.com \
+  --api-key "<ngpu_sk_...>" \
+  --api-key-id "<key-uuid>"
+```
