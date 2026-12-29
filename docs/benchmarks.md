@@ -2,7 +2,7 @@
 
 `@neargpu/bench` (`bun run bench`) is an agentic benchmark runner that evaluates Open-Weights models, quantizations, and coding harnesses (`agent-loop`, `opencode`, `pi`, `fx`) directly through the scale-to-zero Rust Gateway (`crates/gateway`).
 
-Every run automatically issues a dedicated per-run scoped `ngpu_sk_...` API key on the Control Plane (`POST /api/v1/keys`) and queries `GET /api/v1/usage?apiKeyId=<id>` on completion—joining ground-truth compiler/test outcomes (`% Resolved`) with exact **streamed prompt tokens, completion tokens, average TTFT (`ttftMs`), and cold-start latency (`coldStartMs`)**.
+Every run automatically issues a dedicated per-run scoped `ngpu_sk_...` API key on the Control Plane (`POST /api/v1/keys`), snapshots the target model's catalog `engine` and `engineConfig` (`contextLength`, propagating it into `opencode`, `pi`, and `fx` harness configs), and queries `GET /api/v1/usage?apiKeyId=<id>` on completion—joining ground-truth compiler/test outcomes (`% Resolved`) with exact **streamed prompt tokens, cached prompt tokens (`cachedTokens`), completion tokens, warm and overall TTFT (`avgWarmTtftMs` / `avgTtftMs`), prompt and generation `tok/s`, and cold-start latency (`coldStartMs`)**.
 
 To issue that key, a run signs up an account of its own. A hosted Control Plane creates no new accounts, so create the key yourself and pass it:
 
@@ -81,13 +81,42 @@ bun run bench \
 
 ---
 
-## 3. Output Artifacts (`predictions.jsonl`, `scorecard.json`, `scorecard.md`)
+## 2.5. Multi-Stream Recorded-Session Replay (`--suite session-replay`)
 
-Each run writes three files into `--out-dir` (default `.data/bench/run-<timestamp>/`):
+To compare inference engines (`llama-server`, `splash`, `mlx`, `mistral-rs`) side-by-side under multi-turn prefix reuse and concurrent request batching (`1`, `2`, and `4` parallel streams), run `--suite session-replay`:
+
+```bash
+# Built-in 3-turn coding session across 1, 2, and 4 concurrent streams
+bun run bench --suite session-replay --streams 1,2,4 --model qwen-coder --out-dir .data/bench/llama-replay
+
+# Replay the identical session against a Splash deployment and compare scorecards
+bun run bench \
+  --suite session-replay \
+  --streams 1,2,4 \
+  --model qwen-coder-splash \
+  --baseline .data/bench/llama-replay/scorecard.json \
+  --out-dir .data/bench/splash-replay
+
+# Replay a custom recorded multi-turn session or transcript JSON
+bun run bench \
+  --suite session-replay \
+  --session ./sessions/agent-128k-session.json \
+  --streams 1,2,4 \
+  --model qwen-coder-splash
+```
+
+Each `session-replay` run writes `replay.json` alongside `scorecard.json` and `scorecard.md`, recording per-tier `coldTtftMs`, `avgWarmTtftMs`, `p50WarmTtftMs`, `cachedTokens`, `cacheHitPct`, `avgPromptTokPerSec`, per-stream `avgGenerationTokPerSec`, and aggregate `clusterGenerationTokPerSec`.
+
+---
+
+## 3. Output Artifacts (`predictions.jsonl`, `scorecard.json`, `scorecard.md`, `replay.json`)
+
+Each run writes artifacts into `--out-dir` (default `.data/bench/run-<timestamp>/`):
 
 1. **`predictions.jsonl`**: Standard one-JSON-object-per-line SWE-bench predictions (`instance_id`, `model_name_or_path`, `model_patch`), directly compatible with upstream SWE-bench leaderboard tools if external cross-checking is ever needed.
-2. **`scorecard.json`**: Machine-readable results including optional targeted `providerId`, `passRatePct`, `failureTaxonomy` (`empty_patch`, `apply_failed`, `test_failed`, `timeout`, `harness_error`), `telemetry` (`promptTokens`, `completionTokens`, `totalTokens`, `avgTtftMs`, `maxColdStartMs`), and per-instance `durationMs` and `turns`.
+2. **`scorecard.json`**: Machine-readable results including optional targeted `providerId`, catalog `engine`, `engineVersion`, and `engineConfig`, `passRatePct`, `failureTaxonomy` (`empty_patch`, `apply_failed`, `test_failed`, `timeout`, `harness_error`), `telemetry` (`promptTokens`, `cachedTokens`, `cacheHitPct`, `completionTokens`, `totalTokens`, `avgTtftMs`, `avgWarmTtftMs`, `avgPromptTokPerSec`, `avgGenerationTokPerSec`, `maxColdStartMs`), optional `sessionReplay`, and per-instance `durationMs` and `turns`.
 3. **`scorecard.md`**: Human-readable Markdown report ready to paste into PRs or model comparison logs.
+4. **`replay.json`** (`--suite session-replay`): Per-concurrency-tier latency, KV-cache hit ratio, and per-stream vs cluster-wide `tok/s` breakdown.
 
 ---
 
@@ -128,7 +157,7 @@ When `--baseline` is provided, `@neargpu/bench` writes `comparison.json` and `co
 
 - `passed` (`candidatePassRatePct >= baselinePassRatePct - maxRegressionPct`)
 - `passRateDeltaPct`, `newlyResolved`, and `regressedInstances`
-- `ttftDeltaMs`, `coldStartDeltaMs`, `promptTokensDelta`, `completionTokensDelta`, and `totalTokensDelta`
+- `ttftDeltaMs`, `warmTtftDeltaMs`, `coldStartDeltaMs`, `promptTokPerSecDelta`, `generationTokPerSecDelta`, `cachedTokensDelta`, `cacheHitPctDelta`, `promptTokensDelta`, `completionTokensDelta`, and `totalTokensDelta`
 
 ---
 
@@ -136,10 +165,13 @@ When `--baseline` is provided, `@neargpu/bench` writes `comparison.json` and `co
 
 | Flag                   | Default                 | Description                                                                                                  |
 | :--------------------- | :---------------------- | :----------------------------------------------------------------------------------------------------------- |
-| `--suite`              | `local-polyglot`        | `local-polyglot` (built-in TS + Rust tasks) or `swebench`                                                    |
+| `--suite`              | `local-polyglot`        | `local-polyglot` (built-in TS + Rust tasks), `swebench`, or `session-replay`                                 |
 | `--harness`            | `agent-loop`            | `agent-loop`, `opencode`, `pi`, or `fx`                                                                      |
 | `--model`              | `qwen-coder`            | Target model ID registered on the Control Plane & Gateway                                                    |
 | `--provider`           | —                       | Optional target compute provider ID (pins the per-run scoped API key and records `providerId` in scorecards) |
+| `--context-length`     | catalog / `32768`       | Override model context window written to external CLI harness configs (`opencode`, `pi`, `fx`)               |
+| `--streams`            | `1,2,4`                 | Comma-separated concurrency tiers for `--suite session-replay`                                               |
+| `--session`            | built-in 3-turn fixture | Path to recorded multi-turn session or transcript `.json` for `--suite session-replay`                       |
 | `--gateway-url`        | `http://127.0.0.1:8080` | Scale-to-zero Gateway base URL                                                                               |
 | `--control-plane-url`  | `http://127.0.0.1:3001` | Control Plane base URL (for scoped key provisioning & `/api/v1/usage`)                                       |
 | `--api-key`            | —                       | Existing `ngpu_sk_...` key to use instead of issuing one, as a hosted Control Plane requires                 |

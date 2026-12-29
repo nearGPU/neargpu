@@ -10,7 +10,7 @@
 
 ## 3. Benchmark Scorecard Enrichment, Dynamic Context Window & Multi-Stream Session Replay
 
-- [ ] 3.1 Resolve catalog `engine` and `engineConfig` (`contextLength` with `--context-length` override and `32768` fallback) for `opencode`, `pi`, and `fx` in `packages/bench/src/harnesses.ts`, enrich `TelemetrySummary`, `BenchmarkScorecard`, and `ScorecardComparison` in `packages/bench/src/{types,scorecard,compare}.ts`, implement `--suite session-replay` (`--streams <csv>`, `--session <path>`) in `packages/bench/src/{replay,runner,cli}.ts`, add offline tests in `packages/bench/src/`, and document the new flags and `session-replay` workflow in `docs/benchmarks.md`, verifying `bun run check` passes
+- [x] 3.1 Resolve catalog `engine` and `engineConfig` (`contextLength` with `--context-length` override and `32768` fallback) for `opencode`, `pi`, and `fx` in `packages/bench/src/harnesses.ts`, enrich `TelemetrySummary`, `BenchmarkScorecard`, and `ScorecardComparison` in `packages/bench/src/{types,scorecard,compare}.ts`, implement `--suite session-replay` (`--streams <csv>`, `--session <path>`) in `packages/bench/src/{replay,runner,cli}.ts`, add offline tests in `packages/bench/src/`, and document the new flags and `session-replay` workflow in `docs/benchmarks.md`, verifying `bun run check` passes
 
 ## 4. Offline End-to-End Telemetry & Multi-Stream Replay Verification
 

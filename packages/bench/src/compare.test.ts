@@ -84,19 +84,56 @@ describe("@neargpu/bench scorecard comparison & promotion gate", () => {
       completionTokens: 420,
     });
 
-    const comp = compareScorecards(baseline, candidate, {
-      maxRegressionPct: 0,
-    });
+    const comp = compareScorecards(
+      {
+        ...baseline,
+        engine: "llama-server",
+        telemetry: {
+          ...baseline.telemetry,
+          avgWarmTtftMs: 120,
+          cachedTokens: 400,
+          cacheHitPct: 33.3,
+          avgPromptTokPerSec: 950,
+          avgGenerationTokPerSec: 42.5,
+        },
+      },
+      {
+        ...candidate,
+        engine: "splash",
+        telemetry: {
+          ...candidate.telemetry,
+          avgWarmTtftMs: 65,
+          cachedTokens: 820,
+          cacheHitPct: 71.3,
+          avgPromptTokPerSec: 2150,
+          avgGenerationTokPerSec: 79.5,
+        },
+      },
+      {
+        maxRegressionPct: 0,
+      },
+    );
     expect(comp.passed).toBe(true);
+    expect(comp.baselineEngine).toBe("llama-server");
+    expect(comp.candidateEngine).toBe("splash");
     expect(comp.passRateDeltaPct).toBe(50);
     expect(comp.newlyResolved).toEqual(["rust-task-2"]);
     expect(comp.regressedInstances).toEqual([]);
     expect(comp.ttftDeltaMs).toBe(-90);
+    expect(comp.warmTtftDeltaMs).toBe(-55);
+    expect(comp.cachedTokensDelta).toBe(420);
+    expect(comp.cacheHitPctDelta).toBe(38);
+    expect(comp.promptTokPerSecDelta).toBe(1200);
+    expect(comp.generationTokPerSecDelta).toBe(37);
     expect(comp.promptTokensDelta).toBe(-50);
     expect(comp.completionTokensDelta).toBe(-80);
 
     const md = renderComparisonMarkdown(comp);
     expect(md).toContain("# Benchmark Promotion Gate — PASSED");
+    expect(md).toContain("`llama-server`");
+    expect(md).toContain("`splash`");
+    expect(md).toContain("+1200 tok/s");
+    expect(md).toContain("+37 tok/s");
     expect(md).toContain("`rust-task-2`");
   });
 

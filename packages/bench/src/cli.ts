@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import { compareScorecards, loadScorecardFile, writeComparisonArtifacts } from "./compare.ts";
+import { parseStreamsSpec } from "./replay.ts";
 import { runBenchmark } from "./runner.ts";
 import type { HarnessKind, SuiteKind } from "./types.ts";
 
@@ -10,11 +11,15 @@ Usage:
   bun run bench [options]
 
 Options:
-  --suite <local-polyglot|swebench>   Benchmark suite (default: local-polyglot)
+  --suite <local-polyglot|swebench|session-replay>
+                                      Benchmark suite (default: local-polyglot)
   --harness <agent-loop|opencode|pi|fx>
                                       Coding harness adapter (default: agent-loop)
   --model <id>                        Target gateway model ID (default: qwen-coder)
   --provider <id>                     Optional compute provider ID to target for this run
+  --context-length <tokens>           Override model context window for external CLI harnesses
+  --streams <n1,n2,...>               Concurrency tiers for --suite session-replay (default: 1,2,4)
+  --session <path.json>               Optional recorded multi-turn session JSON for session-replay
   --gateway-url <url>                 Gateway base URL (default: http://127.0.0.1:8080)
   --control-plane-url <url>           Control plane URL (default: http://127.0.0.1:3001)
   --dataset <path>                    SWE-bench JSONL file path (required for --suite swebench)
@@ -23,7 +28,7 @@ Options:
   --docker-eval                       Grade SWE-bench patches inside prebuilt Docker containers
   --repo-cache-dir <dir>              Local cache directory of bare/cloned SWE-bench git repos
   --out-dir <dir>                     Output directory (default: .data/bench/<timestamp>)
-  --api-key <ngpu_sk_...>              Optional existing API key (otherwise provisions a scoped key)
+  --api-key <ngpu_sk_...>             Optional existing API key (otherwise provisions a scoped key)
   --api-key-id <uuid>                 Optional API key UUID for usage filtering
   --timeout-sec <sec>                 Per-task timeout in seconds (default: 180)
   --max-turns <N>                     Max tool turns for agent-loop (default: 8)
@@ -41,6 +46,9 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
       harness: { type: "string", default: "agent-loop" },
       model: { type: "string", default: "qwen-coder" },
       provider: { type: "string" },
+      "context-length": { type: "string" },
+      streams: { type: "string" },
+      session: { type: "string" },
       "gateway-url": { type: "string", default: "http://127.0.0.1:8080" },
       "control-plane-url": { type: "string", default: "http://127.0.0.1:3001" },
       dataset: { type: "string" },
@@ -90,7 +98,7 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
   }
 
   const suite = values.suite as SuiteKind;
-  if (suite !== "local-polyglot" && suite !== "swebench") {
+  if (suite !== "local-polyglot" && suite !== "swebench" && suite !== "session-replay") {
     throw new Error(`Unsupported --suite '${values.suite}'`);
   }
 
@@ -103,6 +111,14 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
     throw new Error("--limit must be a positive integer");
   }
+
+  const contextLength =
+    values["context-length"] !== undefined ? Number(values["context-length"]) : undefined;
+  if (contextLength !== undefined && (!Number.isInteger(contextLength) || contextLength < 512)) {
+    throw new Error("--context-length must be an integer >= 512");
+  }
+
+  const streams = values.streams !== undefined ? parseStreamsSpec(values.streams) : undefined;
 
   const instanceIds = values.instance
     ? values.instance
@@ -131,6 +147,9 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
     apiKey: values["api-key"],
     apiKeyId: values["api-key-id"],
     datasetPath: values.dataset,
+    sessionPath: values.session,
+    streams,
+    contextLength,
     limit,
     instanceIds,
     repoCacheDir: values["repo-cache-dir"],
@@ -141,9 +160,12 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
 
   const sc = output.scorecard;
   console.log(
-    `[bench] Completed: ${sc.resolvedTasks}/${sc.totalTasks} resolved (${sc.passRatePct.toFixed(2)}%) | tokens=${sc.telemetry.totalTokens} (prompt=${sc.telemetry.promptTokens}, completion=${sc.telemetry.completionTokens}) | avgTtft=${sc.telemetry.avgTtftMs}ms`,
+    `[bench] Completed: ${sc.resolvedTasks}/${sc.totalTasks} resolved (${sc.passRatePct.toFixed(2)}%) | tokens=${sc.telemetry.totalTokens} (prompt=${sc.telemetry.promptTokens}, cached=${sc.telemetry.cachedTokens ?? 0}, completion=${sc.telemetry.completionTokens}) | avgTtft=${sc.telemetry.avgTtftMs}ms`,
   );
   console.log(`  predictions: ${output.predictionsPath}`);
+  if (output.replayPath) {
+    console.log(`  replay:      ${output.replayPath}`);
+  }
   console.log(`  scorecard:   ${output.scorecardMdPath}`);
 
   if (values.baseline) {

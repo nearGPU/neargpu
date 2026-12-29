@@ -1,6 +1,7 @@
 export * from "./compare.ts";
 export * from "./harnesses.ts";
 export * from "./polyglot.ts";
+export * from "./replay.ts";
 export * from "./runner.ts";
 export * from "./scorecard.ts";
 export * from "./swebench.ts";

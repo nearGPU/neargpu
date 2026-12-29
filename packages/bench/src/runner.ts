@@ -1,7 +1,14 @@
-import { createHarnessAdapter } from "./harnesses.ts";
+import { createHarnessAdapter, DEFAULT_HARNESS_CONTEXT_LENGTH } from "./harnesses.ts";
 import { evaluatePolyglotTask, LOCAL_POLYGLOT_TASKS } from "./polyglot.ts";
 import {
+  DEFAULT_SESSION_REPLAY_STREAMS,
+  loadSessionReplayFixture,
+  runSessionReplaySuite,
+  writeSessionReplayArtifact,
+} from "./replay.ts";
+import {
   buildBenchmarkScorecard,
+  fetchCatalogModelMetadata,
   fetchControlPlaneTelemetry,
   provisionScopedBenchmarkKey,
   writeBenchmarkArtifacts,
@@ -15,6 +22,8 @@ import type {
   BenchmarkScorecard,
   BenchTask,
   HarnessKind,
+  SessionReplayFixture,
+  SessionReplayReport,
   SuiteKind,
   SweBenchPrediction,
   TaskEvaluationResult,
@@ -31,6 +40,10 @@ export interface RunBenchmarkOptions {
   apiKey?: string;
   apiKeyId?: string;
   datasetPath?: string;
+  sessionPath?: string;
+  sessionFixtureOverride?: SessionReplayFixture;
+  streams?: number[];
+  contextLength?: number;
   tasksOverride?: BenchTask[];
   limit?: number;
   instanceIds?: string[];
@@ -49,6 +62,7 @@ export interface RunBenchmarkOutput {
   predictionsPath: string;
   scorecardJsonPath: string;
   scorecardMdPath: string;
+  replayPath?: string;
 }
 
 function splitModelAndProvider(
@@ -95,66 +109,97 @@ export async function runBenchmark(opts: RunBenchmarkOptions): Promise<RunBenchm
     harnessModelId = `${baseModelId}@${providerId}`;
   }
 
-  let tasks: BenchTask[];
-  if (opts.tasksOverride) {
-    tasks = opts.tasksOverride;
-  } else if (opts.suite === "local-polyglot") {
-    const filtered =
-      opts.instanceIds && opts.instanceIds.length > 0
-        ? LOCAL_POLYGLOT_TASKS.filter((t) => opts.instanceIds!.includes(t.instanceId))
-        : LOCAL_POLYGLOT_TASKS;
-    tasks = opts.limit !== undefined ? filtered.slice(0, opts.limit) : filtered;
-  } else {
-    if (!opts.datasetPath) {
-      throw new Error("--dataset <path.jsonl> is required when --suite swebench is selected");
-    }
-    tasks = await loadSweBenchDatasetFromFile(opts.datasetPath, {
-      limit: opts.limit,
-      instanceIds: opts.instanceIds,
-      repoCacheDir: opts.repoCacheDir,
-    });
-  }
+  const catalogMeta = await fetchCatalogModelMetadata(opts.controlPlaneUrl, baseModelId);
+  const effectiveContextLength =
+    opts.contextLength ??
+    catalogMeta?.engineConfig?.contextLength ??
+    DEFAULT_HARNESS_CONTEXT_LENGTH;
 
-  const adapter = createHarnessAdapter(opts.harness);
   const results: TaskEvaluationResult[] = [];
   const predictions: SweBenchPrediction[] = [];
+  let sessionReplayReport: SessionReplayReport | undefined;
+  let replayPath: string | undefined;
 
-  for (const task of tasks) {
-    const res =
-      opts.suite === "swebench"
-        ? await evaluateSweBenchTask(
-            task,
-            adapter,
-            {
+  if (opts.suite === "session-replay") {
+    const fixture =
+      opts.sessionFixtureOverride ?? (await loadSessionReplayFixture(opts.sessionPath));
+    const streamTiers =
+      opts.streams && opts.streams.length > 0 ? opts.streams : [...DEFAULT_SESSION_REPLAY_STREAMS];
+    const replayOut = await runSessionReplaySuite({
+      fixture,
+      streamTiers,
+      gatewayUrl: opts.gatewayUrl,
+      apiKey,
+      harnessModelId,
+      baseModelId,
+      providerId,
+      engine: catalogMeta?.engine,
+      timeoutMs: opts.timeoutMs ?? 180_000,
+    });
+    sessionReplayReport = replayOut.report;
+    results.push(...replayOut.results);
+  } else {
+    let tasks: BenchTask[];
+    if (opts.tasksOverride) {
+      tasks = opts.tasksOverride;
+    } else if (opts.suite === "local-polyglot") {
+      const filtered =
+        opts.instanceIds && opts.instanceIds.length > 0
+          ? LOCAL_POLYGLOT_TASKS.filter((t) => opts.instanceIds!.includes(t.instanceId))
+          : LOCAL_POLYGLOT_TASKS;
+      tasks = opts.limit !== undefined ? filtered.slice(0, opts.limit) : filtered;
+    } else {
+      if (!opts.datasetPath) {
+        throw new Error("--dataset <path.jsonl> is required when --suite swebench is selected");
+      }
+      tasks = await loadSweBenchDatasetFromFile(opts.datasetPath, {
+        limit: opts.limit,
+        instanceIds: opts.instanceIds,
+        repoCacheDir: opts.repoCacheDir,
+      });
+    }
+
+    const adapter = createHarnessAdapter(opts.harness);
+
+    for (const task of tasks) {
+      const res =
+        opts.suite === "swebench"
+          ? await evaluateSweBenchTask(
+              task,
+              adapter,
+              {
+                gatewayUrl: opts.gatewayUrl,
+                apiKey,
+                modelId: harnessModelId,
+                timeoutMs: opts.timeoutMs ?? 180_000,
+                maxTurns: opts.maxTurns,
+                contextLength: effectiveContextLength,
+                binaryOverride: opts.binaryOverride,
+              },
+              {
+                dockerEval: opts.dockerEval,
+                dockerOptions: opts.dockerOptions,
+              },
+            )
+          : await evaluatePolyglotTask(task, adapter, {
               gatewayUrl: opts.gatewayUrl,
               apiKey,
               modelId: harnessModelId,
-              timeoutMs: opts.timeoutMs ?? 180_000,
+              timeoutMs: opts.timeoutMs ?? 120_000,
               maxTurns: opts.maxTurns,
+              contextLength: effectiveContextLength,
               binaryOverride: opts.binaryOverride,
-            },
-            {
-              dockerEval: opts.dockerEval,
-              dockerOptions: opts.dockerOptions,
-            },
-          )
-        : await evaluatePolyglotTask(task, adapter, {
-            gatewayUrl: opts.gatewayUrl,
-            apiKey,
-            modelId: harnessModelId,
-            timeoutMs: opts.timeoutMs ?? 120_000,
-            maxTurns: opts.maxTurns,
-            binaryOverride: opts.binaryOverride,
-          });
+            });
 
-    results.push(res);
-    predictions.push({
-      instance_id: task.instanceId,
-      model_name_or_path: providerId
-        ? `${opts.harness}/${baseModelId}@${providerId}`
-        : `${opts.harness}/${baseModelId}`,
-      model_patch: res.modelPatch,
-    });
+      results.push(res);
+      predictions.push({
+        instance_id: task.instanceId,
+        model_name_or_path: providerId
+          ? `${opts.harness}/${baseModelId}@${providerId}`
+          : `${opts.harness}/${baseModelId}`,
+        model_patch: res.modelPatch,
+      });
+    }
   }
 
   // Allow asynchronous fire-and-forget Gateway -> Control Plane `/internal/usage` writes to settle
@@ -166,6 +211,13 @@ export async function runBenchmark(opts: RunBenchmarkOptions): Promise<RunBenchm
     limit: 1000,
   });
 
+  if (sessionReplayReport) {
+    const resolvedEngine = sessionReplayReport.engine ?? telemetry.engine;
+    if (resolvedEngine) sessionReplayReport.engine = resolvedEngine;
+    if (telemetry.engineVersion) sessionReplayReport.engineVersion = telemetry.engineVersion;
+    replayPath = await writeSessionReplayArtifact(opts.outputDir, sessionReplayReport);
+  }
+
   const completedAt = new Date().toISOString();
   const scorecard = buildBenchmarkScorecard({
     runId,
@@ -173,11 +225,16 @@ export async function runBenchmark(opts: RunBenchmarkOptions): Promise<RunBenchm
     harness: opts.harness,
     modelId: baseModelId,
     providerId,
+    engine: catalogMeta?.engine,
+    engineConfig: opts.contextLength
+      ? { ...catalogMeta?.engineConfig, contextLength: effectiveContextLength }
+      : catalogMeta?.engineConfig,
     gatewayUrl: opts.gatewayUrl,
     startedAt,
     completedAt,
     results,
     telemetry,
+    sessionReplay: sessionReplayReport,
   });
 
   const paths = await writeBenchmarkArtifacts(opts.outputDir, scorecard, predictions);
@@ -185,5 +242,6 @@ export async function runBenchmark(opts: RunBenchmarkOptions): Promise<RunBenchm
     scorecard,
     predictions,
     ...paths,
+    ...(replayPath ? { replayPath } : {}),
   };
 }

@@ -3,8 +3,10 @@ import { join } from "node:path";
 import { writePredictionsJsonl } from "./swebench.ts";
 import type {
   BenchmarkScorecard,
+  CatalogEngineConfigSnapshot,
   FailureCategory,
   HarnessKind,
+  SessionReplayReport,
   SuiteKind,
   SweBenchPrediction,
   TaskEvaluationResult,
@@ -14,16 +16,57 @@ import type {
 interface UsageEventRow {
   apiKeyId?: string | null;
   modelId: string;
+  providerId?: string | null;
+  engine?: string | null;
+  engineVersion?: string | null;
   promptTokens: number;
   completionTokens: number;
+  cachedTokens?: number;
+  promptTokPerSec?: number;
+  generationTokPerSec?: number;
   ttftMs?: number;
   coldStartMs: number;
   totalLatencyMs: number;
 }
 
+export interface CatalogModelMetadata {
+  engine?: string;
+  engineConfig?: CatalogEngineConfigSnapshot;
+}
+
 export interface ProvisionedBenchKey {
   apiKeyId: string;
   apiKey: string;
+}
+
+export async function fetchCatalogModelMetadata(
+  controlPlaneUrl: string,
+  modelId: string,
+): Promise<CatalogModelMetadata | null> {
+  const baseUrl = controlPlaneUrl.replace(/\/+$/, "");
+  try {
+    const res = await fetch(`${baseUrl}/api/v1/models`);
+    if (!res.ok) return null;
+    const body = (await res.json()) as {
+      models?: Array<{
+        id?: string;
+        engine?: string;
+        engineConfig?: CatalogEngineConfigSnapshot;
+      }>;
+    };
+    const match = (body.models ?? []).find((m) => m.id === modelId);
+    if (!match) return null;
+    return {
+      ...(typeof match.engine === "string" && match.engine.length > 0
+        ? { engine: match.engine }
+        : {}),
+      ...(match.engineConfig && typeof match.engineConfig.contextLength === "number"
+        ? { engineConfig: match.engineConfig }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function provisionScopedBenchmarkKey(
@@ -107,33 +150,88 @@ export async function fetchControlPlaneTelemetry(
 
   let promptTokens = 0;
   let completionTokens = 0;
+  let cachedTokens = 0;
   let ttftSum = 0;
   let ttftCount = 0;
+  let warmOnlyTtftSum = 0;
+  let warmOnlyTtftCount = 0;
+  let coldAdjustedTtftSum = 0;
   let maxColdStartMs = 0;
   let totalGatewayLatencyMs = 0;
+  let promptTpsSum = 0;
+  let promptTpsCount = 0;
+  let genTpsSum = 0;
+  let genTpsCount = 0;
+  let observedEngine: string | undefined;
+  let observedEngineVersion: string | undefined;
 
   for (const r of rows) {
     promptTokens += r.promptTokens ?? 0;
     completionTokens += r.completionTokens ?? 0;
+    cachedTokens += r.cachedTokens ?? 0;
+    if (!observedEngine && typeof r.engine === "string" && r.engine.length > 0) {
+      observedEngine = r.engine;
+    }
+    if (
+      !observedEngineVersion &&
+      typeof r.engineVersion === "string" &&
+      r.engineVersion.length > 0
+    ) {
+      observedEngineVersion = r.engineVersion;
+    }
     const ttft = r.ttftMs ?? 0;
+    const cold = r.coldStartMs ?? 0;
     if (ttft > 0) {
       ttftSum += ttft;
       ttftCount += 1;
+      if (cold === 0) {
+        warmOnlyTtftSum += ttft;
+        warmOnlyTtftCount += 1;
+      }
+      coldAdjustedTtftSum += ttft > cold ? ttft - cold : ttft;
     }
-    if ((r.coldStartMs ?? 0) > maxColdStartMs) {
-      maxColdStartMs = r.coldStartMs ?? 0;
+    if (cold > maxColdStartMs) {
+      maxColdStartMs = cold;
+    }
+    if (typeof r.promptTokPerSec === "number" && r.promptTokPerSec > 0) {
+      promptTpsSum += r.promptTokPerSec;
+      promptTpsCount += 1;
+    }
+    if (typeof r.generationTokPerSec === "number" && r.generationTokPerSec > 0) {
+      genTpsSum += r.generationTokPerSec;
+      genTpsCount += 1;
     }
     totalGatewayLatencyMs += r.totalLatencyMs ?? 0;
   }
+
+  const cacheHitPct =
+    promptTokens > 0 ? Number(((cachedTokens / promptTokens) * 100).toFixed(1)) : 0;
+  const avgTtftMs = ttftCount > 0 ? Math.round(ttftSum / ttftCount) : 0;
+  const avgWarmTtftMs =
+    warmOnlyTtftCount > 0
+      ? Math.round(warmOnlyTtftSum / warmOnlyTtftCount)
+      : ttftCount > 0
+        ? Math.round(coldAdjustedTtftSum / ttftCount)
+        : 0;
+  const avgPromptTokPerSec =
+    promptTpsCount > 0 ? Number((promptTpsSum / promptTpsCount).toFixed(1)) : 0;
+  const avgGenerationTokPerSec = genTpsCount > 0 ? Number((genTpsSum / genTpsCount).toFixed(1)) : 0;
 
   return {
     eventsCount: rows.length,
     promptTokens,
     completionTokens,
     totalTokens: promptTokens + completionTokens,
-    avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : 0,
+    cachedTokens,
+    cacheHitPct,
+    avgTtftMs,
+    avgWarmTtftMs,
     maxColdStartMs,
     totalGatewayLatencyMs,
+    avgPromptTokPerSec,
+    avgGenerationTokPerSec,
+    ...(observedEngine ? { engine: observedEngine } : {}),
+    ...(observedEngineVersion ? { engineVersion: observedEngineVersion } : {}),
   };
 }
 
@@ -143,11 +241,15 @@ export function buildBenchmarkScorecard(params: {
   harness: HarnessKind;
   modelId: string;
   providerId?: string;
+  engine?: string;
+  engineVersion?: string;
+  engineConfig?: CatalogEngineConfigSnapshot;
   gatewayUrl: string;
   startedAt: string;
   completedAt: string;
   results: TaskEvaluationResult[];
   telemetry: TelemetrySummary;
+  sessionReplay?: SessionReplayReport;
 }): BenchmarkScorecard {
   const failureTaxonomy: Record<FailureCategory, number> = {
     empty_patch: 0,
@@ -168,6 +270,8 @@ export function buildBenchmarkScorecard(params: {
 
   const totalTasks = params.results.length;
   const passRatePct = totalTasks > 0 ? Number(((resolvedTasks / totalTasks) * 100).toFixed(2)) : 0;
+  const resolvedEngine = params.engine ?? params.telemetry.engine;
+  const resolvedEngineVersion = params.engineVersion ?? params.telemetry.engineVersion;
 
   return {
     runId: params.runId,
@@ -175,6 +279,9 @@ export function buildBenchmarkScorecard(params: {
     harness: params.harness,
     modelId: params.modelId,
     ...(params.providerId ? { providerId: params.providerId } : {}),
+    ...(resolvedEngine ? { engine: resolvedEngine } : {}),
+    ...(resolvedEngineVersion ? { engineVersion: resolvedEngineVersion } : {}),
+    ...(params.engineConfig ? { engineConfig: params.engineConfig } : {}),
     gatewayUrl: params.gatewayUrl,
     startedAt: params.startedAt,
     completedAt: params.completedAt,
@@ -183,17 +290,38 @@ export function buildBenchmarkScorecard(params: {
     passRatePct,
     failureTaxonomy,
     telemetry: params.telemetry,
+    ...(params.sessionReplay ? { sessionReplay: params.sessionReplay } : {}),
     results: params.results,
   };
 }
 
 export function renderScorecardMarkdown(scorecard: BenchmarkScorecard): string {
+  const cachedTokens = scorecard.telemetry.cachedTokens ?? 0;
+  const cacheHitPct = scorecard.telemetry.cacheHitPct ?? 0;
+  const avgWarmTtftMs = scorecard.telemetry.avgWarmTtftMs ?? scorecard.telemetry.avgTtftMs;
+  const avgPromptTps = scorecard.telemetry.avgPromptTokPerSec ?? 0;
+  const avgGenTps = scorecard.telemetry.avgGenerationTokPerSec ?? 0;
+
   const lines: string[] = [
     `# Benchmark Scorecard — \`${scorecard.modelId}\` (\`${scorecard.suite}\`)`,
     "",
     `- **Run ID:** \`${scorecard.runId}\``,
     `- **Harness:** \`${scorecard.harness}\``,
     ...(scorecard.providerId ? [`- **Provider:** \`${scorecard.providerId}\``] : []),
+    ...(scorecard.engine
+      ? [
+          `- **Engine:** \`${scorecard.engine}\`${scorecard.engineVersion ? ` (\`${scorecard.engineVersion}\`)` : ""}`,
+        ]
+      : []),
+    ...(scorecard.engineConfig
+      ? [
+          `- **Context Length:** \`${scorecard.engineConfig.contextLength}\`${
+            scorecard.engineConfig.extraArgs && scorecard.engineConfig.extraArgs.length > 0
+              ? ` | **Extra Args:** \`${scorecard.engineConfig.extraArgs.join(" ")}\``
+              : ""
+          }`,
+        ]
+      : []),
     `- **Gateway:** \`${scorecard.gatewayUrl}\``,
     `- **Window:** \`${scorecard.startedAt}\` → \`${scorecard.completedAt}\``,
     "",
@@ -204,12 +332,34 @@ export function renderScorecardMarkdown(scorecard: BenchmarkScorecard): string {
     `| **% Resolved** | **${scorecard.passRatePct.toFixed(2)}%** (${scorecard.resolvedTasks}/${scorecard.totalTasks}) |`,
     `| **Inference Requests** | ${scorecard.telemetry.eventsCount} |`,
     `| **Prompt Tokens** | ${scorecard.telemetry.promptTokens} |`,
+    `| **Cached Prompt Tokens** | ${cachedTokens} (${cacheHitPct.toFixed(1)}%) |`,
     `| **Completion Tokens** | ${scorecard.telemetry.completionTokens} |`,
     `| **Total Tokens** | ${scorecard.telemetry.totalTokens} |`,
     `| **Average TTFT** | ${scorecard.telemetry.avgTtftMs} ms |`,
+    `| **Average Warm TTFT** | ${avgWarmTtftMs} ms |`,
     `| **Max Cold-Start Latency** | ${scorecard.telemetry.maxColdStartMs} ms |`,
+    `| **Average Prompt Speed** | ${avgPromptTps > 0 ? `${avgPromptTps.toFixed(1)} tok/s` : "n/a"} |`,
+    `| **Average Generation Speed** | ${avgGenTps > 0 ? `${avgGenTps.toFixed(1)} tok/s` : "n/a"} |`,
     `| **Total Gateway Latency** | ${scorecard.telemetry.totalGatewayLatencyMs} ms |`,
     "",
+  ];
+
+  if (scorecard.sessionReplay && scorecard.sessionReplay.tiers.length > 0) {
+    lines.push(
+      "## Multi-Stream Session Replay",
+      "",
+      "| Streams | Requests | Cold TTFT | Warm TTFT (avg / p50) | Cached Tokens | Prompt tok/s | Stream Gen tok/s | Cluster Gen tok/s |",
+      "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    );
+    for (const tier of scorecard.sessionReplay.tiers) {
+      lines.push(
+        `| \`${tier.streams}\` | ${tier.completedRequests}/${tier.totalRequests} | ${tier.coldTtftMs} ms | ${tier.avgWarmTtftMs} ms / ${tier.p50WarmTtftMs} ms | ${tier.cachedTokens} (${tier.cacheHitPct.toFixed(1)}%) | ${tier.avgPromptTokPerSec.toFixed(1)} | ${tier.avgGenerationTokPerSec.toFixed(1)} | **${tier.clusterGenerationTokPerSec.toFixed(1)}** |`,
+      );
+    }
+    lines.push("");
+  }
+
+  lines.push(
     "## Failure Taxonomy",
     "",
     "| Category | Count |",
@@ -224,7 +374,7 @@ export function renderScorecardMarkdown(scorecard: BenchmarkScorecard): string {
     "",
     "| Instance ID | Language | Status | Turns | Duration (ms) |",
     "| :--- | :--- | :--- | :--- | :--- |",
-  ];
+  );
 
   for (const r of scorecard.results) {
     lines.push(

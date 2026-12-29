@@ -437,6 +437,22 @@ abstract class SubprocessCliHarness implements HarnessAdapter {
   }
 }
 
+export const DEFAULT_HARNESS_CONTEXT_LENGTH = 32768;
+
+function resolveHarnessContext(opts: HarnessRunOptions): {
+  contextLength: number;
+  maxOutputTokens: number;
+} {
+  const contextLength =
+    typeof opts.contextLength === "number" &&
+    Number.isInteger(opts.contextLength) &&
+    opts.contextLength > 0
+      ? opts.contextLength
+      : DEFAULT_HARNESS_CONTEXT_LENGTH;
+  const maxOutputTokens = Math.min(8192, Math.max(512, Math.floor(contextLength / 4)));
+  return { contextLength, maxOutputTokens };
+}
+
 export class OpenCodeHarness extends SubprocessCliHarness {
   readonly kind = "opencode" as const;
 
@@ -444,6 +460,7 @@ export class OpenCodeHarness extends SubprocessCliHarness {
     isolatedHome: string,
     opts: HarnessRunOptions,
   ): Promise<string[]> {
+    const { contextLength, maxOutputTokens } = resolveHarnessContext(opts);
     const cfgDir = join(isolatedHome, ".config", "opencode");
     await mkdir(cfgDir, { recursive: true });
     await writeFile(
@@ -452,6 +469,9 @@ export class OpenCodeHarness extends SubprocessCliHarness {
         {
           $schema: "https://opencode.ai/config.json",
           model: `neargpu/${opts.modelId}`,
+          compaction: {
+            background: false,
+          },
           provider: {
             neargpu: {
               npm: "@ai-sdk/openai-compatible",
@@ -464,7 +484,7 @@ export class OpenCodeHarness extends SubprocessCliHarness {
                 [opts.modelId]: {
                   name: opts.modelId,
                   tool_call: true,
-                  limit: { context: 32768, output: 8192 },
+                  limit: { context: contextLength, output: maxOutputTokens },
                 },
               },
             },
@@ -488,6 +508,7 @@ export class PiHarness extends SubprocessCliHarness {
     isolatedHome: string,
     opts: HarnessRunOptions,
   ): Promise<string[]> {
+    const { contextLength, maxOutputTokens } = resolveHarnessContext(opts);
     const cfgDir = join(isolatedHome, ".pi", "agent");
     await mkdir(cfgDir, { recursive: true });
     await writeFile(
@@ -504,8 +525,8 @@ export class PiHarness extends SubprocessCliHarness {
                 {
                   id: opts.modelId,
                   name: opts.modelId,
-                  contextWindow: 32768,
-                  maxTokens: 8192,
+                  contextWindow: contextLength,
+                  maxTokens: maxOutputTokens,
                   input: ["text"],
                 },
               ],
@@ -530,6 +551,7 @@ export class FxHarness extends SubprocessCliHarness {
     isolatedHome: string,
     opts: HarnessRunOptions,
   ): Promise<string[]> {
+    const { contextLength, maxOutputTokens } = resolveHarnessContext(opts);
     const cfgDir = join(isolatedHome, ".fx");
     await mkdir(cfgDir, { recursive: true });
     await writeFile(
@@ -544,8 +566,8 @@ export class FxHarness extends SubprocessCliHarness {
               auth: { type: "bearer", env: "NGPU_API_KEY" },
               model_metadata: {
                 [opts.modelId]: {
-                  context_window: 32768,
-                  max_output_tokens: 8192,
+                  context_window: contextLength,
+                  max_output_tokens: maxOutputTokens,
                   supports_tool_use: true,
                 },
               },

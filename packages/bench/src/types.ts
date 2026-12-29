@@ -1,11 +1,19 @@
 export type HarnessKind = "agent-loop" | "opencode" | "pi" | "fx";
 
-export type SuiteKind = "local-polyglot" | "swebench";
+export type SuiteKind = "local-polyglot" | "swebench" | "session-replay";
 
 export type FailureCategory =
   "empty_patch" | "apply_failed" | "test_failed" | "timeout" | "harness_error";
 
 export type TaskOutcomeStatus = "resolved" | FailureCategory;
+
+export interface CatalogEngineConfigSnapshot {
+  contextLength: number;
+  toolCallGrammar?: boolean;
+  cacheReuseTokens?: number;
+  speculativeDecoding?: Record<string, unknown>;
+  extraArgs?: string[];
+}
 
 export interface BenchTask {
   instanceId: string;
@@ -36,6 +44,7 @@ export interface HarnessRunOptions {
   problemStatement: string;
   timeoutMs: number;
   maxTurns?: number;
+  contextLength?: number;
   binaryOverride?: string;
 }
 
@@ -69,14 +78,66 @@ export interface SweBenchPrediction {
   model_patch: string;
 }
 
+export interface SessionReplayMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content?: string | null;
+  tool_calls?: unknown[];
+  tool_call_id?: string;
+}
+
+export interface SessionReplayFixture {
+  id: string;
+  description?: string;
+  system?: string;
+  tools?: unknown[];
+  /** Each entry is the user/tool message(s) appended on that turn onto the growing conversation history. */
+  turns: SessionReplayMessage[][];
+}
+
+export interface SessionReplayTierSummary {
+  streams: number;
+  turnsPerStream: number;
+  totalRequests: number;
+  completedRequests: number;
+  failedRequests: number;
+  wallClockMs: number;
+  coldTtftMs: number;
+  avgTtftMs: number;
+  avgWarmTtftMs: number;
+  p50WarmTtftMs: number;
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  cacheHitPct: number;
+  avgPromptTokPerSec: number;
+  avgGenerationTokPerSec: number;
+  clusterGenerationTokPerSec: number;
+}
+
+export interface SessionReplayReport {
+  fixtureId: string;
+  modelId: string;
+  providerId?: string;
+  engine?: string;
+  engineVersion?: string;
+  tiers: SessionReplayTierSummary[];
+}
+
 export interface TelemetrySummary {
   eventsCount: number;
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cachedTokens?: number;
+  cacheHitPct?: number;
   avgTtftMs: number;
+  avgWarmTtftMs?: number;
   maxColdStartMs: number;
   totalGatewayLatencyMs: number;
+  avgPromptTokPerSec?: number;
+  avgGenerationTokPerSec?: number;
+  engine?: string;
+  engineVersion?: string;
 }
 
 export interface BenchmarkScorecard {
@@ -85,6 +146,9 @@ export interface BenchmarkScorecard {
   harness: HarnessKind;
   modelId: string;
   providerId?: string;
+  engine?: string;
+  engineVersion?: string;
+  engineConfig?: CatalogEngineConfigSnapshot;
   gatewayUrl: string;
   startedAt: string;
   completedAt: string;
@@ -93,5 +157,6 @@ export interface BenchmarkScorecard {
   passRatePct: number;
   failureTaxonomy: Record<FailureCategory, number>;
   telemetry: TelemetrySummary;
+  sessionReplay?: SessionReplayReport;
   results: TaskEvaluationResult[];
 }
