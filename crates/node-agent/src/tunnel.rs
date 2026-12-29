@@ -1,4 +1,7 @@
-use crate::sync_and_start_engine;
+use crate::{
+    engine::{StderrTail, describe_exit},
+    sync_and_start_engine,
+};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -10,13 +13,15 @@ use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
     collections::HashMap,
+    io,
     path::PathBuf,
     pin::Pin,
+    process::ExitStatus,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     process::Child,
     sync::mpsc,
@@ -30,6 +35,9 @@ use tokio_tungstenite::{
 use tracing::{info, warn};
 
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How long a standby node keeps the replies of an engine that has gone open for its `EngineExited`.
+const ENGINE_EXIT_WAIT: Duration = Duration::from_secs(10);
 
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
@@ -97,6 +105,15 @@ pub struct SpawnedLocalEngine {
     pub child: Option<Child>,
     pub companion_child: Option<Child>,
     pub soft_release_on_stop: bool,
+    pub stderr_tail: Option<StderrTail>,
+}
+
+/// Waits until a process has ended, or forever when there is none.
+async fn end_of(child: &mut Option<Child>) -> io::Result<ExitStatus> {
+    match child {
+        Some(child) => child.wait().await,
+        None => std::future::pending().await,
+    }
 }
 
 impl SpawnedLocalEngine {
@@ -106,6 +123,22 @@ impl SpawnedLocalEngine {
             child: Some(running.child),
             companion_child: running.companion_child,
             soft_release_on_stop: running.soft_release_on_stop,
+            stderr_tail: running.stderr_tail,
+        }
+    }
+
+    /// Waits until one of the engine's processes ends without having been asked to, and says how.
+    pub async fn exited(&mut self) -> String {
+        let status = tokio::select! {
+            status = end_of(&mut self.child) => status,
+            status = end_of(&mut self.companion_child) => status,
+        };
+        match status {
+            Ok(status) => {
+                let how = describe_exit(status, self.stderr_tail.as_mut()).await;
+                format!("the engine {how}")
+            }
+            Err(err) => format!("the engine cannot be watched: {err}"),
         }
     }
 
@@ -114,8 +147,12 @@ impl SpawnedLocalEngine {
     }
 
     pub async fn stop_with_grace(&mut self, grace: Duration) {
+        let is_running = self
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
         if self.soft_release_on_stop
-            && self.child.is_some()
+            && is_running
             && (self.base_url.starts_with("http://") || self.base_url.starts_with("https://"))
         {
             let release_url = format!("{}/v1/memory/release", self.base_url.trim_end_matches('/'));
@@ -245,6 +282,24 @@ struct TunnelHttpForwardParams {
     body_b64: String,
     header_timeout: Duration,
     stream_idle_timeout: Duration,
+    engine_exit_wait: Duration,
+}
+
+/// Asks for the engine's health page and waits for the first byte of any answer.
+async fn ask_engine(base_url: &str) -> io::Result<u8> {
+    let address = base_url.trim_start_matches("http://").trim_end_matches('/');
+    let mut engine = TcpStream::connect(address).await?;
+    engine.write_all(b"GET /health HTTP/1.0\r\n\r\n").await?;
+    engine.read_u8().await
+}
+
+/// Waits when the engine gives no answers any more. Its connections close a moment before the process has
+/// ended, and a reply that ends right then would leave the client without the reason.
+async fn wait_if_engine_has_gone(base_url: &str, engine_exit_wait: Duration) {
+    let answer = tokio::time::timeout(Duration::from_secs(1), ask_engine(base_url)).await;
+    if let Ok(Err(_)) = answer {
+        tokio::time::sleep(engine_exit_wait).await;
+    }
 }
 
 async fn forward_http_request_to_local_engine(
@@ -260,6 +315,7 @@ async fn forward_http_request_to_local_engine(
         body_b64,
         header_timeout,
         stream_idle_timeout,
+        engine_exit_wait,
     } = params;
 
     let body_bytes = match BASE64.decode(body_b64.as_bytes()) {
@@ -282,6 +338,7 @@ async fn forward_http_request_to_local_engine(
     let resp = match tokio::time::timeout(header_timeout, req.send()).await {
         Ok(Ok(r)) => r,
         Ok(Err(err)) => {
+            wait_if_engine_has_gone(&local_base_url, engine_exit_wait).await;
             let _ = out_tx.send(NodeToGatewayFrame::HttpResponseEnd {
                 stream_id,
                 error: Some(format!("local engine request failed: {err}")),
@@ -327,6 +384,8 @@ async fn forward_http_request_to_local_engine(
         return;
     }
 
+    // Since HTTP/1.1, a reply that breaks off can be told from one that is complete
+    let ends_by_closing = resp.version() < reqwest::Version::HTTP_11;
     let mut byte_stream = resp.bytes_stream();
     loop {
         match tokio::time::timeout(stream_idle_timeout, byte_stream.next()).await {
@@ -342,6 +401,7 @@ async fn forward_http_request_to_local_engine(
                 }
             }
             Ok(Some(Err(err))) => {
+                wait_if_engine_has_gone(&local_base_url, engine_exit_wait).await;
                 let _ = out_tx.send(NodeToGatewayFrame::HttpResponseEnd {
                     stream_id,
                     error: Some(format!("local engine stream read error: {err}")),
@@ -362,6 +422,9 @@ async fn forward_http_request_to_local_engine(
         }
     }
 
+    if ends_by_closing {
+        wait_if_engine_has_gone(&local_base_url, engine_exit_wait).await;
+    }
     let _ = out_tx.send(NodeToGatewayFrame::HttpResponseEnd {
         stream_id,
         error: None,
@@ -608,6 +671,18 @@ async fn run_single_standby_session(
                     }
                 }
             }
+            message = async {
+                active_engine.as_mut().unwrap().1.exited().await
+            }, if active_engine.is_some() => {
+                let (worker_id, mut engine) = active_engine.take().unwrap();
+                warn!(worker_id = %worker_id, "{message}");
+                let report = NodeToGatewayFrame::EngineExited { worker_id, message };
+                let sent = sink.send(Message::Text(serde_json::to_string(&report)?.into())).await;
+                engine.stop().await;
+                if let Err(e) = sent {
+                    break Err(anyhow!("tunnel send failed: {e}"));
+                }
+            }
             incoming = stream.next() => {
                 match incoming {
                     Some(Ok(Message::Text(txt))) => {
@@ -661,6 +736,7 @@ async fn run_single_standby_session(
                                             body_b64,
                                             header_timeout,
                                             stream_idle_timeout,
+                                            engine_exit_wait: ENGINE_EXIT_WAIT,
                                         },
                                     );
                                 } else {
@@ -766,6 +842,8 @@ pub async fn run_ephemeral_worker_tunnel(
                                         body_b64,
                                         header_timeout,
                                         stream_idle_timeout,
+                                        // Nobody reports it here
+                                        engine_exit_wait: Duration::ZERO,
                                     },
                                 );
                             }
@@ -799,11 +877,7 @@ pub async fn run_ephemeral_worker_tunnel(
 mod tests {
     use super::*;
     use neargpu_protocol::{EngineKind, ModelEngineConfig};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        process::Command,
-    };
+    use tokio::{net::TcpListener, process::Command};
     use tokio_tungstenite::accept_async;
 
     async fn drain_http_request(socket: &mut TcpStream) {
@@ -881,6 +955,7 @@ mod tests {
             child: Some(child),
             companion_child: None,
             soft_release_on_stop: false,
+            stderr_tail: None,
         };
 
         let started = tokio::time::Instant::now();
@@ -892,6 +967,27 @@ mod tests {
         assert!(spawned.child.is_none());
 
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+    }
+
+    #[tokio::test]
+    async fn an_engine_has_stopped_when_either_of_its_processes_ends() {
+        let process = |script: &str| {
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", script]).kill_on_drop(true);
+            Some(shell.spawn().unwrap())
+        };
+        for (main, companion) in [("exit 3", "exec sleep 30"), ("exec sleep 30", "exit 3")] {
+            let mut engine = SpawnedLocalEngine {
+                base_url: "http://127.0.0.1:1".to_string(),
+                child: process(main),
+                companion_child: process(companion),
+                soft_release_on_stop: false,
+                stderr_tail: None,
+            };
+            let exit = tokio::time::timeout(Duration::from_secs(5), engine.exited()).await;
+            assert_eq!(exit.unwrap(), "the engine stopped (exit status: 3)");
+            engine.stop_with_grace(Duration::from_millis(500)).await;
+        }
     }
 
     #[tokio::test]
@@ -951,6 +1047,7 @@ mod tests {
                 body_b64: BASE64.encode(b"{}"),
                 header_timeout: Duration::from_secs(2),
                 stream_idle_timeout: Duration::from_millis(250),
+                engine_exit_wait: Duration::ZERO,
             },
         )
         .await;
@@ -987,6 +1084,7 @@ mod tests {
                 body_b64: BASE64.encode(b"{}"),
                 header_timeout: Duration::from_secs(2),
                 stream_idle_timeout: Duration::from_millis(180),
+                engine_exit_wait: Duration::ZERO,
             },
         )
         .await;
@@ -1044,6 +1142,7 @@ mod tests {
                     child: None,
                     companion_child: None,
                     soft_release_on_stop: false,
+                    stderr_tail: None,
                 })
             }
         }

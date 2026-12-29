@@ -476,6 +476,7 @@ mod tests {
                     child: None,
                     companion_child: None,
                     soft_release_on_stop: false,
+                    stderr_tail: None,
                 })
             }
         }

@@ -346,6 +346,9 @@ pub enum NodeToGatewayFrame {
         request_id: String,
         worker_id: String,
     },
+    /// The engine of a standby node ended without a `StopEngine`.
+    #[serde(rename_all = "camelCase")]
+    EngineExited { worker_id: String, message: String },
     #[serde(rename_all = "camelCase")]
     HttpResponseHead {
         stream_id: String,

@@ -66,8 +66,12 @@ A standby worker SHALL keep reading its tunnel while it downloads weights and st
 - **THEN** the worker SHALL wait for the running download instead of fetching the same file a second time, and SHALL start the engine from the finished file
 
 ### Requirement: Reporting Engines That Stop by Themselves
-A standby worker SHALL watch the processes of its running engine, and SHALL send `engineExited` with the worker ID and the reason when one of them exits without having been asked to. It SHALL then stop what is left of that engine and stay connected for the next `SpawnEngine`.
+A standby worker SHALL watch the processes of its running engine, and SHALL send `engineExited` with the worker ID and the reason when one of them exits without having been asked to. It SHALL then stop what is left of that engine and stay connected for the next `SpawnEngine`. It SHALL NOT report a reply as ended before `engineExited` when the reply broke off because the engine had gone.
 
 #### Scenario: An engine is killed by the operating system
 - **WHEN** the engine process of a standby worker is killed after `EngineReady`
 - **THEN** the worker SHALL send `engineExited` with the exit status at once, and a later `SpawnEngine` SHALL start a new engine
+
+#### Scenario: An engine crashes in the middle of its own reply
+- **WHEN** an engine that speaks HTTP/1.0 dies after it has sent a part of a reply
+- **THEN** the worker SHALL send `engineExited` instead of a normal end of that reply

@@ -12,6 +12,7 @@ use axum::{
     http::{HeaderValue, StatusCode},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt, StreamExt};
 use neargpu_protocol::{
     DeploymentRecord, EngineKind, GatewayToNodeFrame, ModelEngineConfig, ModelRecord,
@@ -30,6 +31,7 @@ use tokio_tungstenite::{
 };
 
 const PATIENCE: Duration = Duration::from_secs(5);
+const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
 
 /// A Gateway that serves one model on standby nodes.
 struct TestGateway {
@@ -155,12 +157,21 @@ impl TestGateway {
             rdma_device: None,
         })
         .await;
+        self.until_free(node_id).await;
+        node
+    }
+
+    /// Waits until a node is connected and runs no engine.
+    async fn until_free(&self, node_id: &str) {
         let deadline = Instant::now() + PATIENCE;
-        while !self.nodes().await.iter().any(|(id, _)| id == node_id) {
-            assert!(Instant::now() < deadline, "{node_id} did not join");
+        while !self.nodes().await.contains(&(node_id.to_string(), false)) {
+            assert!(Instant::now() < deadline, "{node_id} is missing or busy");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        node
+    }
+
+    async fn is_warm(&self) -> bool {
+        self.coordinator.has_warm_worker("model-1").await
     }
 
     /// The connected nodes, and whether each of them runs or starts an engine.
@@ -211,14 +222,17 @@ impl Node {
     }
 
     async fn next(&mut self) -> GatewayToNodeFrame {
-        loop {
-            let message = timeout(PATIENCE, self.socket.next())
-                .await
-                .expect("the Gateway sent nothing");
-            if let Message::Text(text) = message.unwrap().unwrap() {
-                return serde_json::from_str(&text).unwrap();
+        let text = async {
+            loop {
+                if let Message::Text(text) = self.socket.next().await.unwrap().unwrap() {
+                    break text;
+                }
             }
-        }
+        };
+        let text = timeout(PATIENCE, text)
+            .await
+            .expect("the Gateway sent nothing");
+        serde_json::from_str(&text).unwrap()
     }
 
     async fn expect_spawn(&mut self) -> Spawn {
@@ -252,20 +266,65 @@ impl Node {
         .await;
     }
 
-    async fn expect_stop(&mut self) {
+    async fn engine_exited(&mut self, spawn: &Spawn) {
+        self.send(NodeToGatewayFrame::EngineExited {
+            worker_id: spawn.worker_id.clone(),
+            message: KILLED.to_string(),
+        })
+        .await;
+    }
+
+    /// Waits for a chat request and returns the ID that its reply needs.
+    async fn expect_request(&mut self) -> String {
+        match self.next().await {
+            GatewayToNodeFrame::HttpRequest { stream_id, .. } => stream_id,
+            other => panic!("expected HttpRequest, got {other:?}"),
+        }
+    }
+
+    async fn begin_reply(&mut self, stream_id: &str, content_type: &str, text: &str) {
+        self.send(NodeToGatewayFrame::HttpResponseHead {
+            stream_id: stream_id.to_string(),
+            status: 200,
+            content_type: content_type.to_string(),
+            server: None,
+        })
+        .await;
+        self.send(NodeToGatewayFrame::HttpResponseChunk {
+            stream_id: stream_id.to_string(),
+            chunk_b64: BASE64.encode(text),
+        })
+        .await;
+    }
+
+    /// Answers the next request with a complete reply that is not streamed.
+    async fn answer_request(&mut self) {
+        let stream_id = self.expect_request().await;
+        self.begin_reply(&stream_id, "application/json", "{}").await;
+        self.send(NodeToGatewayFrame::HttpResponseEnd {
+            stream_id,
+            error: None,
+        })
+        .await;
+    }
+
+    /// Waits until the Gateway wants the engine to stop, and returns the answer that it waits for.
+    async fn expect_stop_request(&mut self) -> NodeToGatewayFrame {
         match self.next().await {
             GatewayToNodeFrame::StopEngine {
                 request_id,
                 worker_id,
-            } => {
-                self.send(NodeToGatewayFrame::EngineStopped {
-                    request_id,
-                    worker_id,
-                })
-                .await;
-            }
+            } => NodeToGatewayFrame::EngineStopped {
+                request_id,
+                worker_id,
+            },
             other => panic!("expected StopEngine, got {other:?}"),
         }
+    }
+
+    async fn expect_stop(&mut self) {
+        let stopped = self.expect_stop_request().await;
+        self.send(stopped).await;
     }
 }
 
@@ -351,4 +410,158 @@ async fn a_single_node_is_told_to_stop_when_its_start_takes_too_long() {
         "{body}"
     );
     assert_eq!(gateway.nodes().await, [("mac-0".to_string(), false)]);
+}
+
+#[tokio::test]
+async fn a_gang_start_fails_when_a_member_that_was_ready_goes_away() {
+    let gateway = TestGateway::start("gang://mac-0,mac-1").await;
+    let mut mac_0 = gateway.join("mac-0").await;
+    let mut mac_1 = gateway.join("mac-1").await;
+
+    // Its engine stops while the other one is still loading
+    let reply = gateway.ask(false);
+    let _still_loading = mac_0.expect_spawn().await;
+    let spawn = mac_1.expect_spawn().await;
+    mac_1.engine_ready(&spawn).await;
+    mac_1.engine_exited(&spawn).await;
+    tokio::join!(mac_0.expect_stop(), mac_1.expect_stop());
+    let (_, body) = finished(reply).await;
+    assert!(
+        body.contains(&format!(
+            "gang member 'mac-1' failed booting engine: {KILLED}; still starting: 'mac-0'"
+        )),
+        "{body}"
+    );
+    assert!(!gateway.is_warm().await);
+
+    // Its connection breaks, before and after it was ready
+    for was_ready in [false, true] {
+        let reply = gateway.ask(false);
+        let _still_loading = mac_0.expect_spawn().await;
+        let spawn = mac_1.expect_spawn().await;
+        if was_ready {
+            mac_1.engine_ready(&spawn).await;
+        }
+        drop(mac_1);
+        mac_0.expect_stop().await;
+        let (_, body) = finished(reply).await;
+        assert!(
+            body.contains(
+                "failed: gang member 'mac-1' failed booting engine: tunnel disconnected; \
+                 still starting: 'mac-0'"
+            ),
+            "{body}"
+        );
+        mac_1 = gateway.join("mac-1").await;
+    }
+}
+
+#[tokio::test]
+async fn a_gang_starts_again_after_one_of_its_engines_stopped() {
+    let gateway = TestGateway::start("gang://mac-0,mac-1").await;
+    let mut mac_0 = gateway.join("mac-0").await;
+    let mut mac_1 = gateway.join("mac-1").await;
+
+    // The follower crashes while the client waits for its reply
+    let reply = gateway.ask(false);
+    let spawn_0 = mac_0.expect_spawn().await;
+    let old_spawn = mac_1.expect_spawn().await;
+    mac_0.engine_ready(&spawn_0).await;
+    mac_1.engine_ready(&old_spawn).await;
+    let _unanswered = mac_0.expect_request().await;
+    mac_1.engine_exited(&old_spawn).await;
+    mac_1.expect_stop().await;
+    let stopped = mac_0.expect_stop_request().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !reply.is_finished(),
+        "a client that tries again now finds mac-0 busy"
+    );
+    mac_0.send(stopped).await;
+    let (status, body) = finished(reply).await;
+    assert_eq!(status, 502);
+    assert!(
+        body.contains(&format!("standby node 'mac-1' failed: {KILLED}")),
+        "{body}"
+    );
+
+    // The client tries again at once
+    let reply = gateway.ask(false);
+    let spawn_0 = mac_0.expect_spawn().await;
+    let spawn_1 = mac_1.expect_spawn().await;
+    mac_0.engine_ready(&spawn_0).await;
+    mac_1.engine_ready(&spawn_1).await;
+    mac_0.answer_request().await;
+    assert_eq!(finished(reply).await, (200, "{}".to_string()));
+
+    // A late report about the first engine changes nothing
+    mac_1.engine_exited(&old_spawn).await;
+    let reply = gateway.ask(false);
+    mac_0.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_single_node_starts_again_after_its_engine_stopped() {
+    let gateway = TestGateway::start("node://mac-0").await;
+    let mut mac_0 = gateway.join("mac-0").await;
+
+    for _ in 0..2 {
+        let reply = gateway.ask(false);
+        let spawn = mac_0.expect_spawn().await;
+        mac_0.engine_ready(&spawn).await;
+        mac_0.answer_request().await;
+        assert_eq!(finished(reply).await.0, 200);
+
+        mac_0.engine_exited(&spawn).await;
+        mac_0.expect_stop().await;
+        gateway.until_free("mac-0").await;
+        assert!(!gateway.is_warm().await);
+    }
+}
+
+#[tokio::test]
+async fn a_worker_that_ended_during_its_start_gets_no_requests() {
+    let gateway = TestGateway::start("node://mac-0").await;
+    let mut mac_0 = gateway.join("mac-0").await;
+
+    let reply = gateway.ask(false);
+    let spawn = mac_0.expect_spawn().await;
+    let (stopped, ()) = tokio::join!(
+        gateway
+            .coordinator
+            .tunnels
+            .stop_standby_worker(&spawn.worker_id),
+        mac_0.expect_stop()
+    );
+    stopped.unwrap();
+    mac_0.engine_ready(&spawn).await;
+    let (_, body) = finished(reply).await;
+    assert!(
+        body.contains("an engine stopped right after its start"),
+        "{body}"
+    );
+    assert!(!gateway.is_warm().await);
+}
+
+#[tokio::test]
+async fn a_node_that_connects_anew_is_not_stopped_on_behalf_of_its_old_connection() {
+    let gateway = TestGateway::start("node://mac-0").await;
+    let mut old_connection = gateway.join("mac-0").await;
+    let reply = gateway.ask(false);
+    let spawn = old_connection.expect_spawn().await;
+    old_connection.engine_ready(&spawn).await;
+    old_connection.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+
+    let mut new_connection = gateway.join("mac-0").await;
+    drop(old_connection);
+    let deadline = Instant::now() + PATIENCE;
+    while gateway.is_warm().await {
+        assert!(Instant::now() < deadline, "the old worker is still in use");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _reply = gateway.ask(false);
+    let _spawn = new_connection.expect_spawn().await;
 }

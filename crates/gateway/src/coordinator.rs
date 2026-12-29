@@ -1043,7 +1043,21 @@ impl ScaleToZeroCoordinator {
                     .await
                 {
                     Ok(Some((node_id, worker_id))) => {
-                        let worker = Arc::new(WarmWorker {
+                        let slot = self.slot_for(&topo.model.id);
+                        let mut guard = slot.lock().await;
+                        // An engine may have stopped again already. A worker that ends is taken out of the
+                        // slot under this lock, so checking here means that it cannot be added afterwards.
+                        if !self.tunnels.has_standby_worker(&worker_id) {
+                            let msg = format!(
+                                "provider '{}' (remote-node) standby wake failed: \
+                                 an engine stopped right after its start",
+                                candidate.id
+                            );
+                            warn!(model_id = %topo.model.id, "{}", msg);
+                            attempt_errors.push(msg);
+                            continue;
+                        }
+                        guard.workers.push(Arc::new(WarmWorker {
                             worker_id: worker_id.clone(),
                             provider_instance_id: std::sync::RwLock::new(node_id),
                             deployment_id: topo.deployment.id,
@@ -1056,10 +1070,7 @@ impl ScaleToZeroCoordinator {
                             idle_timeout_sec: idle_override,
                             in_flight: AtomicUsize::new(0),
                             last_active_ms: AtomicU64::new(now_epoch_ms()),
-                        });
-                        let slot = self.slot_for(&topo.model.id);
-                        let mut guard = slot.lock().await;
-                        guard.workers.push(worker);
+                        }));
                         {
                             let ts = guard.target_state_mut(&target_key);
                             ts.provisioning_count = ts.provisioning_count.saturating_sub(1);

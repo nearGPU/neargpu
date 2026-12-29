@@ -1,6 +1,8 @@
-//! Runs the real worker with an engine that never finishes loading, and checks that the engine goes
-//! away when the worker stops, or when the Gateway gives up on it.
+//! Runs the real worker with small scripts as its engine. Checks that an engine that is still loading
+//! goes away when the worker stops or the Gateway gives up on it, and that the worker reports an
+//! engine that ends by itself.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt, StreamExt};
 use neargpu_protocol::{
     EngineKind, GatewayToNodeFrame, ModelEngineConfig, NodeToGatewayFrame, WorkerBootstrapPayload,
@@ -21,6 +23,41 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const LOADING_ENGINE: &str = r#"#!/bin/sh
 echo $$ > "$ENGINE_PID_FILE.tmp" && mv "$ENGINE_PID_FILE.tmp" "$ENGINE_PID_FILE"
 exec sleep 600
+"#;
+
+/// Ready at once. It answers over HTTP/1.0 like `mlx-lm`, where a crash looks like the end of a reply, or
+/// in chunks like `llama-server`, and crashes when it is asked to.
+const READY_ENGINE: &str = r#"#!/bin/sh
+echo $$ > "$ENGINE_PID_FILE.tmp" && mv "$ENGINE_PID_FILE.tmp" "$ENGINE_PID_FILE"
+while [ "$1" != --port ]; do shift; done
+exec python3 -c '
+import http.server, os, signal, socket, sys, time
+
+class Engine(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):
+        request = self.rfile.read(int(self.headers["Content-Length"]))
+        if request == b"crash before the reply":
+            os.kill(os.getpid(), signal.SIGKILL)
+        in_chunks = request == b"crash in a reply in chunks"
+        if in_chunks:
+            self.protocol_version = "HTTP/1.1"
+        self.send_response(200)
+        if in_chunks:
+            self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.write(b"9\r\nsome text\r\n" if in_chunks else b"some text")
+        if request.startswith(b"crash"):
+            # A process that dies closes its connections first, and then stops accepting new ones
+            self.connection.shutdown(socket.SHUT_RDWR)
+            time.sleep(0.05)
+            os.kill(os.getpid(), signal.SIGKILL)
+
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Engine).serve_forever()
+' "$2"
 "#;
 
 /// A storage with one small model. It counts how often the weights are requested, and holds them
@@ -115,7 +152,7 @@ struct Workplace {
 impl Workplace {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "ngpu-stop-while-loading-{name}-{}",
+            "ngpu-engine-lifecycle-{name}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -237,14 +274,45 @@ impl StandbyNode {
         .await;
     }
 
-    async fn answer(&mut self) -> NodeToGatewayFrame {
-        loop {
-            let message = timeout(PATIENCE, self.0.next())
-                .await
-                .expect("the worker did not answer");
-            if let Message::Text(text) = message.unwrap().unwrap() {
-                return serde_json::from_str(&text).unwrap();
+    async fn request(&mut self, body: &str) {
+        self.send(GatewayToNodeFrame::HttpRequest {
+            stream_id: "reply".to_string(),
+            path: "/v1/chat/completions".to_string(),
+            headers: vec![],
+            body_b64: BASE64.encode(body),
+        })
+        .await;
+    }
+
+    async fn expect_some_text(&mut self) {
+        let head = self.answer().await;
+        assert!(matches!(head, NodeToGatewayFrame::HttpResponseHead { .. }));
+        match self.answer().await {
+            NodeToGatewayFrame::HttpResponseChunk { chunk_b64, .. } => {
+                assert_eq!(chunk_b64, BASE64.encode("some text"));
             }
+            other => panic!("expected some text, got {other:?}"),
+        }
+    }
+
+    async fn answer(&mut self) -> NodeToGatewayFrame {
+        let text = async {
+            loop {
+                if let Message::Text(text) = self.0.next().await.unwrap().unwrap() {
+                    break text;
+                }
+            }
+        };
+        let text = timeout(PATIENCE, text)
+            .await
+            .expect("the worker did not answer");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn expect_ready(&mut self, request: &str) {
+        match self.answer().await {
+            NodeToGatewayFrame::EngineReady { request_id, .. } => assert_eq!(request_id, request),
+            other => panic!("expected {request} to start an engine, got {other:?}"),
         }
     }
 
@@ -360,4 +428,56 @@ async fn a_download_goes_on_when_its_start_is_given_up() {
 
     drop(node);
     expect_gone(&engine).await;
+}
+
+#[tokio::test]
+async fn a_standby_worker_reports_an_engine_that_crashes_and_starts_another() {
+    let storage = Storage::start().await;
+    let workplace = Workplace::with_cached_weights("crash");
+    std::fs::write(workplace.dir.join("engine.sh"), READY_ENGINE).unwrap();
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _worker = workplace.run_standby(&gateway);
+    let mut node = StandbyNode::accept(&gateway).await;
+
+    // The reason comes instead of the end of the reply, which would look like a normal one
+    for request in [
+        "crash before the reply",
+        "crash in a reply",
+        "crash in a reply in chunks",
+    ] {
+        node.spawn_engine(request, &storage).await;
+        node.expect_ready(request).await;
+        node.request(request).await;
+        if request != "crash before the reply" {
+            node.expect_some_text().await;
+        }
+        match node.answer().await {
+            NodeToGatewayFrame::EngineExited { worker_id, message } => {
+                assert_eq!(worker_id, "worker-1");
+                assert_eq!(message, "the engine stopped (signal: 9 (SIGKILL))");
+            }
+            other => panic!("expected a report about the engine, got {other:?}"),
+        }
+    }
+
+    // An engine that works and is asked to stop is not reported
+    let _ = std::fs::remove_file(workplace.dir.join("engine.pid"));
+    node.spawn_engine("start", &storage).await;
+    let engine = workplace.next_engine().await;
+    node.expect_ready("start").await;
+    node.request("hello").await;
+    node.expect_some_text().await;
+    let end = timeout(Duration::from_secs(2), node.answer()).await;
+    assert!(
+        matches!(
+            end,
+            Ok(NodeToGatewayFrame::HttpResponseEnd { error: None, .. })
+        ),
+        "{end:?}"
+    );
+    node.stop_engine("stop").await;
+    node.expect_stopped("stop").await;
+    expect_gone(&engine).await;
+    let more = timeout(Duration::from_millis(300), node.answer()).await;
+    assert!(more.is_err(), "unexpected {more:?}");
 }

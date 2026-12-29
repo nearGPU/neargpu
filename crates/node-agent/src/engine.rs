@@ -27,6 +27,7 @@ pub struct RunningEngine {
     pub child: Child,
     pub companion_child: Option<Child>,
     pub soft_release_on_stop: bool,
+    pub stderr_tail: Option<StderrTail>,
 }
 
 impl RunningEngine {
@@ -36,6 +37,7 @@ impl RunningEngine {
             child,
             companion_child: None,
             soft_release_on_stop: false,
+            stderr_tail: None,
         }
     }
 
@@ -1143,9 +1145,13 @@ impl MlxBackend {
         let _ = tokio::fs::remove_file(&ready_file).await;
         started.map_err(|reason| anyhow!("mlx-lm's server {reason}"))?;
 
-        Ok(match follower_rank {
+        let engine = match follower_rank {
             Some(rank) => RunningEngine::follower(rank, child),
             None => RunningEngine::new(base_url, child),
+        };
+        Ok(RunningEngine {
+            stderr_tail,
+            ..engine
         })
     }
 }
@@ -1402,10 +1408,8 @@ impl EngineBackend for SplashBackend {
 
         info!(base_url = %base_url, "splash serve passed /health check");
         Ok(RunningEngine {
-            base_url,
-            child,
-            companion_child: None,
             soft_release_on_stop: self.soft_release_on_stop,
+            ..RunningEngine::new(base_url, child)
         })
     }
 }
@@ -1422,6 +1426,7 @@ pub fn build_engine_backend(kind: &EngineKind) -> Box<dyn EngineBackend> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tunnel::SpawnedLocalEngine;
     use neargpu_protocol::SpeculativeDecodingConfig;
 
     fn to_strings(args: Vec<OsString>) -> Vec<String> {
@@ -2206,17 +2211,21 @@ mod tests {
 
         // A failure after the start ends the process too, instead of leaving a server without a model
         tokio::fs::remove_file(&marker).await.unwrap();
-        let mut engines = test.start_gang().await;
+        let engines = test.start_gang().await;
         assert!(
             post(&engines[0], "break the engine", 3, false)
                 .await
                 .is_err()
         );
-        for engine in &mut engines {
-            let exit = tokio::time::timeout(Duration::from_secs(5), engine.child.wait()).await;
-            assert_eq!(exit.unwrap().unwrap().code(), Some(1));
+        for engine in engines {
+            let mut engine = SpawnedLocalEngine::from_running(engine);
+            let exit = tokio::time::timeout(Duration::from_secs(5), engine.exited()).await;
+            assert_eq!(
+                exit.unwrap(),
+                "the engine stopped (exit status: 1): RuntimeError: out of memory"
+            );
         }
-        test.stop(engines).await;
+        let _ = tokio::fs::remove_dir_all(&test.dir).await;
     }
 
     #[tokio::test]

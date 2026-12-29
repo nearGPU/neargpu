@@ -8,7 +8,7 @@
 ## 2. Gateway
 
 - [x] 2.1 Report a failed gang start right after the first failure with all members that failed or were still starting, and stop the engine of a single node whose start timed out, verifying `bun run check` passes
-- [ ] 2.2 Send `engineExited` from standby workers when an engine stops by itself, and retire the worker in the Gateway so that the next request starts a fresh one, also while a gang is starting, verifying `bun run check` passes
+- [x] 2.2 Send `engineExited` from standby workers when an engine stops by itself, and retire the worker in the Gateway so that the next request starts a fresh one, also while a gang is starting, verifying `bun run check` passes
 - [ ] 2.3 End streamed replies that break or stop without an end marker with an error event, verifying `bun run check` passes
 
 ## Workflow follow-up

@@ -88,9 +88,23 @@ impl futures_util::Stream for CancellableTunnelBodyStream {
     }
 }
 
+/// The status, content type and `Server` header of a reply.
+type ReplyHead = (u16, String, Option<String>);
+
 struct PendingHttpStream {
-    head_tx: Option<oneshot::Sender<(u16, String, Option<String>)>>,
+    head_tx: Option<oneshot::Sender<Result<ReplyHead, String>>>,
     body_tx: mpsc::Sender<Result<Bytes, io::Error>>,
+}
+
+impl PendingHttpStream {
+    /// Ends the reply with an error, instead of its head if that has not arrived yet.
+    async fn fail(self, reason: String) {
+        if let Some(head_tx) = self.head_tx {
+            let _ = head_tx.send(Err(reason));
+        } else {
+            let _ = self.body_tx.send(Err(io::Error::other(reason))).await;
+        }
+    }
 }
 
 pub struct TunnelSession {
@@ -139,7 +153,7 @@ impl TunnelSession {
                 if let Some(mut entry) = self.pending_streams.get_mut(&stream_id)
                     && let Some(head_tx) = entry.head_tx.take()
                 {
-                    let _ = head_tx.send((status, content_type, server));
+                    let _ = head_tx.send(Ok((status, content_type, server)));
                 }
             }
             NodeToGatewayFrame::HttpResponseChunk {
@@ -167,45 +181,43 @@ impl TunnelSession {
                 if let Some((_, stream)) = self.pending_streams.remove(&stream_id)
                     && let Some(err_msg) = error
                 {
-                    if let Some(head_tx) = stream.head_tx {
-                        let _ = head_tx.send((502, "application/json".to_string(), None));
-                    }
-                    let _ = stream.body_tx.send(Err(io::Error::other(err_msg))).await;
+                    stream.fail(err_msg).await;
                 }
             }
-            NodeToGatewayFrame::StandbyHello { .. } | NodeToGatewayFrame::EphemeralHello { .. } => {
-            }
+            // The session itself takes care of these
+            NodeToGatewayFrame::StandbyHello { .. }
+            | NodeToGatewayFrame::EphemeralHello { .. }
+            | NodeToGatewayFrame::EngineExited { .. } => {}
         }
     }
 
-    async fn disconnect_all(&self) {
-        let ctrl_keys: Vec<String> = self
+    fn fail_control(&self, reason: &str) {
+        let request_ids: Vec<String> = self
             .pending_control
             .iter()
             .map(|e| e.key().clone())
             .collect();
-        for k in ctrl_keys {
-            if let Some((_, tx)) = self.pending_control.remove(&k) {
-                let _ = tx.send(Err("tunnel disconnected".to_string()));
+        for request_id in request_ids {
+            if let Some((_, waiter)) = self.pending_control.remove(&request_id) {
+                let _ = waiter.send(Err(reason.to_string()));
             }
         }
+    }
 
-        let stream_keys: Vec<String> = self
+    async fn fail_streams(&self, reason: &str) {
+        let stream_ids: Vec<String> = self
             .pending_streams
             .iter()
             .map(|e| e.key().clone())
             .collect();
-        for k in stream_keys {
-            if let Some((_, stream)) = self.pending_streams.remove(&k) {
-                let _ = stream
-                    .body_tx
-                    .send(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "worker tunnel disconnected",
-                    )))
-                    .await;
-            }
-        }
+        // Side by side, because a client that reads slowly holds up its own reply
+        join_all(
+            stream_ids
+                .iter()
+                .filter_map(|id| self.pending_streams.remove(id))
+                .map(|(_, stream)| stream.fail(reason.to_string())),
+        )
+        .await;
     }
 }
 
@@ -346,6 +358,9 @@ pub struct TunnelRegistry {
     standby_nodes: DashMap<String, Arc<StandbyNodeRecord>>,
     worker_sessions: DashMap<String, Arc<TunnelSession>>,
     standby_members_by_worker: DashMap<String, Vec<String>>,
+    /// Gangs that are starting. Each one wants to hear when a member that was ready stops again, as the
+    /// node's ID and the reason.
+    starting_gangs: DashMap<String, mpsc::UnboundedSender<(String, String)>>,
     claim_lock: Mutex<()>,
     standby_spawn_timeout_ms: AtomicU64,
     engine_stop_timeout_ms: AtomicU64,
@@ -358,6 +373,7 @@ impl Default for TunnelRegistry {
             standby_nodes: DashMap::new(),
             worker_sessions: DashMap::new(),
             standby_members_by_worker: DashMap::new(),
+            starting_gangs: DashMap::new(),
             claim_lock: Mutex::new(()),
             standby_spawn_timeout_ms: AtomicU64::new(env_timeout_ms(
                 "STANDBY_SPAWN_TIMEOUT_SEC",
@@ -432,6 +448,7 @@ impl TunnelRegistry {
     ) -> Result<Option<(String, String)>> {
         let spec = parse_gang_endpoint(raw_gang_url)?;
 
+        let (stopped_tx, mut stopped) = mpsc::unbounded_channel();
         let (members, worker_id, negotiated_transport) = {
             let _claim_guard = self.claim_lock.lock().await;
 
@@ -481,6 +498,9 @@ impl TunnelRegistry {
             }
             self.standby_members_by_worker
                 .insert(worker_id.clone(), spec.node_ids.clone());
+            self.worker_sessions
+                .insert(worker_id.clone(), Arc::clone(&resolved[0].session));
+            self.starting_gangs.insert(worker_id.clone(), stopped_tx);
 
             (resolved, worker_id, transport)
         };
@@ -537,29 +557,46 @@ impl TunnelRegistry {
 
         let mut deadline = tokio::time::Instant::now() + self.standby_spawn_timeout();
         let mut starting: Vec<&str> = members.iter().map(|n| n.node_id.as_str()).collect();
-        let mut failures: Vec<String> = Vec::new();
+        let mut failed: Vec<(String, String)> = Vec::new();
         let mut answers: FuturesUnordered<_> = waiters
             .iter_mut()
             .map(|(node, _, rx)| async { (node.node_id.as_str(), rx.await) })
             .collect();
-        while let Ok(Some((node_id, answer))) =
-            tokio::time::timeout_at(deadline, answers.next()).await
-        {
-            starting.retain(|id| *id != node_id);
-            let reason = match answer {
-                Ok(Ok(())) => continue,
-                Ok(Err(reason)) => reason,
-                Err(_) => "tunnel disconnected".to_string(),
+        loop {
+            let (node_id, reason) = tokio::select! {
+                answer = answers.next() => {
+                    let Some((node_id, answer)) = answer else { break };
+                    starting.retain(|id| *id != node_id);
+                    match answer {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(reason)) => (node_id.to_string(), reason),
+                        Err(_) => (node_id.to_string(), "tunnel disconnected".to_string()),
+                    }
+                }
+                Some(stop) = stopped.recv() => stop,
+                () = tokio::time::sleep_until(deadline) => break,
             };
-            if failures.is_empty() {
+            if failed.is_empty() {
                 deadline = deadline.min(tokio::time::Instant::now() + GANG_FAILURE_WINDOW);
             }
-            failures.push(format!(
-                "gang member '{node_id}' failed booting engine: {reason}"
-            ));
+            failed.push((node_id, reason));
         }
         drop(answers);
+        // From here on, an engine that stops retires the worker. Before, it could still end up here.
+        self.starting_gangs.remove(&worker_id);
+        while let Some(stop) = stopped.recv().await {
+            failed.push(stop);
+        }
 
+        // A member that reports an error and then goes away has failed once
+        let mut seen = HashSet::new();
+        let mut failures: Vec<String> = failed
+            .iter()
+            .filter(|(node_id, _)| seen.insert(node_id))
+            .map(|(node_id, reason)| {
+                format!("gang member '{node_id}' failed booting engine: {reason}")
+            })
+            .collect();
         if !starting.is_empty() {
             let late = format!("'{}'", starting.join("', '"));
             failures.push(if failures.is_empty() {
@@ -575,9 +612,6 @@ impl TunnelRegistry {
             let _ = self.stop_standby_worker(&worker_id).await;
             return Err(anyhow!("{}", failures.join("; ")));
         }
-
-        self.worker_sessions
-            .insert(worker_id.clone(), Arc::clone(&members[0].session));
         Ok(Some((spec.node_ids.join(","), worker_id)))
     }
 
@@ -661,6 +695,8 @@ impl TunnelRegistry {
             if let Some((ref node, ref worker_id)) = selected {
                 self.standby_members_by_worker
                     .insert(worker_id.clone(), vec![node.node_id.clone()]);
+                self.worker_sessions
+                    .insert(worker_id.clone(), Arc::clone(&node.session));
             }
             selected
         };
@@ -679,17 +715,12 @@ impl TunnelRegistry {
             bootstrap: Box::new(bootstrap),
         }) {
             node.session.pending_control.remove(&request_id);
-            self.standby_members_by_worker.remove(&worker_id);
-            *node.active_worker_id.lock().await = None;
+            let _ = self.stop_standby_worker(&worker_id).await;
             return Err(err);
         }
 
         let failure = match tokio::time::timeout(self.standby_spawn_timeout(), rx).await {
-            Ok(Ok(Ok(()))) => {
-                self.worker_sessions
-                    .insert(worker_id.clone(), Arc::clone(&node.session));
-                return Ok(Some((node.node_id.clone(), worker_id)));
-            }
+            Ok(Ok(Ok(()))) => return Ok(Some((node.node_id.clone(), worker_id))),
             Ok(Ok(Err(engine_err))) => format!(
                 "standby node '{}' failed booting engine: {engine_err}",
                 node.node_id
@@ -707,18 +738,30 @@ impl TunnelRegistry {
         Err(anyhow!(failure))
     }
 
+    /// Whether a worker on standby nodes is still in use. It ends when one of its engines stops.
+    pub fn has_standby_worker(&self, worker_id: &str) -> bool {
+        self.standby_members_by_worker.contains_key(worker_id)
+    }
+
     pub async fn stop_standby_worker(&self, worker_id: &str) -> Result<()> {
         self.worker_sessions.remove(worker_id);
-        let Some((_, member_ids)) = self.standby_members_by_worker.remove(worker_id) else {
-            return Ok(());
-        };
+        if let Some((_, member_ids)) = self.standby_members_by_worker.remove(worker_id) {
+            self.stop_engines(worker_id, member_ids).await;
+        }
+        Ok(())
+    }
 
+    async fn stop_engines(&self, worker_id: &str, member_ids: Vec<String>) {
         let stop_timeout = self.engine_stop_timeout();
         let mut stop_futs = Vec::with_capacity(member_ids.len());
         for node_id in member_ids {
             let Some(node) = self.standby_nodes.get(&node_id).map(|e| e.value().clone()) else {
                 continue;
             };
+            // A node that has connected anew runs nothing, or already another worker
+            if node.active_worker_id.lock().await.as_deref() != Some(worker_id) {
+                continue;
+            }
             let wrk_owned = worker_id.to_string();
             stop_futs.push(async move {
                 let request_id = Uuid::new_v4().to_string();
@@ -746,7 +789,6 @@ impl TunnelRegistry {
         }
 
         join_all(stop_futs).await;
-        Ok(())
     }
 
     pub async fn proxy_http(
@@ -799,7 +841,8 @@ impl TunnelRegistry {
                     header_timeout.as_secs_f64()
                 )
             })?
-            .map_err(|_| anyhow!("tunnel closed before sending HTTP response headers"))?;
+            .map_err(|_| anyhow!("tunnel closed before sending HTTP response headers"))?
+            .map_err(|reason| anyhow!(reason))?;
 
         Ok((
             status,
@@ -830,6 +873,35 @@ pub async fn handle_tunnel_ws_upgrade(
     match ws {
         Ok(ws) => ws.on_upgrade(move |socket| run_gateway_ws_session(socket, coord)),
         Err(rejection) => rejection.into_response(),
+    }
+}
+
+/// Takes a worker out of service because the engine or the tunnel of one of its nodes has gone.
+///
+/// Open replies fail last, when the other engines have stopped, so that a client that tries again finds
+/// the nodes free.
+async fn retire_standby_worker(
+    coord: &ScaleToZeroCoordinator,
+    worker_id: &str,
+    node_id: &str,
+    reason: &str,
+) {
+    let tunnels = &coord.tunnels;
+    if let Some(start) = tunnels.starting_gangs.get(worker_id) {
+        let _ = start.send((node_id.to_string(), reason.to_string()));
+        return;
+    }
+    // Only the first report counts. A start that is just coming to its end notices that this is gone.
+    let Some((_, member_ids)) = tunnels.standby_members_by_worker.remove(worker_id) else {
+        return;
+    };
+    let head = tunnels.worker_sessions.remove(worker_id);
+    let reason = format!("standby node '{node_id}' failed: {reason}");
+    warn!(worker_id = %worker_id, "{reason}");
+    coord.evict_worker_by_id(worker_id).await;
+    tunnels.stop_engines(worker_id, member_ids).await;
+    if let Some((_, head)) = head {
+        head.fail_streams(&reason).await;
     }
 }
 
@@ -945,8 +1017,22 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
             msg_opt = ws_stream.next() => {
                 match msg_opt {
                     Some(Ok(Message::Text(txt))) => {
-                        if let Ok(frame) = serde_json::from_str::<NodeToGatewayFrame>(&txt) {
-                            session.handle_incoming_frame(frame).await;
+                        match serde_json::from_str::<NodeToGatewayFrame>(&txt) {
+                            Ok(NodeToGatewayFrame::EngineExited { worker_id, message }) => {
+                                if let Some(node) = &registered_standby_record {
+                                    let (coord, node_id) =
+                                        (Arc::clone(&coord), node.node_id.clone());
+                                    // Not here, because the answer to `StopEngine` comes through this session
+                                    tokio::spawn(async move {
+                                        retire_standby_worker(
+                                            &coord, &worker_id, &node_id, &message,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                            Ok(frame) => session.handle_incoming_frame(frame).await,
+                            Err(_) => {}
                         }
                     }
                     Some(Ok(Message::Ping(payload))) => {
@@ -964,7 +1050,9 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
         }
     }
 
-    session.disconnect_all().await;
+    // From here on nothing can be sent, so a request that still comes this way fails at once
+    drop(out_rx);
+    session.fail_control("tunnel disconnected");
 
     if let Some(rec) = registered_standby_record {
         let node_id = rec.node_id.clone();
@@ -973,15 +1061,11 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
             .standby_nodes
             .remove_if(&node_id, |_, current| Arc::ptr_eq(current, &rec));
 
-        if let Some(active_wrk) = rec.active_worker_id.lock().await.take() {
-            if let Some((_, head_sess)) = coord.tunnels.worker_sessions.remove(&active_wrk) {
-                head_sess.disconnect_all().await;
-            }
-            // Fence any surviving gang siblings so follower/head ranks release VRAM and RDMA state immediately.
-            let _ = coord.tunnels.stop_standby_worker(&active_wrk).await;
-            coord.evict_worker_by_id(&active_wrk).await;
-        }
         info!(node_id = %node_id, "standby GPU node WebSocket tunnel disconnected");
+        let active_worker_id = rec.active_worker_id.lock().await.take();
+        if let Some(active_wrk) = active_worker_id {
+            retire_standby_worker(&coord, &active_wrk, &node_id, "tunnel disconnected").await;
+        }
     }
 
     if let Some(wrk_id) = registered_ephemeral_worker_id {
@@ -989,6 +1073,7 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
         coord.evict_worker_by_id(&wrk_id).await;
         info!(worker_id = %wrk_id, "ephemeral tunnel worker disconnected");
     }
+    session.fail_streams("worker tunnel disconnected").await;
 }
 
 #[cfg(test)]

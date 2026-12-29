@@ -78,11 +78,13 @@ A worker that sees an engine process exit sends `engineExited` with the reason. 
 
 Clients that retry after step 4 find free nodes. This runs in its own task, because the answers to step 3 arrive through the session that reported the exit. A lost tunnel connection takes the same path.
 
+When the engine that writes a reply crashes, its connections close a moment before the process has ended. The client would get an error without a reason, or what looks like a normal end over HTTP/1.0. So when a reply fails or ends by a closed connection, the worker asks for the engine's health page. If it gets no answer, it keeps the reply open for step 4, for at most ten seconds. Whether the engine accepts a connection is not enough to go by, because a dying process does so for some microseconds longer.
+
 ### 8. Recognize an incomplete reply by its missing end
 
 A streamed reply is complete when it had a `finish_reason`, `[DONE]`, `message_stop` or an error event. When the upstream stream fails, or ends without any of these, the Gateway adds an error event in the format of the endpoint and no `[DONE]`.
 
-_Alternative:_ let the worker decide. Rejected because the connection closes before the process has fully exited, so the worker would have to hold back the end of every reply.
+_Alternative:_ let the worker decide. Rejected because it knows whether the engine is still there, but not whether a reply was complete, and because cloud workers can serve the Gateway without a tunnel.
 
 ## Risks / Trade-offs
 
