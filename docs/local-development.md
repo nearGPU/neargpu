@@ -75,6 +75,8 @@ AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
 
 > **Note on `aws/aws-emulator`'s 1 GiB S3 Cap:** `aws/aws-emulator` holds S3 objects in RAM and returns `503 ServiceUnavailable` past ~992 MiB. When targeting localhost, `seed-s3` automatically uploads the first 16 shards (256 MiB) + `.manifest.json` into `aws/aws-emulator` S3 and spills remaining shards to `.data/s3-overflow/` so multi-GB models (4B–30B+) stream cleanly offline. Against Cloudflare R2 or AWS S3, 100% of shards upload directly to S3.
 
+> **Seed again after the emulator restarts:** `aws/aws-emulator` loses its S3 objects when it stops, for example when you quit Docker or reboot. The catalog still lists your models, but waking one fails with `S3 GetObject manifest failed`, even if its weights are still in `.data/worker-cache/`. Run `seed-s3` again with the same file and the same `s3://` address, once for each file or folder the model uses (weights, draft model, LoRA adapters). It only uploads files, so the model's settings in the catalog stay as they are.
+
 ---
 
 ## 4. Run the Interactive Stack Locally (3 Terminals)
@@ -475,6 +477,8 @@ GATEWAY_CONTROL_URL=http://127.0.0.1:8080 NODE_ID=this-mac NODE_VRAM_MB=48000 \
 
 Run the node agent from the repository root: it finds the emulator's CA and credentials under `.data/aws-emulator/9297/` by relative path. Pick `NODE_VRAM_MB` as described in section 6.
 
+After a reboot or a Docker restart, the emulator starts empty. [Seed your models again](#3-download-once--seed-open-weights-model-into-emulated-s3) before the first request, here with `./target/release/neargpu-node-agent seed-s3`.
+
 ### Register and serve a model
 
 ```bash
@@ -512,7 +516,7 @@ Sizing and behavior to expect:
 - **`--vram-mb`:** use the weights file size plus a few GB for the context cache, and keep it at or below what the node advertises. `26000` suits a 19.2 GB file.
 - **Context:** `--context-length` sizes one pool that all request slots share (`llama.cpp` 1.2.0 opens four slots). One request can use the whole pool, and concurrent requests add up against it. Size it for your largest prompt plus whatever runs at the same time; a coding agent can send more than 25,000 tokens of instructions and tool definitions before the first user message.
 - **Changing or removing a model:** update context length, speculative decoding, or extra engine flags in place with `bun run ngpu models update my-model --context-length 65536` (changes apply on the next worker wake after idle unload), or delete unused entries with `bun run ngpu deployments delete <deploymentId>` and `bun run ngpu models delete <modelId>`.
-- **Disk:** a pushed model is stored three times under `.data/`: your download in `models/`, the shards in `s3-overflow/`, and the reassembled file in `worker-cache/`. Delete the `models/` copy if you will not push it again.
+- **Disk:** a pushed model is stored three times under `.data/`: your download in `models/`, the shards in `s3-overflow/`, and the reassembled file in `worker-cache/`. Keep the `models/` copy while you use the emulator, because you need it to [seed the model again](#3-download-once--seed-open-weights-model-into-emulated-s3) after a restart.
 - **Reasoning models:** models that think before answering can spend hundreds of tokens on a one-line reply. Use streaming (`"stream": true`) for long prompts: the Gateway waits up to `UPSTREAM_HEADER_TIMEOUT_SEC` (default `600` seconds) for initial response headers and `UPSTREAM_STREAM_IDLE_TIMEOUT_SEC` (default `300` seconds of silence between chunks) while streaming, whereas a non-streaming request only sends headers once the whole reply finishes. Disconnecting a streamed request immediately sends `CancelHttpRequest` over `/internal/tunnel` so the worker frees its generation slot. A request can lower thinking effort with `"reasoning_effort": "low"` when the model's chat template supports levels; to set the default for every request, pass repeatable `--extra-arg` flags on `ngpu models push` or `ngpu models update` (for example, `bun run ngpu models update my-model --extra-arg --reasoning-effort --extra-arg low`).
 
 ### Expose the Gateway to your LAN
