@@ -1,4 +1,7 @@
-use crate::{ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest};
+use crate::{
+    ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest, Termination, api_client,
+    read_termination,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use neargpu_protocol::ProviderKind;
@@ -15,7 +18,7 @@ pub struct AkashProvider {
 impl AkashProvider {
     pub fn new(base_url: String, api_key: String) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: api_client(),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
         }
@@ -139,16 +142,16 @@ impl ComputeProvider for AkashProvider {
         })
     }
 
-    async fn terminate(&self, handle: &InstanceHandle) -> Result<()> {
-        self.http
+    async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination> {
+        let answer = self
+            .http
             .delete(format!(
                 "{}/v1/deployments/{}",
                 self.base_url, handle.instance_id
             ))
             .header("x-api-key", &self.api_key)
             .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
+            .await?;
+        read_termination(answer)
     }
 }

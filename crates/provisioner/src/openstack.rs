@@ -1,4 +1,7 @@
-use crate::{ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest};
+use crate::{
+    ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest, Termination, api_client,
+    read_termination,
+};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -17,7 +20,7 @@ pub struct OpenStackProvider {
 impl OpenStackProvider {
     pub fn new(compute_endpoint: String, auth_token: String) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: api_client(),
             compute_endpoint: compute_endpoint.trim_end_matches('/').to_string(),
             auth_token,
             image_ref: std::env::var("OS_GPU_IMAGE_ID")
@@ -99,16 +102,16 @@ impl ComputeProvider for OpenStackProvider {
         })
     }
 
-    async fn terminate(&self, handle: &InstanceHandle) -> Result<()> {
-        self.http
+    async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination> {
+        let answer = self
+            .http
             .delete(format!(
                 "{}/servers/{}",
                 self.compute_endpoint, handle.instance_id
             ))
             .header("X-Auth-Token", &self.auth_token)
             .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
+            .await?;
+        read_termination(answer)
     }
 }

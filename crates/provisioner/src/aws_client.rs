@@ -1,6 +1,8 @@
+use crate::CALL_LIMIT;
 use anyhow::{Context, Result};
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::Credentials;
+use aws_sdk_ec2::config::timeout::TimeoutConfig;
 use aws_smithy_http_client::{
     Builder as HttpClientBuilder,
     tls::{self, rustls_provider::CryptoMode},
@@ -156,7 +158,14 @@ pub async fn build_ec2_client_with_credentials(
     runtime_creds: Option<&ProviderRuntimeCredentials>,
 ) -> Result<aws_sdk_ec2::Client> {
     let sdk_cfg = build_aws_sdk_config(opts, aws_login(runtime_creds)).await?;
-    Ok(aws_sdk_ec2::Client::new(&sdk_cfg))
+    // By itself, the SDK limits only the time it takes to connect. This covers its retries as well.
+    let limit = TimeoutConfig::builder()
+        .operation_timeout(CALL_LIMIT)
+        .build();
+    let ec2_cfg = aws_sdk_ec2::config::Builder::from(&sdk_cfg)
+        .timeout_config(limit)
+        .build();
+    Ok(aws_sdk_ec2::Client::from_conf(ec2_cfg))
 }
 
 #[cfg(test)]

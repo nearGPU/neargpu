@@ -13,20 +13,35 @@ pub(crate) struct ApiStandIn {
 
 impl ApiStandIn {
     /// Answers every request with `status`, such as `404 Not Found`, and `body`.
-    pub(crate) async fn answering(status: &'static str, body: &'static str) -> Self {
+    pub(crate) async fn answering(status: &str, body: &str) -> Self {
+        Self::start(Some(format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )))
+        .await
+    }
+
+    /// Takes every request and never answers.
+    pub(crate) async fn silent() -> Self {
+        Self::start(None).await
+    }
+
+    async fn start(answer: Option<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (arrived, requests) = mpsc::unbounded_channel();
         tokio::spawn(async move {
+            let mut unanswered = Vec::new();
             while let Ok((mut stream, _)) = listener.accept().await {
                 let Some(request) = read_request(&mut stream).await else {
                     continue;
                 };
-                let answer = format!(
-                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(answer.as_bytes()).await;
+                match &answer {
+                    Some(answer) => {
+                        let _ = stream.write_all(answer.as_bytes()).await;
+                    }
+                    None => unanswered.push(stream),
+                }
                 let _ = arrived.send(request);
             }
         });

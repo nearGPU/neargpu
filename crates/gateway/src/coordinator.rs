@@ -1276,7 +1276,7 @@ impl ScaleToZeroCoordinator {
                                 instance_id: expired_instance_id.clone(),
                             };
                             match provider.terminate(&handle).await {
-                                Ok(()) => {
+                                Ok(_) => {
                                     self.delete_worker_lease(&expired.worker_id).await;
                                 }
                                 Err(err) => {

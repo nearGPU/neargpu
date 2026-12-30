@@ -11,6 +11,10 @@ use anyhow::Result;
 use async_trait::async_trait;
 use neargpu_protocol::{ProviderKind, ProviderRecord, WorkerBootstrapPayload};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// How long a provider may take to answer a call completely.
+pub(crate) const CALL_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnWorkerRequest {
@@ -35,12 +39,40 @@ pub enum InstanceState {
     Unknown,
 }
 
+/// What a provider answered when it was asked to delete a machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    /// It deletes the machine.
+    Accepted,
+    /// It doesn't know the machine. Either the machine has gone, or it is so new that the provider
+    /// doesn't find it yet.
+    NotKnown,
+}
+
+/// Every call fails when the provider has not answered it within `CALL_LIMIT`.
 #[async_trait]
 pub trait ComputeProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
     async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle>;
     async fn status(&self, handle: &InstanceHandle) -> Result<InstanceState>;
-    async fn terminate(&self, handle: &InstanceHandle) -> Result<()>;
+    async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination>;
+}
+
+/// The HTTP client of a driver that works without an SDK.
+pub(crate) fn api_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(CALL_LIMIT)
+        .build()
+        .expect("building an HTTP client needs nothing from outside")
+}
+
+/// Reads the answer to a `DELETE` request for a machine.
+pub(crate) fn read_termination(answer: reqwest::Response) -> Result<Termination> {
+    if answer.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(Termination::NotKnown);
+    }
+    answer.error_for_status()?;
+    Ok(Termination::Accepted)
 }
 
 fn resolve_api_key(record: &ProviderRecord, fallback_env: &str) -> String {
@@ -102,7 +134,10 @@ pub async fn build_provider_from_record(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aws_ec2::{decode_bootstrap_from_user_data_bytes, render_cloud_init_script};
+    use crate::{
+        aws_ec2::{decode_bootstrap_from_user_data_bytes, render_cloud_init_script},
+        test_server::ApiStandIn,
+    };
     use neargpu_protocol::{EngineKind, ModelEngineConfig, ProviderRuntimeCredentials};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -132,6 +167,114 @@ mod tests {
             gateway_control_url: "https://gw.example.com".to_string(),
             join_token: "join-uuid-1234".to_string(),
             cluster_token: Some("cluster-tok-xyz".to_string()),
+        }
+    }
+
+    /// Every kind of provider that rents out machines.
+    const CLOUDS: [ProviderKind; 5] = [
+        ProviderKind::AwsEc2,
+        ProviderKind::Runpod,
+        ProviderKind::Akash,
+        ProviderKind::Openstack,
+        ProviderKind::PrimeIntellect,
+    ];
+
+    /// The driver of a provider whose API is at `url`, and a machine to ask about.
+    async fn cloud_at(
+        kind: &ProviderKind,
+        url: &str,
+    ) -> (Box<dyn ComputeProvider>, InstanceHandle) {
+        let record = ProviderRecord {
+            id: "cloud".to_string(),
+            name: "Cloud".to_string(),
+            kind: kind.clone(),
+            endpoint_url: Some(url.to_string()),
+            region: "us-east-1".to_string(),
+            credentials: Some(ProviderRuntimeCredentials {
+                api_key: Some("key".to_string()),
+                aws_access_key_id: Some("key".to_string()),
+                aws_secret_access_key: Some("secret".to_string()),
+                ..Default::default()
+            }),
+            s3_endpoint_url: None,
+        };
+        let machine = InstanceHandle {
+            provider_kind: kind.clone(),
+            instance_id: "machine-1".to_string(),
+        };
+        (build_provider_from_record(&record).await.unwrap(), machine)
+    }
+
+    #[tokio::test]
+    async fn every_call_fails_when_the_provider_has_not_answered_for_30_seconds() {
+        for kind in CLOUDS {
+            for call in ["spawn", "status", "terminate"] {
+                let mut api = ApiStandIn::silent().await;
+                let (provider, machine) = cloud_at(&kind, &api.url).await;
+                let failed = tokio::spawn(async move {
+                    match call {
+                        "spawn" => {
+                            let request = SpawnWorkerRequest {
+                                instance_type: "gpu".to_string(),
+                                vram_required_mb: 24576,
+                                container_image: "worker".to_string(),
+                                bootstrap: sample_bootstrap(),
+                            };
+                            provider.spawn(&request).await.is_err()
+                        }
+                        "status" => provider.status(&machine).await.is_err(),
+                        _ => provider.terminate(&machine).await.is_err(),
+                    }
+                });
+                api.next_request().await;
+
+                // From now on the driver does nothing but wait, so the clock can jump ahead
+                tokio::time::pause();
+                tokio::time::sleep(Duration::from_secs(25)).await;
+                assert!(!failed.is_finished(), "{kind:?}: {call} ended too early");
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                assert!(failed.is_finished(), "{kind:?}: {call} is still waiting");
+                tokio::time::resume();
+                assert!(failed.await.unwrap(), "{kind:?}: {call} succeeded");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deletion_is_accepted_or_the_machine_is_not_known_or_the_call_fails() {
+        for kind in CLOUDS {
+            let answers = match kind {
+                ProviderKind::AwsEc2 => [
+                    ("200 OK", "<TerminateInstancesResponse/>"),
+                    (
+                        "400 Bad Request",
+                        "<Response><Errors><Error><Code>InvalidInstanceID.NotFound</Code>\
+                         <Message>The instance ID does not exist</Message></Error></Errors></Response>",
+                    ),
+                    (
+                        "400 Bad Request",
+                        "<Response><Errors><Error><Code>UnauthorizedOperation</Code>\
+                         <Message>Not allowed</Message></Error></Errors></Response>",
+                    ),
+                ],
+                _ => [
+                    ("204 No Content", ""),
+                    ("404 Not Found", ""),
+                    ("400 Bad Request", ""),
+                ],
+            };
+            let mut outcomes = Vec::new();
+            for (status, body) in answers {
+                let api = ApiStandIn::answering(status, body).await;
+                let (provider, machine) = cloud_at(&kind, &api.url).await;
+                outcomes.push(provider.terminate(&machine).await.ok());
+            }
+            let expected = [
+                Some(Termination::Accepted),
+                Some(Termination::NotKnown),
+                None,
+            ];
+            assert_eq!(outcomes, expected, "{kind:?}");
         }
     }
 

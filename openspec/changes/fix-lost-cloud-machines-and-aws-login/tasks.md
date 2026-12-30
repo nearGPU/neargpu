@@ -3,7 +3,7 @@
 ## 1. Provider drivers
 
 - [x] 1.1 Log in to EC2 with the provider's AWS keys or the Gateway's own AWS credentials, never with storage keys, and keep the storage keys for S3. Test a provider with storage keys only, one with both kinds, and one on the local emulator. Update `docs/cloud-deployment.md`, verifying `bun run check` passes
-- [ ] 1.2 Limit every provider call to 30 seconds, and let `terminate` report "not known" as an outcome of its own. Test each driver against a local server that never answers and one that answers `404`, verifying `bun run check` passes
+- [x] 1.2 Limit every provider call to 30 seconds, and let `terminate` report "not known" as an outcome of its own. Test each driver against a local server that never answers and one that answers `404`, verifying `bun run check` passes
 - [ ] 1.3 Create RunPod pods with `restarts` and EC2 instances with the shutdown behavior `terminate`, and let the EC2 boot script shut the instance down once the worker has ended. Test both requests, and run the boot script with stand-ins for `docker` and `shutdown`. Update `docs/cloud-deployment.md`, verifying `bun run check` passes
 
 ## 2. Records

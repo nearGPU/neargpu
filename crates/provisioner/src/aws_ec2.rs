@@ -1,10 +1,13 @@
 use crate::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest,
+    ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest, Termination,
     aws_client::{AwsEndpointOptions, build_ec2_client_with_credentials},
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
-use aws_sdk_ec2::types::{InstanceType, ResourceType, Tag, TagSpecification};
+use aws_sdk_ec2::{
+    error::ProvideErrorMetadata,
+    types::{InstanceType, ResourceType, Tag, TagSpecification},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use neargpu_protocol::{ProviderKind, ProviderRuntimeCredentials, WorkerBootstrapPayload};
 use tracing::info;
@@ -184,14 +187,20 @@ impl ComputeProvider for AwsEc2Provider {
         Ok(InstanceState::Unknown)
     }
 
-    async fn terminate(&self, handle: &InstanceHandle) -> Result<()> {
-        self.client
+    async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination> {
+        let answer = self
+            .client
             .terminate_instances()
             .instance_ids(&handle.instance_id)
             .send()
-            .await
-            .context("ec2:TerminateInstances failed")?;
+            .await;
+        if let Err(err) = &answer
+            && err.code() == Some("InvalidInstanceID.NotFound")
+        {
+            return Ok(Termination::NotKnown);
+        }
+        answer.context("ec2:TerminateInstances failed")?;
         info!(instance_id = %handle.instance_id, "terminated EC2 GPU worker instance");
-        Ok(())
+        Ok(Termination::Accepted)
     }
 }
