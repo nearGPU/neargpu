@@ -975,13 +975,13 @@ async fn retire_standby_worker(
     }
 }
 
-/// Sends a worker its frames, and a ping from time to time, for as long as its connection takes them.
+/// Sends a worker its frames, and a ping from time to time, for as long as its connection takes them. The
+/// first ping goes out at once. It tells a cloud worker that it was taken in.
 async fn send_frames(
     sink: &mut SplitSink<WebSocket, Message>,
     frames: &mut mpsc::UnboundedReceiver<GatewayToNodeFrame>,
 ) {
     let mut pings = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
-    pings.tick().await;
     loop {
         let message = tokio::select! {
             _ = pings.tick() => Message::Ping(Bytes::from_static(b"gw-ping")),

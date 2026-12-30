@@ -316,10 +316,13 @@ async fn main() -> Result<()> {
             inference_base_url: format!("tunnel://{worker_id}"),
             join_token: bootstrap.join_token.clone(),
         };
+        // An older Gateway does not say how long its deployments may be idle
+        let idle_timeout = Duration::from_secs(bootstrap.idle_timeout_sec.unwrap_or(600));
         return run_ephemeral_worker_tunnel(
             &bootstrap.gateway_control_url,
             bootstrap.cluster_token.as_deref(),
             registration,
+            idle_timeout,
             spawned,
             shutdown,
         )
@@ -431,6 +434,7 @@ mod tests {
             gateway_control_url: "https://gw.example.com".to_string(),
             join_token: "tok-1".to_string(),
             worker_id: None,
+            idle_timeout_sec: None,
             cluster_token: Some("cluster-1".to_string()),
         };
 

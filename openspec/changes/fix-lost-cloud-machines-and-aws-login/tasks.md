@@ -20,7 +20,7 @@
 ## 4. Reconnecting
 
 - [x] 4.1 Keep the machine of a worker that lost its tunnel for `WORKER_RECONNECT_TIMEOUT_SEC`, let requests wait for it, take it back by its join token, also after a restart of the Gateway, treat 60 seconds of silence as a broken tunnel, and delete the machine at once on `engineExited`. Test every scenario on the reconnection window, returning workers, silent tunnels and reported ends. Update `docs/api-reference.md` and `docs/cloud-deployment.md`, verifying `bun run check` passes
-- [ ] 4.2 Let a worker in tunnel mode reconnect with its engine loaded, report an engine that has exited, and end when it is refused or its idle timeout has passed without a connection. Test it against a Gateway that restarts, refuses, stays away and goes silent. Update `docs/cloud-deployment.md`, verifying `bun run check` passes
+- [x] 4.2 Let a worker in tunnel mode reconnect with its engine loaded, report an engine that has exited, and end when it is refused or its idle timeout has passed without a connection. Test it against a Gateway that restarts, refuses, stays away and goes silent. Update `docs/cloud-deployment.md`, verifying `bun run check` passes
 
 ## Workflow follow-up
 

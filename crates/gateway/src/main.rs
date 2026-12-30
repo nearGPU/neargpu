@@ -376,6 +376,7 @@ mod tests {
                 gateway_control_url: "https://gw.example.com".to_string(),
                 join_token: join_token.clone(),
                 worker_id: None,
+                idle_timeout_sec: None,
                 cluster_token: Some("cluster-secret-token-42".to_string()),
                 gang: None,
             },
@@ -2791,7 +2792,10 @@ mod tests {
         let mut active_req_stream_id: Option<String> = None;
 
         let node_task = tokio::spawn(async move {
-            while let Some(Ok(Message::Text(txt))) = ws_rx.next().await {
+            while let Some(Ok(msg)) = ws_rx.next().await {
+                let Message::Text(txt) = msg else {
+                    continue;
+                };
                 let Ok(frame) = serde_json::from_str::<GatewayToNodeFrame>(&txt) else {
                     continue;
                 };
@@ -3005,7 +3009,10 @@ mod tests {
                                         .unwrap();
                                     ws_sink.send(Message::Text(hello.into())).await.unwrap();
 
-                                    while let Some(Ok(Message::Text(txt))) = ws_rx.next().await {
+                                    while let Some(Ok(msg)) = ws_rx.next().await {
+                                        let Message::Text(txt) = msg else {
+                                            continue;
+                                        };
                                         if let Ok(GatewayToNodeFrame::HttpRequest {
                                             stream_id,
                                             ..

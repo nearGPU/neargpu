@@ -784,6 +784,7 @@ impl ScaleToZeroCoordinator {
                 gateway_control_url: self.gateway_control_url.clone(),
                 join_token: Uuid::new_v4().to_string(),
                 worker_id: Some(worker_id.clone()),
+                idle_timeout_sec: Some(idle_override),
                 cluster_token: Some(self.cluster_token.clone()),
             };
 

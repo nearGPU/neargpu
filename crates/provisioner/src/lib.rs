@@ -175,6 +175,7 @@ mod tests {
             gateway_control_url: "https://gw.example.com".to_string(),
             join_token: "join-uuid-1234".to_string(),
             worker_id: Some("wrk-1".to_string()),
+            idle_timeout_sec: None,
             cluster_token: Some("cluster-tok-xyz".to_string()),
         }
     }

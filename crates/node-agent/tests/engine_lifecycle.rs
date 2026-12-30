@@ -1,13 +1,13 @@
 //! Runs the real worker with small scripts as its engine. Checks that an engine that is still loading
-//! goes away when the worker stops or the Gateway gives up on it, and that the worker reports an
-//! engine that ends by itself.
+//! goes away when the worker stops or the Gateway gives up on it, that the worker reports an engine
+//! that ends by itself, and that a cloud worker lives exactly as long as somebody needs it.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt, StreamExt};
 use neargpu_protocol::{
     EngineKind, GatewayToNodeFrame, ModelEngineConfig, NodeToGatewayFrame, WorkerBootstrapPayload,
 };
-use std::{os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -15,9 +15,25 @@ use tokio::{
     sync::watch,
     time::{Instant, sleep, timeout},
 };
-use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    WebSocketStream, accept_async,
+    tungstenite::{
+        Message,
+        protocol::{CloseFrame, frame::coding::CloseCode},
+    },
+};
 
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// What the worker says about an engine that was killed.
+const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
+
+/// The requests on which `READY_ENGINE` crashes.
+const CRASHES: [&str; 3] = [
+    "crash before the reply",
+    "crash in a reply",
+    "crash in a reply in chunks",
+];
 
 /// Never answers a health check, like `llama-server` while it reads a large model.
 const LOADING_ENGINE: &str = r#"#!/bin/sh
@@ -26,7 +42,8 @@ exec sleep 600
 "#;
 
 /// Ready at once. It answers over HTTP/1.0 like `mlx-lm`, where a crash looks like the end of a reply, or
-/// in chunks like `llama-server`, and crashes when it is asked to.
+/// in chunks like `llama-server`, and crashes when it is asked to. It ends by itself after a minute,
+/// because a test that fails can leave it behind.
 const READY_ENGINE: &str = r#"#!/bin/sh
 echo $$ > "$ENGINE_PID_FILE.tmp" && mv "$ENGINE_PID_FILE.tmp" "$ENGINE_PID_FILE"
 while [ "$1" != --port ]; do shift; done
@@ -56,6 +73,7 @@ class Engine(http.server.BaseHTTPRequestHandler):
             time.sleep(0.05)
             os.kill(os.getpid(), signal.SIGKILL)
 
+signal.alarm(60)
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Engine).serve_forever()
 ' "$2"
 "#;
@@ -140,6 +158,7 @@ impl Storage {
             gateway_control_url: "http://127.0.0.1:1".to_string(),
             join_token: "token-1".to_string(),
             worker_id: None,
+            idle_timeout_sec: None,
             cluster_token: None,
         }
     }
@@ -170,6 +189,12 @@ impl Workplace {
         workplace
     }
 
+    fn with_ready_engine(name: &str) -> Self {
+        let workplace = Self::with_cached_weights(name);
+        std::fs::write(workplace.dir.join("engine.sh"), READY_ENGINE).unwrap();
+        workplace
+    }
+
     fn cached_weights(&self) -> PathBuf {
         self.dir.join("cache/weights/model.gguf")
     }
@@ -194,6 +219,24 @@ impl Workplace {
                 "--gateway-url",
                 &gateway_url,
             ]),
+        )
+    }
+
+    /// Runs a worker as on a rented machine that nobody can connect to.
+    fn run_in_the_cloud(&self, gateway: SocketAddr, storage: &Storage, idle_sec: u64) -> Child {
+        let bootstrap = WorkerBootstrapPayload {
+            gateway_control_url: format!("http://{gateway}"),
+            worker_id: Some("worker-1".to_string()),
+            idle_timeout_sec: Some(idle_sec),
+            ..storage.bootstrap()
+        };
+        self.run(
+            Command::new(env!("CARGO_BIN_EXE_neargpu-node-agent"))
+                .env("WORKER_USE_TUNNEL", "1")
+                .env(
+                    "WORKER_BOOTSTRAP_JSON",
+                    serde_json::to_string(&bootstrap).unwrap(),
+                ),
         )
     }
 
@@ -241,16 +284,44 @@ async fn expect_gone(engine: &str) {
     }
 }
 
-/// The Gateway's end of the connection to a standby worker.
-struct StandbyNode(WebSocketStream<TcpStream>);
+/// The Gateway's end of the connection to a worker.
+struct Tunnel(WebSocketStream<TcpStream>);
 
-impl StandbyNode {
-    async fn accept(gateway: &TcpListener) -> Self {
-        let (socket, _) = gateway.accept().await.unwrap();
-        let mut node = Self(accept_async(socket).await.unwrap());
-        let hello = node.answer().await;
+impl Tunnel {
+    /// Waits for a worker to connect, and returns the first thing that it says.
+    async fn accept(gateway: &TcpListener) -> (Self, NodeToGatewayFrame) {
+        let socket = timeout(PATIENCE, gateway.accept()).await;
+        let (socket, _) = socket.expect("no worker has connected").unwrap();
+        let mut tunnel = Self(accept_async(socket).await.unwrap());
+        let hello = tunnel.answer().await;
+        (tunnel, hello)
+    }
+
+    async fn of_standby_node(gateway: &TcpListener) -> Self {
+        let (tunnel, hello) = Self::accept(gateway).await;
         assert!(matches!(hello, NodeToGatewayFrame::StandbyHello { .. }));
-        node
+        tunnel
+    }
+
+    /// Takes in a cloud worker that identifies itself with the token of its machine.
+    async fn of_cloud_worker(gateway: &TcpListener) -> Self {
+        let (mut tunnel, hello) = Self::accept(gateway).await;
+        match hello {
+            NodeToGatewayFrame::EphemeralHello { registration } => {
+                assert_eq!(registration.join_token, "token-1");
+            }
+            other => panic!("expected a cloud worker, got {other:?}"),
+        }
+        tunnel.0.send(Message::Ping("".into())).await.unwrap();
+        tunnel
+    }
+
+    async fn close(&mut self, code: CloseCode) {
+        let reason = "".into();
+        self.0
+            .close(Some(CloseFrame { code, reason }))
+            .await
+            .unwrap();
     }
 
     async fn send(&mut self, frame: GatewayToNodeFrame) {
@@ -310,6 +381,16 @@ impl StandbyNode {
         serde_json::from_str(&text).unwrap()
     }
 
+    async fn expect_report(&mut self, reason: &str) {
+        match self.answer().await {
+            NodeToGatewayFrame::EngineExited { worker_id, message } => {
+                assert_eq!(worker_id, "worker-1");
+                assert_eq!(message, reason);
+            }
+            other => panic!("expected a report about the engine, got {other:?}"),
+        }
+    }
+
     async fn expect_ready(&mut self, request: &str) {
         match self.answer().await {
             NodeToGatewayFrame::EngineReady { request_id, .. } => assert_eq!(request_id, request),
@@ -332,20 +413,23 @@ impl StandbyNode {
     }
 }
 
+/// Expects a worker to end by itself without an error, together with its engine.
+async fn assert_ends_with_its_engine(mut worker: Child, engine: &str) {
+    let exit = timeout(Duration::from_secs(5), worker.wait()).await;
+    expect_gone(engine).await;
+    let exit = exit.expect("the worker is still running").unwrap();
+    assert!(exit.success(), "worker ended with {exit}");
+}
+
 /// Asks the worker to stop, and expects both the worker and its engine to go away.
-async fn assert_stops_with_its_engine(mut worker: Child, engine: &str) {
+async fn assert_stops_with_its_engine(worker: Child, engine: &str) {
     let pid = worker.id().unwrap().to_string();
     Command::new("/bin/kill")
         .args(["-s", "TERM", &pid])
         .status()
         .await
         .unwrap();
-    let exit = timeout(Duration::from_secs(5), worker.wait()).await;
-    expect_gone(engine).await;
-    let exit = exit
-        .expect("the worker did not react to the request")
-        .unwrap();
-    assert!(exit.success(), "worker ended with {exit}");
+    assert_ends_with_its_engine(worker, engine).await;
 }
 
 #[tokio::test]
@@ -366,7 +450,7 @@ async fn a_standby_worker_stops_while_its_engine_loads() {
     let workplace = Workplace::with_cached_weights("standby");
     let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let worker = workplace.run_standby(&gateway);
-    let mut node = StandbyNode::accept(&gateway).await;
+    let mut node = Tunnel::of_standby_node(&gateway).await;
     node.spawn_engine("start", &storage).await;
     let engine = workplace.next_engine().await;
     assert_stops_with_its_engine(worker, &engine).await;
@@ -378,7 +462,7 @@ async fn a_standby_worker_gives_up_a_start_when_the_gateway_does() {
     let workplace = Workplace::with_cached_weights("gives-up");
     let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let _worker = workplace.run_standby(&gateway);
-    let mut node = StandbyNode::accept(&gateway).await;
+    let mut node = Tunnel::of_standby_node(&gateway).await;
 
     // The Gateway stops the engine that it is waiting for
     node.spawn_engine("first", &storage).await;
@@ -407,7 +491,7 @@ async fn a_download_goes_on_when_its_start_is_given_up() {
     let workplace = Workplace::new("download");
     let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let _worker = workplace.run_standby(&gateway);
-    let mut node = StandbyNode::accept(&gateway).await;
+    let mut node = Tunnel::of_standby_node(&gateway).await;
 
     node.spawn_engine("first", &storage).await;
     timeout(PATIENCE, storage.requested.wait_for(|&n| n == 1))
@@ -434,31 +518,20 @@ async fn a_download_goes_on_when_its_start_is_given_up() {
 #[tokio::test]
 async fn a_standby_worker_reports_an_engine_that_crashes_and_starts_another() {
     let storage = Storage::start().await;
-    let workplace = Workplace::with_cached_weights("crash");
-    std::fs::write(workplace.dir.join("engine.sh"), READY_ENGINE).unwrap();
+    let workplace = Workplace::with_ready_engine("crash");
     let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let _worker = workplace.run_standby(&gateway);
-    let mut node = StandbyNode::accept(&gateway).await;
+    let mut node = Tunnel::of_standby_node(&gateway).await;
 
     // The reason comes instead of the end of the reply, which would look like a normal one
-    for request in [
-        "crash before the reply",
-        "crash in a reply",
-        "crash in a reply in chunks",
-    ] {
+    for request in CRASHES {
         node.spawn_engine(request, &storage).await;
         node.expect_ready(request).await;
         node.request(request).await;
         if request != "crash before the reply" {
             node.expect_some_text().await;
         }
-        match node.answer().await {
-            NodeToGatewayFrame::EngineExited { worker_id, message } => {
-                assert_eq!(worker_id, "worker-1");
-                assert_eq!(message, "the engine stopped (signal: 9 (SIGKILL))");
-            }
-            other => panic!("expected a report about the engine, got {other:?}"),
-        }
+        node.expect_report(KILLED).await;
     }
 
     // An engine that works and is asked to stop is not reported
@@ -481,4 +554,92 @@ async fn a_standby_worker_reports_an_engine_that_crashes_and_starts_another() {
     expect_gone(&engine).await;
     let more = timeout(Duration::from_millis(300), node.answer()).await;
     assert!(more.is_err(), "unexpected {more:?}");
+}
+
+#[tokio::test]
+async fn a_cloud_worker_comes_back_with_its_model_loaded() {
+    let storage = Storage::start().await;
+    let workplace = Workplace::with_ready_engine("comes-back");
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = gateway.local_addr().unwrap();
+    let worker = workplace.run_in_the_cloud(address, &storage, 600);
+    let tunnel = Tunnel::of_cloud_worker(&gateway).await;
+    let engine = workplace.next_engine().await;
+
+    // The Gateway restarts, and the worker tries in vain while it is away
+    drop((tunnel, gateway));
+    sleep(Duration::from_millis(1500)).await;
+    let gateway = TcpListener::bind(address).await.unwrap();
+    let mut tunnel = Tunnel::of_cloud_worker(&gateway).await;
+    tunnel.request("hello").await;
+    tunnel.expect_some_text().await;
+    assert!(is_running(&engine).await);
+    assert!(!workplace.dir.join("engine.pid").exists());
+    drop(tunnel);
+    assert_stops_with_its_engine(worker, &engine).await;
+}
+
+#[tokio::test]
+async fn a_cloud_worker_ends_when_the_gateway_refuses_it() {
+    let storage = Storage::start().await;
+    let workplace = Workplace::with_ready_engine("refused");
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = workplace.run_in_the_cloud(gateway.local_addr().unwrap(), &storage, 600);
+    let mut tunnel = Tunnel::of_cloud_worker(&gateway).await;
+    let engine = workplace.next_engine().await;
+    tunnel.close(CloseCode::Policy).await;
+    assert_ends_with_its_engine(worker, &engine).await;
+}
+
+#[tokio::test]
+async fn a_cloud_worker_ends_when_the_gateway_stays_away() {
+    let storage = Storage::start().await;
+    let workplace = Workplace::with_ready_engine("stays-away");
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = workplace.run_in_the_cloud(gateway.local_addr().unwrap(), &storage, 2);
+    let tunnel = Tunnel::of_cloud_worker(&gateway).await;
+    let engine = workplace.next_engine().await;
+
+    let lost = Instant::now();
+    drop(tunnel);
+    let another_try = timeout(PATIENCE, gateway.accept()).await;
+    drop((
+        another_try.expect("the worker has not tried again"),
+        gateway,
+    ));
+    assert_ends_with_its_engine(worker, &engine).await;
+    assert!(lost.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn a_cloud_worker_reports_an_engine_that_crashes_and_ends() {
+    let storage = Storage::start().await;
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for request in CRASHES {
+        let workplace = Workplace::with_ready_engine(&request.replace(' ', "-"));
+        let worker = workplace.run_in_the_cloud(gateway.local_addr().unwrap(), &storage, 600);
+        let mut tunnel = Tunnel::of_cloud_worker(&gateway).await;
+        let engine = workplace.next_engine().await;
+        tunnel.request(request).await;
+        if request != "crash before the reply" {
+            tunnel.expect_some_text().await;
+        }
+        tunnel.expect_report(KILLED).await;
+        drop(tunnel);
+        assert_ends_with_its_engine(worker, &engine).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_worker_reports_that_it_was_asked_to_stop() {
+    let storage = Storage::start().await;
+    let workplace = Workplace::with_ready_engine("asked-to-stop");
+    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let worker = workplace.run_in_the_cloud(gateway.local_addr().unwrap(), &storage, 600);
+    let mut tunnel = Tunnel::of_cloud_worker(&gateway).await;
+    let engine = workplace.next_engine().await;
+    let report = async move {
+        tunnel.expect_report("the worker was asked to stop").await;
+    };
+    tokio::join!(report, assert_stops_with_its_engine(worker, &engine));
 }

@@ -1,3 +1,7 @@
+mod cloud_worker;
+
+pub use cloud_worker::run_ephemeral_worker_tunnel;
+
 use crate::{
     engine::{StderrTail, describe_exit},
     sync_and_start_engine,
@@ -6,9 +10,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt, StreamExt};
-use neargpu_protocol::{
-    GatewayToNodeFrame, NodeRegistrationRequest, NodeToGatewayFrame, WorkerBootstrapPayload,
-};
+use neargpu_protocol::{GatewayToNodeFrame, NodeToGatewayFrame, WorkerBootstrapPayload};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
@@ -29,14 +31,14 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::{
-    client_async,
+    WebSocketStream, client_async,
     tungstenite::{client::IntoClientRequest, protocol::Message},
 };
 use tracing::{info, warn};
 
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
-/// How long a standby node keeps the replies of an engine that has gone open for its `EngineExited`.
+/// How long a worker keeps the replies of an engine that has gone open for its `EngineExited`.
 const ENGINE_EXIT_WAIT: Duration = Duration::from_secs(10);
 
 pub trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -273,6 +275,27 @@ async fn open_transport_stream(ws_url: &str) -> Result<BoxedStream> {
     } else {
         Ok(Box::pin(tcp))
     }
+}
+
+/// Opens a WebSocket to the Gateway.
+async fn open_tunnel(
+    ws_url: &str,
+    cluster_token: Option<&str>,
+) -> Result<WebSocketStream<BoxedStream>> {
+    let mut req = ws_url
+        .into_client_request()
+        .context("failed building WebSocket upgrade request")?;
+    if let Some(tok) = cluster_token
+        && !tok.trim().is_empty()
+    {
+        req.headers_mut()
+            .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
+    }
+    let io_stream = open_transport_stream(ws_url).await?;
+    let (ws_stream, _) = client_async(req, io_stream)
+        .await
+        .context("WebSocket upgrade handshake failed")?;
+    Ok(ws_stream)
 }
 
 struct TunnelHttpForwardParams {
@@ -581,26 +604,10 @@ async fn run_single_standby_session(
     spawner: Arc<dyn LocalEngineSpawner>,
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) -> Result<StandbyExit> {
-    let mut req = ws_url
-        .into_client_request()
-        .context("failed building WebSocket upgrade request")?;
-    if let Some(ref tok) = cfg.cluster_token
-        && !tok.trim().is_empty()
-    {
-        req.headers_mut()
-            .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
-    }
-
-    let connect = async {
-        let io_stream = open_transport_stream(ws_url).await?;
-        client_async(req, io_stream)
-            .await
-            .context("WebSocket upgrade handshake failed")
-    };
-    let (ws_stream, _) = tokio::select! {
+    let ws_stream = tokio::select! {
         biased;
         _ = &mut shutdown => return Ok(StandbyExit::Shutdown),
-        connected = connect => connected?,
+        opened = open_tunnel(ws_url, cfg.cluster_token.as_deref()) => opened?,
     };
     let (mut sink, mut stream) = ws_stream.split();
 
@@ -775,104 +782,6 @@ async fn run_single_standby_session(
     result
 }
 
-pub async fn run_ephemeral_worker_tunnel(
-    gateway_url: &str,
-    cluster_token: Option<&str>,
-    registration: NodeRegistrationRequest,
-    mut engine: SpawnedLocalEngine,
-    mut shutdown: Pin<&mut impl Future<Output = ()>>,
-) -> Result<()> {
-    let ws_url = normalize_tunnel_ws_url(gateway_url);
-    let mut req = ws_url.as_str().into_client_request()?;
-    if let Some(tok) = cluster_token
-        && !tok.trim().is_empty()
-    {
-        req.headers_mut()
-            .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
-    }
-
-    let io_stream = open_transport_stream(&ws_url).await?;
-    let (ws_stream, _) = client_async(req, io_stream).await?;
-    let (mut sink, mut stream) = ws_stream.split();
-
-    let hello = serde_json::to_string(&NodeToGatewayFrame::EphemeralHello { registration })?;
-    sink.send(Message::Text(hello.into())).await?;
-
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<NodeToGatewayFrame>();
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()?;
-    let header_timeout = resolve_upstream_header_timeout();
-    let stream_idle_timeout = resolve_upstream_stream_idle_timeout();
-    let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
-    let mut ping_tick = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
-    ping_tick.tick().await;
-
-    loop {
-        tokio::select! {
-            _ = &mut shutdown => {
-                let _ = sink.send(Message::Close(None)).await;
-                break;
-            }
-            _ = ping_tick.tick() => {
-                if sink.send(Message::Ping(b"wrk-ping".to_vec().into())).await.is_err() {
-                    break;
-                }
-            }
-            Some(frame) = out_rx.recv() => {
-                if let Ok(txt) = serde_json::to_string(&frame)
-                    && sink.send(Message::Text(txt.into())).await.is_err() {
-                        break;
-                    }
-            }
-            msg = stream.next() => {
-                match msg {
-                    Some(Ok(Message::Text(txt))) => {
-                        match serde_json::from_str::<GatewayToNodeFrame>(&txt) {
-                            Ok(GatewayToNodeFrame::HttpRequest { stream_id, path, headers, body_b64 }) => {
-                                spawn_tracked_http_forward(
-                                    &active_streams,
-                                    http.clone(),
-                                    engine.base_url.clone(),
-                                    out_tx.clone(),
-                                    TunnelHttpForwardParams {
-                                        stream_id,
-                                        path,
-                                        headers,
-                                        body_b64,
-                                        header_timeout,
-                                        stream_idle_timeout,
-                                        // Nobody reports it here
-                                        engine_exit_wait: Duration::ZERO,
-                                    },
-                                );
-                            }
-                            Ok(GatewayToNodeFrame::CancelHttpRequest { stream_id })
-                                if cancel_tracked_stream(&active_streams, &stream_id) =>
-                            {
-                                info!(
-                                    stream_id = %stream_id,
-                                    "aborted in-flight ephemeral tunnel HTTP stream on client disconnect"
-                                );
-                            }
-                            _ => {}
-                        }
-                    }
-                    Some(Ok(Message::Ping(p))) => {
-                        let _ = sink.send(Message::Pong(p)).await;
-                    }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    abort_all_tracked_streams(&active_streams);
-    engine.stop().await;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,7 +789,7 @@ mod tests {
     use tokio::{net::TcpListener, process::Command};
     use tokio_tungstenite::accept_async;
 
-    async fn drain_http_request(socket: &mut TcpStream) {
+    pub(super) async fn drain_http_request(socket: &mut TcpStream) {
         let mut buf = Vec::with_capacity(1024);
         let mut tmp = [0u8; 512];
         let mut header_end = None;
@@ -1188,6 +1097,7 @@ mod tests {
                     gateway_control_url: format!("http://{ws_addr}"),
                     join_token: "join-1".to_string(),
                     worker_id: None,
+                    idle_timeout_sec: None,
                     cluster_token: None,
                 }),
             };

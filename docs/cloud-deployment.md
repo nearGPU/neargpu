@@ -117,6 +117,8 @@ docker buildx build --platform linux/amd64 \
   --push .
 ```
 
+Build and push it again whenever you update the Gateway. An older worker still runs, but it does not come back after a broken connection, and it does not report an engine that has crashed.
+
 ---
 
 ## 5. Deploy the Rust Scale-to-Zero Gateway
@@ -206,7 +208,9 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 
    If a cloud worker loses its connection, the Gateway keeps its machine for 60 seconds, because a new one would first have to load the model again. Requests wait for the worker in the meantime. If it doesn't come back, the Gateway deletes the machine and starts a new one for them. The same holds for the workers that were connected when the Gateway was restarted. A connection through which nothing has come for 60 seconds, not even the answer to a ping, counts as lost too. [`WORKER_RECONNECT_TIMEOUT_SEC`](./api-reference.md#gateway--provisioner-cratesgateway-cratesprovisioner) changes the time that a worker has to come back, and `0` switches this off.
 
-   On RunPod and EC2, a machine also ends by itself once its worker has ended. On Akash, OpenStack and Prime Intellect, only the Gateway deletes machines. If it stays off while machines run there, delete them at the provider yourself.
+   The worker keeps the model loaded and tries to connect again, at first after a second and later every 15 seconds. It ends by itself when the Gateway refuses it, when its engine has crashed, and when it has had no connection for as long as the deployment's `--idle-timeout`.
+
+   On RunPod and EC2, a machine ends together with its worker. So if the Gateway stays off, nothing is left running there once the idle timeout has passed, unless your own EC2 image starts the worker without `WORKER_USE_TUNNEL=1`. On Akash, OpenStack and Prime Intellect, only the Gateway deletes machines. If it stays off while machines run there, delete them at the provider yourself.
 
    #### Provider A — Remote Apple Silicon Standby Pools & Thunderbolt Gangs (`--kind remote-node`)
 
@@ -261,7 +265,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
    - **Login and IAM permissions:** The Gateway logs in to EC2 with the provider's `--aws-access-key-id` / `--aws-secret-access-key`. Without them it uses the AWS credentials of its own environment, such as the task role on ECS. This IAM user or role requires `ec2:RunInstances`, `ec2:DescribeInstances`, `ec2:TerminateInstances`, and `ec2:CreateTags`. Instances are tagged automatically with `inference:managed=true`, `inference:deployment-id`, and `inference:model-id`.
    - **Storage keys are only for storage:** `--s3-access-key-id` / `--s3-secret-access-key` never sign a call to EC2, so an AWS role works next to R2 keys. Earlier versions used the storage keys for EC2 as well when a provider had no AWS keys. If yours relied on that, register it again under a new ID, with the same keys as AWS keys too, and create its deployments with that ID.
    - **Gateway AMI setting (`AWS_GPU_WORKER_AMI`):** Set `AWS_GPU_WORKER_AMI=<ami-id>` on the Gateway for your target `--region`. On boot, `cloud-init` runs `neargpu-node-agent` directly if preinstalled on `PATH` (set `WORKER_USE_TUNNEL=1` in `/etc/environment` when the Gateway is outside the VPC), or falls back automatically to `docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 -e WORKER_BOOTSTRAP_JSON "<WORKER_CONTAINER_IMAGE>"` (works out of the box on AWS Deep Learning Base GPU Ubuntu AMIs with Docker + NVIDIA Container Toolkit).
-   - **End of an instance:** The boot script shuts the instance down once the worker has ended or could not be started, and AWS then terminates it. This needs no call from the Gateway.
+   - **End of an instance:** The boot script shuts the instance down once the worker has ended or could not be started, and AWS then terminates it. This needs no call from the Gateway. But a worker that your AMI starts without `WORKER_USE_TUNNEL=1` does not notice when the Gateway is gone. Its instance runs on until the Gateway is back or you terminate it yourself.
    - **VPC & Security Group:** `AwsEc2Provider` launches into the region's default VPC. With `WORKER_USE_TUNNEL=1`, the default security group requires **zero inbound rules** — only outbound HTTPS (`443`) to your Gateway, container registry, and R2/S3 bucket.
    - **GPU sizing (`--instance-type`):** Standard EC2 GPU instance types such as `g6.xlarge` (L4 24 GB), `g6e.xlarge` / `g6e.2xlarge` (L40S 48 GB), `g5.2xlarge` (A10G 24 GB), or `p5.48xlarge` (8x H100).
 

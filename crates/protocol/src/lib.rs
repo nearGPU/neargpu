@@ -214,6 +214,10 @@ pub struct WorkerBootstrapPayload {
     /// before the worker joins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
+    /// After how many seconds without requests the gateway deletes the machine. A worker that has no
+    /// connection to the gateway ends by itself after the same time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_sec: Option<u64>,
     #[serde(default)]
     pub cluster_token: Option<String>,
 }
@@ -355,7 +359,7 @@ pub enum NodeToGatewayFrame {
         request_id: String,
         worker_id: String,
     },
-    /// The engine of a standby node ended without a `StopEngine`.
+    /// The engine of a standby node ended without a `StopEngine`, or a cloud worker is about to end.
     #[serde(rename_all = "camelCase")]
     EngineExited { worker_id: String, message: String },
     #[serde(rename_all = "camelCase")]

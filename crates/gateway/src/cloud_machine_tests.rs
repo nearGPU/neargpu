@@ -405,6 +405,7 @@ async fn a_machine_is_recorded_as_soon_as_it_exists() {
     let reply = cloud.gateway.ask(false);
     let machine = cloud.machine(1).await;
     let worker_id = machine.worker_id.clone().expect("no worker ID");
+    assert_eq!(machine.idle_timeout_sec, Some(300));
 
     // Nobody has joined yet
     let mut expected = json!({
@@ -1069,6 +1070,13 @@ async fn a_worker_that_has_stopped_reading_counts_as_frozen_too() {
     let answer = tokio::time::timeout(PATIENCE, request).await;
     assert!(answer.expect("the request is still open").is_err());
     cloud.shown("reconnecting").await;
+}
+
+#[tokio::test]
+async fn a_worker_hears_at_once_that_it_was_taken_in() {
+    let cloud = Cloud::start().await;
+    let (_machine, mut worker) = cloud.warm_worker("model-1").await;
+    worker.expect_ping().await;
 }
 
 #[tokio::test]

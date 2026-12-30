@@ -440,6 +440,8 @@ Every `/internal/*` route requires `x-cluster-token: <GATEWAY_CLUSTER_TOKEN>` (`
 4. **Worker daemon mode (invoked automatically inside GPU instances/containers):**
    Reads `WORKER_BOOTSTRAP_JSON`, verifies/downloads sharded base, speculative draft, and LoRA weights (unpacking tar-backed MLX checkpoint directories and fetching missing local-emulator overflow shards from `/internal/s3-overflow`) into `WORKER_CACHE_DIR`, starts `llama-server`, `splash serve`, `mistralrs`, `mlx-lm`'s server, or `MLX_DISTRIBUTED_BIN`, registers outbound with `/internal/nodes/register`, and heartbeats until terminated.
 
+   With `WORKER_USE_TUNNEL=1` it connects to `/internal/tunnel` instead. When that connection breaks, it keeps the engine loaded and connects again. It exits with status `0` when the Gateway refuses it, when its engine has ended, when it receives `SIGTERM`, or when it has had no connection for as long as the idle timeout of its deployment.
+
 ### Operator CLI (`ngpu` / `bun run ngpu`) Subcommands & Catalog Flags
 
 - **`ngpu login`**: Authenticates via Better Auth email/password (`--email`, `--password`, optional `--name`, `--sign-up`) or browser device authorization (`--device`), saving credentials to `~/.config/neargpu/config.json` (`0600` permissions; override with `--config` or `NGPU_CONFIG_PATH`).

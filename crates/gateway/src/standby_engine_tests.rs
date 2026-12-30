@@ -267,6 +267,12 @@ impl Node {
         timeout(PATIENCE, answer).await.expect("no answer");
     }
 
+    /// Waits for a sign of life that the Gateway sends without being asked.
+    pub(crate) async fn expect_ping(&mut self) {
+        let ping = async { while !self.socket.next().await.unwrap().unwrap().is_ping() {} };
+        timeout(PATIENCE, ping).await.expect("no ping");
+    }
+
     /// Waits until the Gateway ends the connection, and returns the status code that it gives as a reason.
     pub(crate) async fn closed(&mut self) -> Option<u16> {
         let end = async {
