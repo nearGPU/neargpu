@@ -8,6 +8,11 @@ import { bootstrapSchema, createDatabase } from "../../db/src/index.ts";
 import { defaultSpawnCommand } from "./cli.ts";
 import { type SpawnCommandRequest, loadConfig, runNgpuCli } from "./index.ts";
 
+/** Without Node, `bun run` puts Bun into the PATH under the name `node`. */
+const nodeIsNode =
+  Bun.which("node") !== null &&
+  Bun.spawnSync(["node", "-p", "typeof Bun"]).stdout.toString().trim() === "undefined";
+
 /** Runs `ngpu fleet` against a Gateway that has these rented machines. */
 async function fleetOf(cloudMachines: object[], ...flags: string[]) {
   const out: string[] = [];
@@ -310,7 +315,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
 
   // npm installs the CLI for Node, whose `fetch` sends other headers than Bun's. The Control Plane
   // runs as a program of its own, because Better Auth checks no origins inside `bun test`.
-  test.skipIf(Bun.which("node") === null)(
+  test.skipIf(!nodeIsNode)(
     "logs in when Node runs the published bundle",
     async () => {
       const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-node-"));
