@@ -33,8 +33,8 @@ import {
 export interface ControlPlaneDeps {
   db: AppDatabase;
   auth: ControlPlaneAuth;
-  internalSharedSecret?: string;
-  credentialsEncryptionSecret?: string;
+  internalSharedSecret: string;
+  credentialsEncryptionSecret: string;
 }
 
 // Largest accepted request body. Legitimate bodies stay within a few dozen KB
@@ -122,17 +122,12 @@ const providerCredentialsSchema = z.object({
 });
 
 export function createControlPlaneApp(deps: ControlPlaneDeps) {
-  const { db, auth } = deps;
-  const internalSecret =
-    deps.internalSharedSecret ??
-    (typeof process !== "undefined" ? process.env.INTERNAL_CONTROL_SECRET : undefined) ??
-    "dev-internal-gateway-secret";
-  const credentialsSecret =
-    deps.credentialsEncryptionSecret ??
-    (typeof process !== "undefined"
-      ? (process.env.PROVIDER_CREDENTIALS_KEY ?? process.env.BETTER_AUTH_SECRET)
-      : undefined) ??
-    "dev-only-neargpu-control-secret-min-32-chars!!";
+  const {
+    db,
+    auth,
+    internalSharedSecret: internalSecret,
+    credentialsEncryptionSecret: credentialsSecret,
+  } = deps;
 
   const app = new Hono();
 

@@ -91,8 +91,13 @@ describe("Cloud Hosting Entrypoints (Vercel Fluid Compute & Cloudflare Workers)"
 
   test("Vercel Fluid Compute default Hono entrypoint serves health, auth, and catalog routes", async () => {
     resetFluidComputeAppForTests();
-    const prevDb = process.env.DATABASE_URL;
-    process.env.DATABASE_URL = "memory://";
+    const env = {
+      DATABASE_URL: "memory://",
+      BETTER_AUTH_SECRET: "vercel-env-secret-minimum-32-chars!!",
+      INTERNAL_CONTROL_SECRET: "vercel-internal-secret",
+    };
+    const saved = Object.keys(env).map((name) => [name, process.env[name]] as const);
+    Object.assign(process.env, env);
     try {
       const res = await vercelApp.fetch(new Request("https://inference-cp.vercel.app/health"));
       expect(res.status).toBe(200);
@@ -102,10 +107,9 @@ describe("Cloud Hosting Entrypoints (Vercel Fluid Compute & Cloudflare Workers)"
       );
       expect(modelsRes.status).toBe(200);
     } finally {
-      if (prevDb !== undefined) {
-        process.env.DATABASE_URL = prevDb;
-      } else {
-        delete process.env.DATABASE_URL;
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
       }
       resetFluidComputeAppForTests();
     }

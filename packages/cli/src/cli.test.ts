@@ -200,7 +200,12 @@ describe("@neargpu/cli (`ngpu`)", () => {
         secret: "cli-test-secret-with-minimum-32-characters!!",
         allowSignUp: false,
       });
-      const app = createControlPlaneApp({ db, auth });
+      const app = createControlPlaneApp({
+        db,
+        auth,
+        internalSharedSecret: "cli-internal-secret",
+        credentialsEncryptionSecret: "cli-credentials-key",
+      });
       const login = async (password: string, ...flags: string[]) => {
         const err: string[] = [];
         const exitCode = await runNgpuCli(

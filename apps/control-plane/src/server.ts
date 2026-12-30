@@ -10,6 +10,7 @@ import {
 import { createControlPlaneApp } from "./app.ts";
 import { type ControlPlaneAuth, createAuth } from "./auth.ts";
 import { ensureBootstrapInferenceApiKey } from "./keys.ts";
+import { hostedSecrets, localSecrets } from "./secrets.ts";
 
 export interface SeedDefaultsOptions {
   awsEmulatorEndpoint?: string;
@@ -145,11 +146,13 @@ if (import.meta.main) {
   const port = Number(process.env.CONTROL_PLANE_PORT ?? 3001);
   const hostname = process.env.CONTROL_PLANE_HOST ?? "127.0.0.1";
   const databaseUrl = process.env.DATABASE_URL ?? "../../.data/pglite";
+  const seedLocalDefaults = process.env.SEED_LOCAL_DEFAULTS !== "0";
+  const secrets = seedLocalDefaults ? localSecrets(process.env) : hostedSecrets(process.env);
 
   const { db, pglite, kind } = createDatabase({ databaseUrl });
   await bootstrapSchema(db, pglite);
-  const seedLocalDefaults = process.env.SEED_LOCAL_DEFAULTS !== "0";
   const auth = createAuth(db, {
+    secret: secrets.auth,
     baseURL: process.env.BETTER_AUTH_URL ?? `http://127.0.0.1:${port}`,
     // The seeded operator's password is in this file, so a closed sign-up would
     // protect nothing here. Local tools and benchmark runs create accounts freely.
@@ -166,7 +169,12 @@ if (import.meta.main) {
     });
   }
 
-  const app = createControlPlaneApp({ db, auth });
+  const app = createControlPlaneApp({
+    db,
+    auth,
+    internalSharedSecret: secrets.internal,
+    credentialsEncryptionSecret: secrets.credentials,
+  });
   const server = Bun.serve({
     port,
     hostname,

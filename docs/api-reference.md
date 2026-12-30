@@ -461,12 +461,14 @@ When `GATEWAY_CLUSTER_TOKEN` is set, every `/internal/*` route requires `x-clust
 
 ### Control Plane (`apps/control-plane`)
 
+The defaults of the secrets are in the source code, so they only apply to a standalone server that seeds the local defaults. Elsewhere (Vercel, Cloudflare Workers, or `SEED_LOCAL_DEFAULTS=0`), `BETTER_AUTH_SECRET` and `INTERNAL_CONTROL_SECRET` are required. While one is missing, the standalone server doesn't start, and the other two answer every request with `500` and the variable's name. A blank value or one of the defaults counts as missing, and `PROVIDER_CREDENTIALS_KEY` is checked the same way when it is set.
+
 | Variable                   | Default (Dev)                                               | Description                                                                                                                                        |
 | :------------------------- | :---------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `DATABASE_URL`             | `../../.data/pglite` (`memory://` on Fluid Compute)         | `postgresql://...` (Neon Serverless) or filesystem path / `memory://` (PGlite).                                                                    |
 | `CONTROL_PLANE_HOST`       | `127.0.0.1` (`0.0.0.0` in container)                        | Bind address for standalone Bun server (`src/server.ts`).                                                                                          |
 | `CONTROL_PLANE_PORT`       | `3001`                                                      | Listen port for standalone Bun server (`src/server.ts`).                                                                                           |
-| `BETTER_AUTH_SECRET`       | Dev fallback                                                | Secret used by Better Auth to sign sessions and tokens (`32+` chars in prod).                                                                      |
+| `BETTER_AUTH_SECRET`       | a value from the source                                     | Secret used by Better Auth to sign sessions and tokens (`32+` chars in prod).                                                                      |
 | `BETTER_AUTH_URL`          | `http://127.0.0.1:3001` (or request origin)                 | Canonical public URL of the Control Plane.                                                                                                         |
 | `PROVIDER_CREDENTIALS_KEY` | Falls back to `BETTER_AUTH_SECRET`                          | Secret used to derive the WebCrypto AES-256-GCM key encrypting provider/S3 credentials.                                                            |
 | `INTERNAL_CONTROL_SECRET`  | `dev-internal-gateway-secret`                               | Shared secret verifying Gateway → Control Plane `/internal/*` requests.                                                                            |

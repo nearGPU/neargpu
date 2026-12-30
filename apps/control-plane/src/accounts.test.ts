@@ -7,6 +7,10 @@ import workerHandler, { type ControlPlaneWorkerEnv } from "./worker.ts";
 
 const BASE_URL = "http://localhost:3001";
 const PASSWORD = "strong-offline-password-123!";
+const HOSTED_SECRETS = {
+  BETTER_AUTH_SECRET: "hosted-accounts-secret-minimum-32-chars!!",
+  INTERNAL_CONTROL_SECRET: "hosted-internal-secret",
+};
 
 type Send = (request: Request) => Response | Promise<Response>;
 
@@ -28,7 +32,7 @@ function setEnv(values: Record<string, string | undefined>) {
   }
 }
 
-async function startControlPlane(options: AuthConfigOptions = {}) {
+async function startControlPlane(options: Partial<AuthConfigOptions> = {}) {
   const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
   cleanups.push(close);
   await bootstrapSchema(db, pglite);
@@ -37,7 +41,12 @@ async function startControlPlane(options: AuthConfigOptions = {}) {
     secret: "test-secret-with-at-least-32-characters-long!!",
     ...options,
   });
-  const app = createControlPlaneApp({ db, auth, internalSharedSecret: "test-gateway-secret" });
+  const app = createControlPlaneApp({
+    db,
+    auth,
+    internalSharedSecret: "test-gateway-secret",
+    credentialsEncryptionSecret: "test-credentials-key",
+  });
   const send: Send = (request) => app.fetch(request);
   return { db, auth, send };
 }
@@ -140,7 +149,7 @@ describe("Operator accounts", () => {
 
 describe("Operator accounts on each hosting entrypoint", () => {
   test("Vercel closes sign-up after the first account", async () => {
-    setEnv({ ALLOW_SIGN_UP: undefined, DATABASE_URL: "memory://" });
+    setEnv({ ALLOW_SIGN_UP: undefined, DATABASE_URL: "memory://", ...HOSTED_SECRETS });
     resetFluidComputeAppForTests();
     cleanups.push(resetFluidComputeAppForTests);
     const send: Send = (request) => vercelApp.fetch(request);
@@ -154,8 +163,7 @@ describe("Operator accounts on each hosting entrypoint", () => {
     const env: ControlPlaneWorkerEnv = {
       // A local address gives one database per path, so this test has its own.
       DATABASE_URL: "memory://accounts-test",
-      BETTER_AUTH_SECRET: "worker-accounts-secret-minimum-32-chars!!",
-      INTERNAL_CONTROL_SECRET: "worker-internal-secret",
+      ...HOSTED_SECRETS,
     };
     const origin = "https://cp.workers.dev";
     const send: Send = (request) => workerHandler.fetch(request, env);
@@ -197,7 +205,7 @@ describe("Operator accounts on each hosting entrypoint", () => {
   }
 
   test("the Bun server closes sign-up after the first account when nothing is seeded", async () => {
-    const url = await startServer({ SEED_LOCAL_DEFAULTS: "0" });
+    const url = await startServer({ SEED_LOCAL_DEFAULTS: "0", ...HOSTED_SECRETS });
     expect((await signUp(fetch, "owner@example.com", url)).status).toBe(200);
     await expectClosed(await signUp(fetch, "stranger@example.com", url));
   }, 60_000);

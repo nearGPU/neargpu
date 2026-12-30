@@ -1,6 +1,7 @@
 import { type AppDatabase, bootstrapSchema, createDatabase } from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
+import { type ControlPlaneSecrets, MissingSecretsError, hostedSecrets } from "./secrets.ts";
 
 export interface ControlPlaneWorkerEnv {
   DATABASE_URL: string;
@@ -49,18 +50,27 @@ async function resolveWorkerDatabase(env: ControlPlaneWorkerEnv): Promise<{ db: 
  */
 export default {
   async fetch(request: Request, env: ControlPlaneWorkerEnv): Promise<Response> {
+    let secrets: ControlPlaneSecrets;
+    try {
+      secrets = hostedSecrets(env);
+    } catch (error) {
+      if (!(error instanceof MissingSecretsError)) throw error;
+      console.error(error.message);
+      return Response.json({ error: error.message }, { status: 500 });
+    }
+
     const { db } = await resolveWorkerDatabase(env);
     const baseURL = env.BETTER_AUTH_URL ?? new URL(request.url).origin;
     const auth = createAuth(db, {
       baseURL,
-      secret: env.BETTER_AUTH_SECRET,
+      secret: secrets.auth,
       allowSignUp: env.ALLOW_SIGN_UP === "1",
     });
     const app = createControlPlaneApp({
       db,
       auth,
-      internalSharedSecret: env.INTERNAL_CONTROL_SECRET,
-      credentialsEncryptionSecret: env.PROVIDER_CREDENTIALS_KEY ?? env.BETTER_AUTH_SECRET,
+      internalSharedSecret: secrets.internal,
+      credentialsEncryptionSecret: secrets.credentials,
     });
     return app.fetch(request);
   },

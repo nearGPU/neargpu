@@ -27,6 +27,14 @@ openssl rand -base64 32  # -> INTERNAL_CONTROL_SECRET (shared between Control Pl
 openssl rand -base64 32  # -> GATEWAY_CLUSTER_TOKEN (authenticates remote GPU workers)
 ```
 
+The Control Plane doesn't work without `BETTER_AUTH_SECRET` and `INTERNAL_CONTROL_SECRET`: the container stops at its start, and on Vercel and Cloudflare Workers every request gets an error. Both name what is missing. A blank value or one from the source code counts as missing. Without `PROVIDER_CREDENTIALS_KEY`, `BETTER_AUTH_SECRET` encrypts the credentials.
+
+<!-- prettier-ignore -->
+> [!IMPORTANT]
+> Earlier versions used values from the source code in place of missing secrets. If your Control Plane ran without an `INTERNAL_CONTROL_SECRET` of its own, anyone who could reach it could read the credentials of your providers. Set the secret on the Control Plane and the Gateway, and replace those credentials: revoke them at the cloud provider, register each provider with new ones under a new ID (`ngpu providers add`), and create its deployments with that ID.
+>
+> Register the providers again as well after you change `PROVIDER_CREDENTIALS_KEY`, or `BETTER_AUTH_SECRET` where that one encrypts the credentials: the Control Plane can't read what it stored under the old value. A new `BETTER_AUTH_SECRET` also signs everyone out. API keys keep working.
+
 ---
 
 ## 2. Upload Model Weights to Zero-Egress S3 Storage (Cloudflare R2 or AWS S3)

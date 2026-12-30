@@ -18,7 +18,7 @@ import { organization } from "better-auth/plugins/organization";
 
 export interface AuthConfigOptions {
   baseURL?: string;
-  secret?: string;
+  secret: string;
   /**
    * Lets anyone create an account. Otherwise only the first account can be
    * created. Defaults to true when `ALLOW_SIGN_UP` is `1`.
@@ -26,11 +26,9 @@ export interface AuthConfigOptions {
   allowSignUp?: boolean;
 }
 
-export function createAuth(db: AppDatabase, options: AuthConfigOptions = {}) {
-  const envSecret = typeof process !== "undefined" ? process.env.BETTER_AUTH_SECRET : undefined;
+export function createAuth(db: AppDatabase, options: AuthConfigOptions) {
   const envBaseUrl = typeof process !== "undefined" ? process.env.BETTER_AUTH_URL : undefined;
   const envAllowSignUp = typeof process !== "undefined" ? process.env.ALLOW_SIGN_UP : undefined;
-  const secret = options.secret ?? envSecret ?? "dev-only-neargpu-control-secret-min-32-chars!!";
   const baseURL = options.baseURL ?? envBaseUrl ?? "http://127.0.0.1:3001";
   const allowSignUp = options.allowSignUp ?? envAllowSignUp === "1";
 
@@ -50,7 +48,7 @@ export function createAuth(db: AppDatabase, options: AuthConfigOptions = {}) {
   return betterAuth({
     appName: "nearGPU Control Plane",
     baseURL,
-    secret,
+    secret: options.secret,
     database: drizzleAdapter(db, {
       provider: "pg",
       schema: {

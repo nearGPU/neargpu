@@ -2,10 +2,12 @@ import { bootstrapSchema, createDatabase } from "@neargpu/db";
 import { Hono } from "hono";
 import { createControlPlaneApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
+import { MissingSecretsError, hostedSecrets } from "./secrets.ts";
 
 let initializedAppPromise: Promise<Hono> | null = null;
 
 async function initFluidComputeApp(): Promise<Hono> {
+  const secrets = hostedSecrets(typeof process !== "undefined" ? process.env : {});
   const databaseUrl =
     (typeof process !== "undefined" ? process.env.DATABASE_URL : undefined) ?? "memory://";
   const { db, pglite } = createDatabase({ databaseUrl });
@@ -17,8 +19,13 @@ async function initFluidComputeApp(): Promise<Hono> {
     await bootstrapSchema(db, pglite);
   }
 
-  const auth = createAuth(db);
-  return createControlPlaneApp({ db, auth });
+  const auth = createAuth(db, { secret: secrets.auth });
+  return createControlPlaneApp({
+    db,
+    auth,
+    internalSharedSecret: secrets.internal,
+    credentialsEncryptionSecret: secrets.credentials,
+  });
 }
 
 export function resetFluidComputeAppForTests() {
@@ -37,6 +44,16 @@ app.all("*", async (c) => {
   }
   const target = await initializedAppPromise;
   return target.fetch(c.req.raw);
+});
+
+// Only a failed initialization ends here: the app itself answers for errors in its routes.
+app.onError((error, c) => {
+  if (error instanceof MissingSecretsError) {
+    console.error(error.message);
+    return c.json({ error: error.message }, 500);
+  }
+  console.error(error);
+  return c.text("Internal Server Error", 500);
 });
 
 export default app;
