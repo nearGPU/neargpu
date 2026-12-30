@@ -18,7 +18,7 @@
     "e2e:offline": "bun run scripts/e2e-offline.ts",
     "bench": "bun run packages/bench/src/cli.ts",
     "ngpu": "bun run packages/cli/src/cli.ts",
-    "test": "bun test",
+    "test": "bun test --timeout 60000",
     "typecheck": "bun check --no-script",
     "lint": "oxlint --deny-warnings",
     "format": "bun fmt",

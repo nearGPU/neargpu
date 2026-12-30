@@ -23,7 +23,7 @@ The worker loads weights only from S3-compatible storage. There is no way to poi
 - **Rust is pinned in `rust-toolchain.toml`.** rustup installs it on the first `cargo` command.
 - **Installs and builds go through `sfw`** (`sfw bun install`, `sfw cargo build`). It vets every dependency download, and `bunfig.toml` refuses packages published in the last seven days. Keep both in place; do not work around a blocked package without asking.
 - **If `sfw cargo` fails with a certificate error for `index.crates.io`,** run `sfw sh -c 'CARGO_HTTP_CAINFO="$SSL_CERT_FILE" exec cargo build ...'`. This keeps the checks on. Building with `--offline` is not a fallback, because the local crate cache can lag `Cargo.lock`.
-- **`bun run check` is the gate before you call work done.** It runs the type check, format check, lint, `bun test`, then `cargo fmt --check`, clippy with warnings as errors, `cargo test` and `cargo deny check`. `bun run format` also formats Markdown, so run it after editing docs.
+- **`bun run check` is the gate before you call work done.** It runs the type check, format check, lint, `bun run test`, then `cargo fmt --check`, clippy with warnings as errors, `cargo test` and `cargo deny check`. `bun run format` also formats Markdown, so run it after editing docs.
 
 ## Conventions
 
