@@ -28,7 +28,7 @@ def swap(label, value=0):
     """Returns whether the other rank is in step, and its value."""
     if peer is None:
         return True, 0
-    peer.write(json.dumps([label, value]) + "\n")
+    peer.write(json.dumps([label, value]).encode() + b"\n")
     peer.flush()
     line = peer.readline()
     if not line:
@@ -49,7 +49,9 @@ class distributed:
     def init(strict=False, backend="any"):
         global peer
         if peer is None and backend != "any":
-            peer = connect().makefile("rw")
+            # Bytes, because a text file can drop the lines it has read ahead when it writes one.
+            # Python 3.9, which comes with macOS, does that.
+            peer = connect().makefile("rwb")
         return distributed
 
     def size():
