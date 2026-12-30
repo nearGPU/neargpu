@@ -8,10 +8,11 @@ use crate::tunnel::{NOT_YET, REFUSED, TunnelSession};
 use anyhow::{Context, Result, ensure};
 use axum::extract::ws::CloseCode;
 use neargpu_protocol::{
-    EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderRecord,
+    EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderKind, ProviderRecord,
     WorkerBootstrapPayload,
 };
 use neargpu_provisioner::{InstanceHandle, Termination, build_provider_from_record};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -67,8 +68,9 @@ pub(super) fn is_http(address: &str) -> bool {
     address.starts_with("http://") || address.starts_with("https://")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MachineState {
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MachineState {
     /// The worker has not joined yet.
     Starting,
     Ready,
@@ -102,6 +104,26 @@ struct Progress {
     instance: Option<Instance>,
     /// Where the worker answers requests. Empty until it has joined.
     address: String,
+    /// Why the last attempt to delete the machine has failed
+    deletion_error: Option<String>,
+}
+
+/// A rented machine, as the fleet shows it.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetMachineSnapshot {
+    pub worker_id: String,
+    pub model_id: String,
+    pub provider_id: String,
+    /// Missing if the Control Plane has no readable record of the provider
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_kind: Option<ProviderKind>,
+    /// Missing until the provider has answered the create call
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_instance_id: Option<String>,
+    pub state: MachineState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deletion_error: Option<String>,
 }
 
 /// A rented machine, from the call that creates it until the provider has deleted it.
@@ -151,6 +173,7 @@ impl CloudMachine {
                 state: MachineState::Starting,
                 instance: None,
                 address: String::new(),
+                deletion_error: None,
             }),
         })
     }
@@ -178,6 +201,7 @@ impl CloudMachine {
                 state,
                 instance: Some(Instance::known_from_now_on(lease.provider_instance_id)),
                 address: lease.inference_base_url,
+                deletion_error: None,
             }),
         })
     }
@@ -196,6 +220,19 @@ impl CloudMachine {
             .instance
             .as_ref()
             .map(|instance| instance.id.clone())
+    }
+
+    fn snapshot(&self) -> FleetMachineSnapshot {
+        let progress = self.progress.borrow().clone();
+        FleetMachineSnapshot {
+            worker_id: self.worker_id.clone(),
+            model_id: self.model_id.clone(),
+            provider_id: self.provider.id.clone(),
+            provider_kind: Some(self.provider.kind.clone()),
+            provider_instance_id: progress.instance.map(|instance| instance.id),
+            state: progress.state,
+            deletion_error: progress.deletion_error,
+        }
     }
 
     /// What the Control Plane should know about the machine: nothing before the provider has returned
@@ -221,6 +258,20 @@ impl CloudMachine {
 }
 
 impl ScaleToZeroCoordinator {
+    /// Every rented machine that may still cost money.
+    pub fn cloud_machine_snapshot(&self) -> Vec<FleetMachineSnapshot> {
+        let known = self.machines.iter().map(|machine| machine.snapshot());
+        let mut machines: Vec<_> = known
+            .filter(|machine| machine.state != MachineState::Gone)
+            .collect();
+        machines.extend(self.unusable.lock().expect("unusable leases lock").clone());
+        machines.sort_by(|a, b| {
+            (&a.provider_id, &a.provider_instance_id)
+                .cmp(&(&b.provider_id, &b.provider_instance_id))
+        });
+        machines
+    }
+
     pub(super) fn machine_with_token(&self, join_token: &str) -> Option<Arc<CloudMachine>> {
         let hash = hash_of(join_token);
         self.machines
@@ -471,14 +522,18 @@ impl ScaleToZeroCoordinator {
         while let Err(err) = self.ask_provider_to_delete(&machine, &instance).await {
             failures += 1;
             let pause = pause_after(failures, self.timing.deletion_pause, LONGEST_DELETION_PAUSE);
+            let error = format!("{err:#}");
             warn!(
                 worker_id = %machine.worker_id,
                 instance_id = %instance.id,
                 provider_id = %machine.provider.id,
-                error = %format!("{err:#}"),
+                error = %error,
                 retry_in = ?pause,
                 "the provider has not deleted a rented machine"
             );
+            machine
+                .progress
+                .send_modify(|progress| progress.deletion_error = Some(error));
             sleep(pause).await;
         }
         info!(

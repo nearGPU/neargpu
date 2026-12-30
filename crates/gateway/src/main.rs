@@ -228,6 +228,7 @@ pub fn build_worker_control_router_with_overflow_dir(
                     Json(json!({
                         "workers": coord.fleet_snapshot().await,
                         "standbyNodes": coord.tunnels.standby_snapshot().await,
+                        "cloudMachines": coord.cloud_machine_snapshot(),
                     }))
                     .into_response()
                 },

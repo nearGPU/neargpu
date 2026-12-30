@@ -5,7 +5,9 @@
 
 use super::{
     ScaleToZeroCoordinator, WarmWorker, idle_timeout_or,
-    machines::{CloudMachine, LONGEST_LEASE_PAUSE, MachineState, is_http, pause_after},
+    machines::{
+        CloudMachine, FleetMachineSnapshot, LONGEST_LEASE_PAUSE, MachineState, is_http, pause_after,
+    },
 };
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
@@ -87,20 +89,29 @@ impl ScaleToZeroCoordinator {
             .await
             .context("failed decoding the list of worker_leases")?;
         let leases = list.leases.into_iter().map(|lease| self.use_lease(lease));
-        let used = join_all(leases).await;
+        let unusable: Vec<_> = join_all(leases).await.into_iter().flatten().collect();
+        let count = unusable.len();
+        *self.unusable.lock().expect("unusable leases lock") = unusable;
         self.knows_earlier_machines.store(true, Ordering::SeqCst);
-        Ok(used.into_iter().filter(|used| !used).count())
+        Ok(count)
     }
 
-    /// Returns `false` if the gateway can neither use nor delete the machine.
-    async fn use_lease(self: &Arc<Self>, mut lease: Value) -> bool {
+    /// Returns the machine of a lease if the gateway can neither use nor delete it.
+    async fn use_lease(self: &Arc<Self>, mut lease: Value) -> Option<FleetMachineSnapshot> {
         let field = |name: &str| lease[name].as_str().unwrap_or_default().to_string();
-        let worker_id = field("workerId");
+        let mut machine = FleetMachineSnapshot {
+            worker_id: field("workerId"),
+            model_id: field("modelId"),
+            provider_id: field("providerId"),
+            provider_kind: None,
+            provider_instance_id: Some(field("providerInstanceId")),
+            state: MachineState::Deleting,
+            deletion_error: None,
+        };
         // This gateway has rented the machine itself, or has found it before
-        if self.machines.contains_key(&worker_id) {
-            return true;
+        if self.machines.contains_key(&machine.worker_id) {
+            return None;
         }
-        let (provider_id, instance_id) = (field("providerId"), field("providerInstanceId"));
         // Decoded by itself, because an error could quote its credentials
         let provider = lease.get_mut("provider").map(Value::take);
         let provider = serde_json::from_value::<ProviderRecord>(provider.unwrap_or_default());
@@ -108,7 +119,7 @@ impl ScaleToZeroCoordinator {
         let problem = match (lease, provider) {
             (Ok(lease), Ok(provider)) => {
                 self.use_machine(lease, provider).await;
-                return true;
+                return None;
             }
             (Err(err), _) => format!("its lease makes no sense: {err}"),
             (Ok(_), Err(_)) => {
@@ -116,12 +127,13 @@ impl ScaleToZeroCoordinator {
             }
         };
         error!(
-            worker_id = %worker_id,
-            provider_id = %provider_id,
-            instance_id = %instance_id,
+            worker_id = %machine.worker_id,
+            provider_id = %machine.provider_id,
+            instance_id = %machine.provider_instance_id.as_deref().unwrap_or_default(),
             "cannot use or delete a rented machine that may still run: {problem}"
         );
-        false
+        machine.deletion_error = Some(problem);
+        Some(machine)
     }
 
     /// Goes on with a machine if its worker still answers, and deletes it otherwise.

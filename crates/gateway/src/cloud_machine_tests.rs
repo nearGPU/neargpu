@@ -213,6 +213,30 @@ impl Cloud {
         worker.last_active_ms.store(0, Ordering::SeqCst);
     }
 
+    /// Waits until the fleet shows a single rented machine in this state, and returns all that it says.
+    async fn shown(&self, state: &str) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let machines = self.fleet().await["cloudMachines"].take();
+            if let Some([machine]) = machines.as_array().map(Vec::as_slice)
+                && machine["state"] == state
+            {
+                return machine.clone();
+            }
+            assert!(Instant::now() < deadline, "not {state}: {machines}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn fleet(&self) -> Value {
+        let answer = reqwest::Client::new()
+            .get(format!("http://{}/internal/fleet", self.gateway.address))
+            .header("x-cluster-token", "cluster-token")
+            .send()
+            .await;
+        answer.unwrap().json().await.unwrap()
+    }
+
     /// Connects the worker of a machine.
     async fn join(&self, machine: &WorkerBootstrapPayload) -> Node {
         self.join_as(NodeRegistrationRequest {
@@ -667,4 +691,64 @@ async fn the_machine_of_a_deleted_deployment_is_deleted() {
     let cloud = Cloud::start_with(with_leases([lease]), quick()).await;
     cloud.no_leases().await;
     assert_eq!(cloud.deletions(1).await, [recorded("pod-of-wrk-1")]);
+}
+
+#[tokio::test]
+async fn the_fleet_shows_a_machine_from_its_creation_until_it_is_gone() {
+    let cloud = Cloud::start().await;
+    cloud.set(|outside| {
+        outside.provider_is_slow = true;
+        outside.deletion_answer = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    });
+    let _reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    let mut expected = json!({
+        "workerId": machine.worker_id,
+        "modelId": "model-1",
+        "providerId": "cloud",
+        "providerKind": "runpod",
+        "state": "starting",
+    });
+    assert_eq!(cloud.shown("starting").await, expected);
+
+    cloud.set(|outside| outside.provider_is_slow = false);
+    cloud.lease(&machine, "").await;
+    expected["providerInstanceId"] = json!("pod-1");
+    assert_eq!(cloud.shown("starting").await, expected);
+
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    expected["state"] = json!("ready");
+    assert_eq!(cloud.shown("ready").await, expected);
+
+    cloud.let_idle("model-1").await;
+    expected["state"] = json!("deleting");
+    cloud.deletions(2).await;
+    let mut shown = cloud.shown("deleting").await;
+    let error = shown["deletionError"].take();
+    assert!(error.as_str().unwrap().contains("500"), "{error}");
+    shown.as_object_mut().unwrap().remove("deletionError");
+    assert_eq!(shown, expected);
+
+    cloud.set(|outside| outside.deletion_answer = None);
+    cloud.lease_gone(&machine).await;
+    assert_eq!(cloud.fleet().await["cloudMachines"], json!([]));
+}
+
+#[tokio::test]
+async fn the_fleet_shows_a_machine_that_the_gateway_cannot_delete() {
+    let outside = Outside {
+        credentials_unreadable: true,
+        ..with_leases([leftover("wrk-1", "")])
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let shown = cloud.shown("deleting").await;
+    assert_eq!(shown["providerId"], "cloud");
+    assert_eq!(shown["providerInstanceId"], "pod-of-wrk-1");
+    let error = shown["deletionError"].as_str().unwrap();
+    assert!(error.contains("no readable record"), "{error}");
+
+    cloud.set(|outside| outside.credentials_unreadable = false);
+    cloud.no_leases().await;
+    assert_eq!(cloud.fleet().await["cloudMachines"], json!([]));
 }

@@ -451,6 +451,15 @@ bun run ngpu fleet
 bun run ngpu usage --model qwen3-coder-30b --provider runpod-prod --engine llama-server
 ```
 
+`ngpu fleet` lists every rented machine until its provider has confirmed that it is deleted, so this is the place to look for a GPU that still costs money:
+
+```text
+Warm workers: 0 | Standby nodes: 0 | Cloud machines: 1
+  [cloud]   k7x2m9 provider=runpod-prod state=deleting model=qwen3-coder-30b worker=wrk-7f2c... error="HTTP status client error (401 Unauthorized) for url (https://api.runpod.io/v2/pods/k7x2m9)"
+```
+
+A machine with an `error` could not be deleted yet. The Gateway tries again on its own, at first after 5 seconds and later every 5 minutes. If the error can't go away by itself, for example because the API key was revoked, delete the machine at the provider yourself. The first value of the line is its ID there. Then delete its record with [`DELETE /internal/leases/:workerId`](./api-reference.md#internal-control-plane-endpoints-x-internal-secret) and restart the Gateway, which would otherwise go on trying.
+
 Because public sign-up is closed on a hosted Control Plane, issue a scoped benchmark key once (`bun run ngpu keys create --name bench --models qwen3-coder-30b`) and pass `--api-key` and `--api-key-id` when running `@neargpu/bench` (`local-polyglot`, `swebench`, or `session-replay` across `1,2,4` concurrent streams):
 
 ```bash

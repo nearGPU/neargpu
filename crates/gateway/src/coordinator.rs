@@ -4,8 +4,8 @@ mod machines;
 use crate::tunnel::TunnelRegistry;
 use anyhow::{Context, Result, anyhow};
 use dashmap::DashMap;
-use machines::CloudMachine;
 pub use machines::MachineTiming;
+use machines::{CloudMachine, FleetMachineSnapshot};
 use neargpu_protocol::{
     EngineKind, ProviderKind, ProviderRecord, ResolvedDeploymentTopology, WorkerBootstrapPayload,
 };
@@ -220,6 +220,8 @@ pub struct ScaleToZeroCoordinator {
     timing: MachineTiming,
     /// Whether this gateway has read the leases of an earlier run
     knows_earlier_machines: AtomicBool,
+    /// Machines of an earlier run whose leases the gateway could not make use of
+    unusable: std::sync::Mutex<Vec<FleetMachineSnapshot>>,
     reconcile_lock: Mutex<()>,
     pub tunnels: Arc<TunnelRegistry>,
 }
@@ -268,6 +270,7 @@ impl ScaleToZeroCoordinator {
             machines: DashMap::new(),
             timing,
             knows_earlier_machines: AtomicBool::new(false),
+            unusable: std::sync::Mutex::default(),
             reconcile_lock: Mutex::new(()),
             tunnels: TunnelRegistry::new(),
         });

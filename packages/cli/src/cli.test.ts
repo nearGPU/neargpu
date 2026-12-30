@@ -9,6 +9,52 @@ import { defaultSpawnCommand } from "./cli.ts";
 import { type SpawnCommandRequest, loadConfig, runNgpuCli } from "./index.ts";
 
 describe("@neargpu/cli (`ngpu`)", () => {
+  test("lists every rented machine, and why one cannot be deleted", async () => {
+    const cloudMachines = [
+      {
+        workerId: "wrk-1",
+        modelId: "qwen",
+        providerId: "runpod-prod",
+        providerKind: "runpod",
+        providerInstanceId: "pod-1",
+        state: "ready",
+      },
+      { workerId: "wrk-2", modelId: "qwen", providerId: "aws-prod", state: "starting" },
+      {
+        workerId: "wrk-3",
+        modelId: "qwen",
+        providerId: "runpod-prod",
+        providerInstanceId: "pod-3",
+        state: "deleting",
+        deletionError: "RunPod answered:\n500 Internal Server Error",
+      },
+    ];
+    const fleet = async (...flags: string[]) => {
+      const out: string[] = [];
+      const code = await runNgpuCli(["fleet", "--gateway-url", "http://gw.local", ...flags], {
+        fetchImpl: (async () =>
+          Response.json({
+            workers: [],
+            standbyNodes: [],
+            cloudMachines,
+          })) as unknown as typeof fetch,
+        configPath: join(tmpdir(), "ngpu-cli-without-config", "config.json"),
+        env: {},
+        stdout: (line) => out.push(line),
+      });
+      expect(code).toBe(0);
+      return out;
+    };
+
+    expect(await fleet()).toEqual([
+      "Warm workers: 0 | Standby nodes: 0 | Cloud machines: 3",
+      "  [cloud]   pod-1 provider=runpod-prod state=ready model=qwen worker=wrk-1",
+      "  [cloud]   (no ID yet) provider=aws-prod state=starting model=qwen worker=wrk-2",
+      '  [cloud]   pod-3 provider=runpod-prod state=deleting model=qwen worker=wrk-3 error="RunPod answered:\\n500 Internal Server Error"',
+    ]);
+    expect(JSON.parse((await fleet("--json"))[0]!).cloudMachines).toEqual(cloudMachines);
+  });
+
   test("authenticates via email & Better Auth deviceAuthorization flow and saves 0600 config", async () => {
     const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-auth-"));
     const configPath = join(tmp, "sub", "config.json");

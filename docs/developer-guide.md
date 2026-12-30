@@ -149,12 +149,13 @@ Verify the live worker lifecycle before and after the 60-second idle window usin
 ```bash
 bun run ngpu fleet
 # While active:
-# Warm workers: 1 | Standby nodes: 0
+# Warm workers: 1 | Standby nodes: 0 | Cloud machines: 1
 #   [worker]  wrk-7f2c... model=qwen-fast-unload inFlight=0 idleMs=12400 url=http://127.0.0.1:52144
+#   [cloud]   i-4b8e... provider=local-aws-emulator state=ready model=qwen-fast-unload worker=wrk-7f2c...
 
 # After 60 seconds of zero traffic:
 bun run ngpu fleet
-# Warm workers: 0 | Standby nodes: 0
+# Warm workers: 0 | Standby nodes: 0 | Cloud machines: 0
 ```
 
 The `llama-server` process exits cleanly and returns unified GPU memory to zero until your next prompt. For an even lighter single-Mac setup that skips `neargpu-local-reconciler` and joins the local Mac directly over `/internal/tunnel` (with optional LAN sharing over SSH, `portless`, or Tailscale Serve), see [Single Mac as Gateway and Worker](./local-development.md#8-single-mac-as-gateway-and-worker-standby-tunnel-no-reconciler). You can also tune context length, speculative decoding, or custom engine flags in place without re-uploading weights via `bun run ngpu models update qwen-fast-unload --context-length 65536 --extra-arg --reasoning-effort --extra-arg low` (changes apply on the next wake after idle unload).

@@ -1703,11 +1703,16 @@ export async function runNgpuCli(
       const standbyNodes = Array.isArray(body.standbyNodes)
         ? (body.standbyNodes as Array<Record<string, unknown>>)
         : [];
+      const cloudMachines = Array.isArray(body.cloudMachines)
+        ? (body.cloudMachines as Array<Record<string, unknown>>)
+        : [];
 
       if (emitJson) {
-        deps.stdout(JSON.stringify({ workers, standbyNodes }, null, 2));
+        deps.stdout(JSON.stringify({ workers, standbyNodes, cloudMachines }, null, 2));
       } else {
-        deps.stdout(`Warm workers: ${workers.length} | Standby nodes: ${standbyNodes.length}`);
+        deps.stdout(
+          `Warm workers: ${workers.length} | Standby nodes: ${standbyNodes.length} | Cloud machines: ${cloudMachines.length}`,
+        );
         for (const w of workers) {
           deps.stdout(
             `  [worker]  ${String(w.workerId)} model=${String(w.modelId)} inFlight=${String(w.inFlight)} idleMs=${String(w.idleMs)} url=${String(w.inferenceBaseUrl)}`,
@@ -1728,6 +1733,14 @@ export async function runNgpuCli(
               : "";
           deps.stdout(
             `  [standby] ${String(n.nodeId)} host=${String(n.hostname)} vram=${String(n.vramMb)}MiB busy=${Boolean(n.busy)}${peer}${rdma}${workerTag}`,
+          );
+        }
+        for (const m of cloudMachines) {
+          // Quoted, because the text comes from the provider
+          const error =
+            typeof m.deletionError === "string" ? ` error=${JSON.stringify(m.deletionError)}` : "";
+          deps.stdout(
+            `  [cloud]   ${String(m.providerInstanceId ?? "(no ID yet)")} provider=${String(m.providerId)} state=${String(m.state)} model=${String(m.modelId)} worker=${String(m.workerId)}${error}`,
           );
         }
       }
