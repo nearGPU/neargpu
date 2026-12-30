@@ -1,0 +1,42 @@
+{
+  "name": "neargpu",
+  "version": "0.1.0",
+  "description": "nearGPU operator CLI (ngpu / neargpu): scale-to-zero inference for open-weights models",
+  "keywords": [
+    "cli",
+    "gpu",
+    "inference",
+    "llm",
+    "neargpu",
+    "ngpu",
+    "scale-to-zero"
+  ],
+  "homepage": "https://github.com/nearGPU/neargpu#readme",
+  "bugs": "https://github.com/nearGPU/neargpu/issues",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nearGPU/neargpu.git",
+    "directory": "packages/neargpu"
+  },
+  "bin": {
+    "neargpu": "dist/ngpu.js",
+    "ngpu": "dist/ngpu.js"
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "type": "module",
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "bun build ../cli/src/bin.ts --target=node --outfile dist/ngpu.js && cp ../../LICENSE LICENSE",
+    "prepack": "bun run build"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

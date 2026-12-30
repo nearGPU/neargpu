@@ -1,0 +1,17 @@
+[package]
+name = "neargpu"
+version.workspace = true
+edition.workspace = true
+description = "Scale-to-zero multi-provider GPU inference SDK re-exporting nearGPU wire protocol types and compute provider drivers."
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories = ["api-bindings", "network-programming"]
+
+[dependencies]
+neargpu-protocol.workspace = true
+neargpu-provisioner.workspace = true
+
+[lints]
+workspace = true

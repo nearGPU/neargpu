@@ -1568,6 +1568,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "neargpu"
+version = "0.1.0"
+dependencies = [
+ "neargpu-protocol",
+ "neargpu-provisioner",
+]
+
+[[package]]
 name = "neargpu-gateway"
 version = "0.1.0"
 dependencies = [
