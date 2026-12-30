@@ -10,8 +10,9 @@ use crate::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::Path,
+    extract::{Path, Request},
     http::StatusCode,
+    middleware::{Next, from_fn},
     routing::{delete, get, post},
 };
 use neargpu_protocol::{
@@ -26,7 +27,10 @@ use std::{
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
-use tokio::time::{Instant, sleep};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, sleep},
+};
 
 /// The WebSocket status code that tells a worker to end.
 const REFUSED: u16 = 1008;
@@ -59,6 +63,8 @@ struct Outside {
     leases_unreadable: bool,
     /// The Control Plane cannot decrypt the credentials of the provider
     credentials_unreadable: bool,
+    /// What the Control Plane waits for before it answers the next question about a deployment
+    deployment_waits_for: Option<oneshot::Receiver<()>>,
     /// How many machines a model can have side by side, at least one
     replicas: u32,
 }
@@ -83,6 +89,14 @@ fn with_leases<const N: usize>(leases: [Value; N]) -> Outside {
         leases: leases.map(by_worker).into(),
         ..Outside::default()
     }
+}
+
+/// Plays a worker of an earlier run that still answers, and returns its address.
+async fn survivor() -> String {
+    let worker = Router::new()
+        .route("/health", get(async || StatusCode::OK))
+        .route("/v1/chat/completions", post(async || Json(json!({}))));
+    format!("http://{}", serve(worker).await)
 }
 
 /// Where the Gateway reaches the worker of a machine that has joined through a tunnel.
@@ -143,6 +157,17 @@ impl Cloud {
         let mut topology = deployment_on(record.clone());
         topology.deployment.max_replicas = replicas;
         let control_plane = control_plane_with(topology).merge(lease_routes(&outside, record));
+        let asked = Arc::clone(&outside);
+        let control_plane = control_plane.layer(from_fn(move |request: Request, next: Next| {
+            let about_deployment = request.uri().path().starts_with("/internal/deployments/");
+            let wait = about_deployment.then(|| asked.lock().unwrap().deployment_waits_for.take());
+            async move {
+                if let Some(wait) = wait.flatten() {
+                    wait.await.unwrap();
+                }
+                next.run(request).await
+            }
+        }));
         Self {
             gateway: TestGateway::with_control_plane(control_plane, timing).await,
             outside,
@@ -205,6 +230,17 @@ impl Cloud {
             (outside.lists >= count).then_some(())
         })
         .await;
+    }
+
+    /// Reads the leases while the Gateway waits for the deployment of a machine that it wants to rent.
+    async fn read_leases_during_a_start(&self, deployment: oneshot::Sender<()>) {
+        self.find("a question about the deployment", |outside| {
+            outside.deployment_waits_for.is_none().then_some(())
+        })
+        .await;
+        let coordinator = &self.gateway.coordinator;
+        assert_eq!(coordinator.reconcile_persisted_leases().await.unwrap(), 0);
+        deployment.send(()).unwrap();
     }
 
     /// Waits until the provider was asked so many times to delete a machine, and returns every time.
@@ -669,13 +705,9 @@ async fn a_leftover_machine_is_deleted_until_the_provider_confirms_it() {
 
 #[tokio::test]
 async fn no_machine_is_rented_before_the_earlier_ones_are_known() {
-    let survivor = Router::new()
-        .route("/health", get(async || StatusCode::OK))
-        .route("/v1/chat/completions", post(async || Json(json!({}))));
-    let address = format!("http://{}", serve(survivor).await);
     let outside = Outside {
         leases_unreadable: true,
-        ..with_leases([leftover("wrk-1", &address)])
+        ..with_leases([leftover("wrk-1", &survivor().await)])
     };
     // The Gateway would not ask for the leases again before the end of this test
     let timing = MachineTiming {
@@ -695,6 +727,57 @@ async fn no_machine_is_rented_before_the_earlier_ones_are_known() {
     assert_eq!(status, 200, "{body}");
     cloud.set(|outside| assert!(outside.machines.is_empty()));
     assert_eq!(cloud.stranger().await.closed().await, Some(REFUSED));
+}
+
+#[tokio::test]
+async fn a_request_does_not_rent_a_machine_next_to_one_that_is_found_in_the_meantime() {
+    let (deployment, wait) = oneshot::channel();
+    let outside = Outside {
+        // A second one would be allowed, but a single request doesn't need it
+        replicas: 2,
+        leases_unreadable: true,
+        deployment_waits_for: Some(wait),
+        ..with_leases([leftover("wrk-1", &survivor().await)])
+    };
+    // The Gateway would not ask for the leases again before the end of this test
+    let timing = MachineTiming {
+        lease_pause: Duration::from_secs(3600),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(outside, timing).await;
+    cloud.listed(1).await;
+    let reply = cloud.gateway.ask(false);
+    cloud.set(|outside| outside.leases_unreadable = false);
+    cloud.read_leases_during_a_start(deployment).await;
+    let (status, body) = finished(reply).await;
+    assert_eq!(status, 200, "{body}");
+    cloud.set(|outside| assert!(outside.machines.is_empty()));
+}
+
+#[tokio::test]
+async fn a_machine_that_is_found_counts_as_a_replica_before_another_one_is_rented() {
+    let outside = Outside {
+        replicas: 2,
+        credentials_unreadable: true,
+        ..with_leases([leftover("wrk-1", &survivor().await)])
+    };
+    let timing = MachineTiming {
+        second_look: Duration::from_secs(3600),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(outside, timing).await;
+    let (_machine, _worker) = cloud.warm_worker("model-1").await;
+    let record = cloud.warm("model-1").await;
+    record.in_flight.store(4, Ordering::SeqCst);
+    let (deployment, wait) = oneshot::channel();
+    cloud.set(|outside| {
+        outside.credentials_unreadable = false;
+        outside.deployment_waits_for = Some(wait);
+    });
+    cloud.warm("model-1").await;
+    cloud.read_leases_during_a_start(deployment).await;
+    sleep(Duration::from_millis(200)).await;
+    cloud.set(|outside| assert_eq!(outside.machines.len(), 1));
 }
 
 #[tokio::test]

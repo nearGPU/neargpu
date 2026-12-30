@@ -504,7 +504,7 @@ impl ScaleToZeroCoordinator {
                     let target_owned = target_key.clone();
                     tokio::spawn(async move {
                         if let Err(err) = this
-                            .provision_replica(&model_owned, target_owned.as_deref())
+                            .provision_replica(&model_owned, target_owned.as_deref(), true)
                             .await
                         {
                             warn!(
@@ -546,7 +546,7 @@ impl ScaleToZeroCoordinator {
                 let target_owned = target_key.clone();
                 tokio::spawn(async move {
                     if let Err(err) = this
-                        .provision_replica(&model_owned, target_owned.as_deref())
+                        .provision_replica(&model_owned, target_owned.as_deref(), false)
                         .await
                     {
                         warn!(
@@ -643,10 +643,12 @@ impl ScaleToZeroCoordinator {
             .context("failed decoding deployment topology response")
     }
 
+    /// Starts a worker for a model that has none, or one more next to those that it has (`scale_out`).
     async fn provision_replica(
         self: &Arc<Self>,
         model_id: &str,
         target_provider: Option<&str>,
+        scale_out: bool,
     ) -> Result<()> {
         info!(
             model_id = %model_id,
@@ -852,17 +854,23 @@ impl ScaleToZeroCoordinator {
                 }
             }
 
-            if !self.knows_earlier_machines() {
-                if let Err(err) = self.ensure_earlier_machines_known().await {
-                    attempt_errors.push(format!(
-                        "no cloud machine can start before the machines of an earlier run are known: {err}"
-                    ));
-                    break;
-                }
-                // One of them may be just what the request needs
+            if !self.knows_earlier_machines()
+                && let Err(err) = self.ensure_earlier_machines_known().await
+            {
+                attempt_errors.push(format!(
+                    "no cloud machine can start before the machines of an earlier run are known: {err}"
+                ));
+                break;
+            }
+            {
+                // This start was decided a while ago. Since then, the gateway may have found a machine of
+                // an earlier run, or a worker that another request has started may have joined.
                 let slot = self.slot_for(&topo.model.id);
                 let mut guard = slot.lock().await;
-                if !guard.matching_workers(target_provider).is_empty() {
+                let workers = guard.matching_workers(target_provider).len();
+                let starting = guard.target_state_mut(&target_key).provisioning_count;
+                let most = if scale_out { max_replicas } else { 1 };
+                if workers + starting > most {
                     guard.end_provisioning(&target_key, None);
                     return Ok(());
                 }
