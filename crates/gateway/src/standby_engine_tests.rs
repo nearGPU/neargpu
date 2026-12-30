@@ -32,7 +32,7 @@ use tokio_tungstenite::{
 };
 
 pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
-const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
+pub(crate) const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
 const CHAT: &str = "/v1/chat/completions";
 const MESSAGES: &str = "/v1/messages";
 
@@ -259,6 +259,14 @@ impl Node {
         self.socket.send(Message::Text(text.into())).await.unwrap();
     }
 
+    /// Asks the Gateway for a sign of life and waits for it.
+    pub(crate) async fn ping(&mut self) {
+        let question = Message::Ping("still there?".into());
+        self.socket.send(question).await.unwrap();
+        let answer = async { while !self.socket.next().await.unwrap().unwrap().is_pong() {} };
+        timeout(PATIENCE, answer).await.expect("no answer");
+    }
+
     /// Waits until the Gateway ends the connection, and returns the status code that it gives as a reason.
     pub(crate) async fn closed(&mut self) -> Option<u16> {
         let end = async {
@@ -329,14 +337,20 @@ impl Node {
     }
 
     /// Waits for a chat request and returns the ID that its reply needs.
-    async fn expect_request(&mut self) -> String {
+    pub(crate) async fn expect_request(&mut self) -> String {
         match self.next().await {
             GatewayToNodeFrame::HttpRequest { stream_id, .. } => stream_id,
             other => panic!("expected HttpRequest, got {other:?}"),
         }
     }
 
-    async fn begin_reply(&mut self, stream_id: &str, status: u16, media_type: &str, text: &str) {
+    pub(crate) async fn begin_reply(
+        &mut self,
+        stream_id: &str,
+        status: u16,
+        media_type: &str,
+        text: &str,
+    ) {
         self.send(NodeToGatewayFrame::HttpResponseHead {
             stream_id: stream_id.to_string(),
             status,

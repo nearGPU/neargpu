@@ -2,13 +2,14 @@
 //! Gateway never loses track of a machine.
 
 use crate::{
-    coordinator::MachineTiming,
+    coordinator::{MachineTiming, WarmWorker},
     standby_engine_tests::{
-        Node, PATIENCE, TestGateway, control_plane_with, deployment_on, finished, serve,
+        KILLED, Node, PATIENCE, TestGateway, control_plane_with, deployment_on, finished, serve,
     },
 };
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::Path,
     http::StatusCode,
     routing::{delete, get, post},
@@ -58,6 +59,8 @@ struct Outside {
     leases_unreadable: bool,
     /// The Control Plane cannot decrypt the credentials of the provider
     credentials_unreadable: bool,
+    /// How many machines a model can have side by side, at least one
+    replicas: u32,
 }
 
 /// A lease that an earlier run of the Gateway has left behind.
@@ -79,6 +82,23 @@ fn with_leases<const N: usize>(leases: [Value; N]) -> Outside {
     Outside {
         leases: leases.map(by_worker).into(),
         ..Outside::default()
+    }
+}
+
+/// Where the Gateway reaches the worker of a machine that has joined through a tunnel.
+fn tunnel_to(machine: &WorkerBootstrapPayload) -> String {
+    format!("tunnel://{}", machine.worker_id.as_ref().unwrap())
+}
+
+/// What the worker of a machine says about itself when it joins or returns.
+fn introduction(machine: &WorkerBootstrapPayload) -> NodeRegistrationRequest {
+    NodeRegistrationRequest {
+        worker_id: machine.worker_id.clone().unwrap(),
+        provider_instance_id: "local-1".to_string(),
+        deployment_id: machine.deployment_id.clone(),
+        model_id: machine.model_id.clone(),
+        inference_base_url: "tunnel://".to_string(),
+        join_token: machine.join_token.clone(),
     }
 }
 
@@ -108,6 +128,7 @@ impl Cloud {
     }
 
     async fn start_with(outside: Outside, timing: MachineTiming) -> Self {
+        let replicas = outside.replicas.max(1);
         let outside = Arc::new(Mutex::new(outside));
         let address = serve(provider(&outside)).await;
         let record = ProviderRecord {
@@ -119,8 +140,9 @@ impl Cloud {
             credentials: None,
             s3_endpoint_url: None,
         };
-        let control_plane =
-            control_plane_with(deployment_on(record.clone())).merge(lease_routes(&outside, record));
+        let mut topology = deployment_on(record.clone());
+        topology.deployment.max_replicas = replicas;
+        let control_plane = control_plane_with(topology).merge(lease_routes(&outside, record));
         Self {
             gateway: TestGateway::with_control_plane(control_plane, timing).await,
             outside,
@@ -204,26 +226,36 @@ impl Cloud {
         (machine, worker)
     }
 
-    /// Lets the worker of a model look as if its last request had been long ago.
-    async fn let_idle(&self, model_id: &str) {
+    /// What the Gateway keeps about the connected worker of a model.
+    async fn warm(&self, model_id: &str) -> Arc<WarmWorker> {
         let coordinator = &self.gateway.coordinator;
         let lease = coordinator.acquire_worker(model_id, 0).await.unwrap();
-        let worker = Arc::clone(&lease.worker);
-        drop(lease);
+        Arc::clone(&lease.worker)
+    }
+
+    /// Lets the worker of a model look as if its last request had been long ago.
+    async fn let_idle(&self, model_id: &str) {
+        let worker = self.warm(model_id).await;
         worker.last_active_ms.store(0, Ordering::SeqCst);
     }
 
     /// Waits until the fleet shows a single rented machine in this state, and returns all that it says.
     async fn shown(&self, state: &str) -> Value {
+        self.all_shown(&[state]).await.remove(0)
+    }
+
+    /// Waits until the fleet shows rented machines in these states, by their IDs at the provider.
+    async fn all_shown(&self, states: &[&str]) -> Vec<Value> {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let machines = self.fleet().await["cloudMachines"].take();
-            if let Some([machine]) = machines.as_array().map(Vec::as_slice)
-                && machine["state"] == state
-            {
-                return machine.clone();
+            let Value::Array(machines) = machines else {
+                panic!("no list of machines");
+            };
+            if machines.iter().map(|machine| &machine["state"]).eq(states) {
+                return machines;
             }
-            assert!(Instant::now() < deadline, "not {state}: {machines}");
+            assert!(Instant::now() < deadline, "not {states:?}: {machines:?}");
             sleep(Duration::from_millis(10)).await;
         }
     }
@@ -237,17 +269,27 @@ impl Cloud {
         answer.unwrap().json().await.unwrap()
     }
 
-    /// Connects the worker of a machine.
+    /// Connects the worker of a machine, for the first time or once more.
     async fn join(&self, machine: &WorkerBootstrapPayload) -> Node {
-        self.join_as(NodeRegistrationRequest {
-            worker_id: machine.worker_id.clone().unwrap(),
-            provider_instance_id: "local-1".to_string(),
-            deployment_id: machine.deployment_id.clone(),
-            model_id: machine.model_id.clone(),
-            inference_base_url: "tunnel://".to_string(),
-            join_token: machine.join_token.clone(),
-        })
-        .await
+        self.join_as(introduction(machine)).await
+    }
+
+    /// Registers a worker with an address of its own, and returns the status of the answer.
+    async fn register(&self, machine: &WorkerBootstrapPayload) -> StatusCode {
+        let registration = NodeRegistrationRequest {
+            inference_base_url: "http://127.0.0.1:1".to_string(),
+            ..introduction(machine)
+        };
+        let answer = reqwest::Client::new()
+            .post(format!(
+                "http://{}/internal/nodes/register",
+                self.gateway.address
+            ))
+            .header("x-cluster-token", "cluster-token")
+            .json(&registration)
+            .send()
+            .await;
+        answer.unwrap().status()
     }
 
     /// Connects a worker that has no machine here.
@@ -381,7 +423,7 @@ async fn a_machine_is_recorded_as_soon_as_it_exists() {
     let mut worker = cloud.join(&machine).await;
     worker.answer_request().await;
     assert_eq!(finished(reply).await.0, 200);
-    let address = format!("tunnel://{worker_id}");
+    let address = tunnel_to(&machine);
     expected["inferenceBaseUrl"] = json!(address);
     assert_eq!(cloud.lease(&machine, &address).await, expected);
 }
@@ -408,8 +450,7 @@ async fn a_worker_can_join_before_the_provider_has_answered() {
     // The Gateway learns only now which machine that is
     assert!(cloud.outside.lock().unwrap().leases.is_empty());
     cloud.set(|outside| outside.provider_is_slow = false);
-    let address = format!("tunnel://{}", machine.worker_id.as_ref().unwrap());
-    let lease = cloud.lease(&machine, &address).await;
+    let lease = cloud.lease(&machine, &tunnel_to(&machine)).await;
     assert_eq!(lease["providerInstanceId"], "pod-1");
 }
 
@@ -458,30 +499,36 @@ async fn the_cleanup_at_startup_spares_the_machines_of_this_run() {
 #[tokio::test]
 async fn the_gateway_goes_by_its_own_records_when_a_worker_joins() {
     let cloud = Cloud::start().await;
-    let reply = cloud.gateway.ask(false);
+    let mut reply = cloud.gateway.ask(false);
     let machine = cloud.machine(1).await;
-    let mut worker = cloud
-        .join_as(NodeRegistrationRequest {
-            worker_id: "another-worker".to_string(),
-            provider_instance_id: "another-machine".to_string(),
-            deployment_id: "another-deployment".to_string(),
-            model_id: "another-model".to_string(),
-            inference_base_url: "tunnel://another-worker".to_string(),
-            join_token: machine.join_token.clone(),
-        })
-        .await;
-    worker.answer_request().await;
-    assert_eq!(finished(reply).await.0, 200);
+    // When it joins, and when it returns
+    for _ in 0..2 {
+        let mut worker = cloud
+            .join_as(NodeRegistrationRequest {
+                worker_id: "another-worker".to_string(),
+                provider_instance_id: "another-machine".to_string(),
+                deployment_id: "another-deployment".to_string(),
+                model_id: "another-model".to_string(),
+                inference_base_url: "tunnel://another-worker".to_string(),
+                join_token: machine.join_token.clone(),
+            })
+            .await;
+        worker.answer_request().await;
+        assert_eq!(finished(reply).await.0, 200);
 
-    let fleet = cloud.gateway.coordinator.fleet_snapshot().await;
-    let [listed] = fleet.as_slice() else {
-        panic!("{} workers", fleet.len());
-    };
-    let worker_id = machine.worker_id.unwrap();
-    assert_eq!(listed.worker_id, worker_id);
-    assert_eq!(listed.model_id, "model-1");
-    assert_eq!(listed.provider_instance_id, "pod-1");
-    assert_eq!(listed.inference_base_url, format!("tunnel://{worker_id}"));
+        let fleet = cloud.gateway.coordinator.fleet_snapshot().await;
+        let [listed] = fleet.as_slice() else {
+            panic!("{} workers", fleet.len());
+        };
+        assert_eq!(Some(&listed.worker_id), machine.worker_id.as_ref());
+        assert_eq!(listed.model_id, "model-1");
+        assert_eq!(listed.provider_instance_id, "pod-1");
+        assert_eq!(listed.inference_base_url, tunnel_to(&machine));
+
+        drop(worker);
+        cloud.shown("reconnecting").await;
+        reply = cloud.gateway.ask(false);
+    }
 }
 
 #[tokio::test]
@@ -590,11 +637,14 @@ async fn an_idle_machine_without_an_id_is_deleted_as_soon_as_it_has_one() {
 }
 
 #[tokio::test]
-async fn a_machine_is_deleted_when_its_worker_has_gone() {
-    let cloud = Cloud::start().await;
+async fn a_machine_is_deleted_at_once_if_the_gateway_waits_for_no_lost_workers() {
+    let timing = MachineTiming {
+        reconnect: Duration::ZERO,
+        ..quick()
+    };
+    let cloud = Cloud::start_with(Outside::default(), timing).await;
     let (machine, worker) = cloud.warm_worker("model-1").await;
-    let address = format!("tunnel://{}", machine.worker_id.as_ref().unwrap());
-    cloud.lease(&machine, &address).await;
+    cloud.lease(&machine, &tunnel_to(&machine)).await;
     drop(worker);
     cloud.lease_gone(&machine).await;
     assert_eq!(cloud.deletions(1).await, [recorded("pod-1")]);
@@ -751,4 +801,375 @@ async fn the_fleet_shows_a_machine_that_the_gateway_cannot_delete() {
     cloud.set(|outside| outside.credentials_unreadable = false);
     cloud.no_leases().await;
     assert_eq!(cloud.fleet().await["cloudMachines"], json!([]));
+}
+
+#[tokio::test]
+async fn requests_wait_for_a_worker_that_has_lost_its_connection() {
+    let cloud = Cloud::start().await;
+    let (machine, worker) = cloud.warm_worker("model-1").await;
+    drop(worker);
+    let shown = cloud.shown("reconnecting").await;
+    assert_eq!(shown["providerInstanceId"], "pod-1");
+    assert_eq!(cloud.fleet().await["workers"], json!([]));
+
+    let (streamed, whole) = (cloud.gateway.ask(true), cloud.gateway.ask(false));
+    sleep(Duration::from_millis(200)).await;
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    worker.answer_request().await;
+    assert_eq!(finished(whole).await.0, 200);
+    let (_, body) = finished(streamed).await;
+    assert!(body.starts_with(": keepalive"), "{body}");
+    assert!(body.ends_with("{}"), "{body}");
+    cloud.shown("ready").await;
+    cloud.set(|outside| {
+        assert_eq!(outside.machines.len(), 1);
+        assert!(outside.deletions.is_empty());
+    });
+}
+
+#[tokio::test]
+async fn a_new_machine_takes_over_from_a_worker_that_does_not_return() {
+    let timing = MachineTiming {
+        reconnect: Duration::from_millis(500),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(Outside::default(), timing).await;
+    let (machine, worker) = cloud.warm_worker("model-1").await;
+    let lost = Instant::now();
+    drop(worker);
+    cloud.shown("reconnecting").await;
+    let reply = cloud.gateway.ask(false);
+
+    let second = cloud.machine(2).await;
+    assert!(lost.elapsed() >= timing.reconnect);
+    cloud.join(&second).await.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    cloud.lease_gone(&machine).await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-1")]);
+
+    // Too late
+    let mut worker = cloud.join(&machine).await;
+    assert_eq!(worker.closed().await, Some(REFUSED));
+}
+
+#[tokio::test]
+async fn an_older_error_does_not_fail_a_request_that_has_waited_for_a_lost_worker() {
+    let timing = MachineTiming {
+        reconnect: Duration::from_millis(500),
+        ..quick()
+    };
+    let outside = Outside {
+        replicas: 2,
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, timing).await;
+    let (_machine, worker) = cloud.warm_worker("model-1").await;
+    // The Gateway wants a second machine because the first one has all the requests that it can take
+    cloud.set(|outside| outside.provider_refuses = true);
+    let record = cloud.warm("model-1").await;
+    record.in_flight.store(4, Ordering::SeqCst);
+    cloud.warm("model-1").await;
+    record.in_flight.store(0, Ordering::SeqCst);
+    cloud.machine(2).await;
+    cloud.shown("ready").await;
+    cloud.set(|outside| outside.provider_refuses = false);
+
+    drop(worker);
+    cloud.shown("reconnecting").await;
+    let reply = cloud.gateway.ask(false);
+    let third = cloud.machine(3).await;
+    cloud.join(&third).await.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+}
+
+#[tokio::test]
+async fn another_replica_answers_while_a_worker_is_away() {
+    let outside = Outside {
+        replicas: 2,
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let (_machine, worker) = cloud.warm_worker("model-1").await;
+    let record = cloud.warm("model-1").await;
+    record.in_flight.store(4, Ordering::SeqCst);
+    cloud.warm("model-1").await;
+    let second = cloud.machine(2).await;
+    let mut other = cloud.join(&second).await;
+    cloud.all_shown(&["ready", "ready"]).await;
+    record.in_flight.store(0, Ordering::SeqCst);
+
+    drop(worker);
+    cloud.all_shown(&["reconnecting", "ready"]).await;
+    let coordinator = &cloud.gateway.coordinator;
+    // More than one worker can take, but the one that is away counts as a replica
+    let mut leases = Vec::new();
+    for prefix in 0..5 {
+        let lease = coordinator.acquire_worker("model-1", prefix).await.unwrap();
+        assert_eq!(Some(&lease.worker.worker_id), second.worker_id.as_ref());
+        leases.push(lease);
+    }
+    let reply = cloud.gateway.ask(false);
+    other.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    sleep(Duration::from_millis(200)).await;
+    cloud.set(|outside| assert_eq!(outside.machines.len(), 2));
+}
+
+#[tokio::test]
+async fn an_idle_machine_does_not_wait_for_its_worker() {
+    let cloud = Cloud::start().await;
+    let (machine, worker) = cloud.warm_worker("model-1").await;
+    let record = cloud.warm("model-1").await;
+    drop(worker);
+    cloud.shown("reconnecting").await;
+    record.last_active_ms.store(0, Ordering::SeqCst);
+    cloud.lease_gone(&machine).await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-1")]);
+}
+
+#[tokio::test]
+async fn a_worker_that_a_request_waits_for_is_not_idle() {
+    let cloud = Cloud::start().await;
+    let (machine, worker) = cloud.warm_worker("model-1").await;
+    let record = cloud.warm("model-1").await;
+    drop(worker);
+    cloud.shown("reconnecting").await;
+    let reply = cloud.gateway.ask(false);
+    let deadline = Instant::now() + PATIENCE;
+    while record.in_flight.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the request doesn't wait");
+        sleep(Duration::from_millis(10)).await;
+    }
+
+    // The Gateway looks for idle workers every second
+    record.last_active_ms.store(0, Ordering::SeqCst);
+    sleep(Duration::from_millis(1500)).await;
+    cloud.join(&machine).await.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    assert_eq!(record.in_flight.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_worker_gets_the_whole_time_to_return_whenever_it_is_lost() {
+    let timing = MachineTiming {
+        reconnect: Duration::from_secs(2),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(Outside::default(), timing).await;
+    let (machine, worker) = cloud.warm_worker("model-1").await;
+    drop(worker);
+    cloud.shown("reconnecting").await;
+    sleep(Duration::from_secs(1)).await;
+    let worker = cloud.join(&machine).await;
+    cloud.shown("ready").await;
+
+    let lost = Instant::now();
+    drop(worker);
+    cloud.deletions(1).await;
+    assert!(lost.elapsed() >= timing.reconnect, "{:?}", lost.elapsed());
+}
+
+#[tokio::test]
+async fn a_worker_that_has_come_back_in_time_stays() {
+    let timing = MachineTiming {
+        reconnect: Duration::from_secs(2),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(Outside::default(), timing).await;
+    let (machine, worker) = cloud.warm_worker("model-1").await;
+    drop(worker);
+    cloud.shown("reconnecting").await;
+    let mut worker = cloud.join(&machine).await;
+
+    sleep(timing.reconnect + Duration::from_millis(500)).await;
+    let reply = cloud.gateway.ask(false);
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    cloud.shown("ready").await;
+}
+
+#[tokio::test]
+async fn a_new_connection_of_a_worker_replaces_the_old_one() {
+    let cloud = Cloud::start().await;
+    let (machine, mut old) = cloud.warm_worker("model-1").await;
+    let interrupted = cloud.gateway.ask(false);
+    old.expect_request().await;
+
+    // The worker has noticed before the Gateway that its connection is broken
+    let mut new = cloud.join(&machine).await;
+    assert_eq!(old.closed().await, Some(REFUSED));
+    let (status, body) = finished(interrupted).await;
+    assert_eq!(status, 502, "{body}");
+
+    let reply = cloud.gateway.ask(false);
+    new.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    cloud.shown("ready").await;
+}
+
+#[tokio::test]
+async fn a_used_token_registers_no_other_worker() {
+    let cloud = Cloud::start().await;
+    let (machine, worker) = cloud.warm_worker("model-1").await;
+    assert_eq!(cloud.register(&machine).await, StatusCode::UNAUTHORIZED);
+    drop(worker);
+    cloud.shown("reconnecting").await;
+    assert_eq!(cloud.register(&machine).await, StatusCode::UNAUTHORIZED);
+    assert!(!cloud.gateway.is_warm().await);
+}
+
+#[tokio::test]
+async fn a_worker_that_registered_over_http_does_not_return_through_a_tunnel() {
+    let cloud = Cloud::start().await;
+    let _reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    assert_eq!(cloud.register(&machine).await, StatusCode::OK);
+    let mut worker = cloud.join(&machine).await;
+    assert_eq!(worker.closed().await, Some(REFUSED));
+    cloud.shown("ready").await;
+}
+
+#[tokio::test]
+async fn a_frozen_worker_fails_its_requests_and_gets_no_more() {
+    let timing = MachineTiming {
+        silence: Duration::from_secs(1),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(Outside::default(), timing).await;
+    let (machine, mut frozen) = cloud.warm_worker("model-1").await;
+    let reply = cloud.gateway.ask(false);
+    frozen.expect_request().await;
+    let (status, body) = finished(reply).await;
+    assert_eq!(status, 502, "{body}");
+    assert!(body.contains("sent nothing for 1s"), "{body}");
+    cloud.shown("reconnecting").await;
+
+    let reply = cloud.gateway.ask(false);
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_worker_that_has_stopped_reading_counts_as_frozen_too() {
+    let timing = MachineTiming {
+        silence: Duration::from_secs(1),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(Outside::default(), timing).await;
+    let (machine, _frozen) = cloud.warm_worker("model-1").await;
+    // More than fits into the buffers of the connection, so that the Gateway cannot send all of it
+    let request = cloud.gateway.coordinator.tunnels.proxy_http(
+        machine.worker_id.as_ref().unwrap(),
+        "/v1/chat/completions",
+        Vec::new(),
+        Bytes::from(vec![0; 16 << 20]),
+    );
+    let answer = tokio::time::timeout(PATIENCE, request).await;
+    assert!(answer.expect("the request is still open").is_err());
+    cloud.shown("reconnecting").await;
+}
+
+#[tokio::test]
+async fn a_worker_without_requests_stays_connected() {
+    let timing = MachineTiming {
+        silence: Duration::from_secs(1),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(Outside::default(), timing).await;
+    let (_machine, mut worker) = cloud.warm_worker("model-1").await;
+    for _ in 0..8 {
+        worker.ping().await;
+        sleep(Duration::from_millis(200)).await;
+    }
+    let reply = cloud.gateway.ask(false);
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_machine_is_deleted_at_once_when_its_worker_reports_its_end() {
+    let cloud = Cloud::start().await;
+    let (machine, mut worker) = cloud.warm_worker("model-1").await;
+    let whole = cloud.gateway.ask(false);
+    worker.expect_request().await;
+    let streamed = cloud.gateway.ask(true);
+    let stream_id = worker.expect_request().await;
+    worker
+        .begin_reply(&stream_id, 200, "text/event-stream", "data: {}\n\n")
+        .await;
+    worker
+        .send(NodeToGatewayFrame::EngineExited {
+            worker_id: machine.worker_id.clone().unwrap(),
+            message: KILLED.to_string(),
+        })
+        .await;
+    let (status, body) = finished(whole).await;
+    assert_eq!(status, 502);
+    assert!(body.contains(KILLED), "{body}");
+    let (_, body) = finished(streamed).await;
+    assert!(body.contains(KILLED), "{body}");
+    assert_eq!(worker.closed().await, Some(REFUSED));
+    cloud.lease_gone(&machine).await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-1")]);
+
+    let reply = cloud.gateway.ask(false);
+    let second = cloud.machine(2).await;
+    cloud.join(&second).await.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_worker_returns_after_a_restart_of_the_gateway() {
+    let before = Cloud::start().await;
+    let (machine, _worker) = before.warm_worker("model-1").await;
+    let lease = before.lease(&machine, &tunnel_to(&machine)).await;
+
+    // Another Gateway that knows only what the first one has written
+    let after = Cloud::start_with(with_leases([lease.clone()]), quick()).await;
+    after.shown("reconnecting").await;
+    let reply = after.gateway.ask(false);
+    let mut worker = after.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    assert_eq!(after.lease(&machine, &tunnel_to(&machine)).await, lease);
+    after.set(|outside| {
+        assert!(outside.machines.is_empty());
+        assert!(outside.deletions.is_empty());
+    });
+}
+
+#[tokio::test]
+async fn a_worker_that_does_not_return_after_a_restart_loses_its_machine() {
+    let before = Cloud::start().await;
+    let (machine, _worker) = before.warm_worker("model-1").await;
+    let lease = before.lease(&machine, &tunnel_to(&machine)).await;
+
+    let timing = MachineTiming {
+        reconnect: Duration::from_millis(500),
+        ..quick()
+    };
+    let after = Cloud::start_with(with_leases([lease]), timing).await;
+    after.shown("reconnecting").await;
+    after.no_leases().await;
+    assert_eq!(after.deletions(1).await, [recorded("pod-1")]);
+}
+
+#[tokio::test]
+async fn a_restarted_gateway_goes_on_deleting_what_was_given_up_before() {
+    let outside = Outside {
+        deletion_answer: Some(StatusCode::INTERNAL_SERVER_ERROR),
+        ..Outside::default()
+    };
+    let before = Cloud::start_with(outside, quick()).await;
+    let (machine, _worker) = before.warm_worker("model-1").await;
+    before.lease(&machine, &tunnel_to(&machine)).await;
+    before.let_idle("model-1").await;
+    let lease = before.lease(&machine, "").await;
+
+    // It would wait a minute for a worker that may still return
+    let after = Cloud::start_with(with_leases([lease]), quick()).await;
+    after.no_leases().await;
+    assert_eq!(after.deletions(1).await, [recorded("pod-1")]);
 }

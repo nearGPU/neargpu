@@ -204,6 +204,8 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 
    Every cloud provider driver (`crates/provisioner`) boots workers with `WORKER_USE_TUNNEL=1` and `WORKER_BOOTSTRAP_JSON`, so **cloud GPU instances need zero inbound firewall ports** — workers dial outbound over HTTPS/WSS (`x-cluster-token`) to `GATEWAY_PUBLIC_CONTROL_URL`, pull sharded weights directly from your read-only R2/S3 credentials, and record their authoritative `provider_instance_id` in PostgreSQL `worker_leases` so Gateway restarts re-adopt active workers or terminate orphans without leaked GPU billing.
 
+   If a cloud worker loses its connection, the Gateway keeps its machine for 60 seconds, because a new one would first have to load the model again. Requests wait for the worker in the meantime. If it doesn't come back, the Gateway deletes the machine and starts a new one for them. The same holds for the workers that were connected when the Gateway was restarted. A connection through which nothing has come for 60 seconds, not even the answer to a ping, counts as lost too. [`WORKER_RECONNECT_TIMEOUT_SEC`](./api-reference.md#gateway--provisioner-cratesgateway-cratesprovisioner) changes the time that a worker has to come back, and `0` switches this off.
+
    On RunPod and EC2, a machine also ends by itself once its worker has ended. On Akash, OpenStack and Prime Intellect, only the Gateway deletes machines. If it stays off while machines run there, delete them at the provider yourself.
 
    #### Provider A — Remote Apple Silicon Standby Pools & Thunderbolt Gangs (`--kind remote-node`)
@@ -457,6 +459,8 @@ bun run ngpu usage --model qwen3-coder-30b --provider runpod-prod --engine llama
 Warm workers: 0 | Standby nodes: 0 | Cloud machines: 1
   [cloud]   k7x2m9 provider=runpod-prod state=deleting model=qwen3-coder-30b worker=wrk-7f2c... error="HTTP status client error (401 Unauthorized) for url (https://api.runpod.io/v2/pods/k7x2m9)"
 ```
+
+A machine is `starting` until its worker has joined, `ready` as long as the worker takes requests, and `reconnecting` while the Gateway waits for a worker that has lost its connection. After that it is `deleting`.
 
 A machine with an `error` could not be deleted yet. The Gateway tries again on its own, at first after 5 seconds and later every 5 minutes. If the error can't go away by itself, for example because the API key was revoked, delete the machine at the provider yourself. The first value of the line is its ID there. Then delete its record with [`DELETE /internal/leases/:workerId`](./api-reference.md#internal-control-plane-endpoints-x-internal-secret) and restart the Gateway, which would otherwise go on trying.
 

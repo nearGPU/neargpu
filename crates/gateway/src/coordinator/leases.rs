@@ -136,10 +136,19 @@ impl ScaleToZeroCoordinator {
         Some(machine)
     }
 
-    /// Goes on with a machine if its worker still answers, and deletes it otherwise.
+    /// Goes on with a machine if its worker still answers or may come back, and deletes it otherwise.
     async fn use_machine(self: &Arc<Self>, lease: PersistedWorkerLease, provider: ProviderRecord) {
-        if is_http(&lease.inference_base_url) && self.is_healthy(&lease.inference_base_url).await {
-            self.readopt(lease, provider).await;
+        let address = &lease.inference_base_url;
+        let state = if is_http(address) {
+            let healthy = self.is_healthy(address).await;
+            healthy.then_some(MachineState::Ready)
+        } else {
+            // Without the hash of its token, nobody can tell whether a worker is the one from before
+            let may_return = !address.is_empty() && lease.join_token_hash.is_some();
+            may_return.then_some(MachineState::Reconnecting)
+        };
+        if let Some(state) = state {
+            self.readopt(lease, provider, state).await;
             return;
         }
         info!(
@@ -165,7 +174,12 @@ impl ScaleToZeroCoordinator {
         answer.is_ok_and(|answer| answer.status().is_success())
     }
 
-    async fn readopt(self: &Arc<Self>, mut lease: PersistedWorkerLease, provider: ProviderRecord) {
+    async fn readopt(
+        self: &Arc<Self>,
+        mut lease: PersistedWorkerLease,
+        provider: ProviderRecord,
+        state: MachineState,
+    ) {
         let by_default = self.fetch_deployment_topology(&lease.model_id, None).await;
         let targeted = self
             .fetch_deployment_topology(&lease.model_id, Some(&lease.provider_id))
@@ -196,7 +210,8 @@ impl ScaleToZeroCoordinator {
             worker_id = %lease.worker_id,
             instance_id = %lease.provider_instance_id,
             model_id = %lease.model_id,
-            "re-adopted reachable warm worker from persisted lease"
+            address = %lease.inference_base_url,
+            "re-adopted the worker of a persisted lease"
         );
         let slot = self.slot_for(&lease.model_id);
         let mut guard = slot.lock().await;
@@ -207,16 +222,14 @@ impl ScaleToZeroCoordinator {
         target.max_replicas = target.max_replicas.max(max_replicas);
 
         let address = lease.inference_base_url.clone();
-        let machine = CloudMachine::from_lease(
-            lease,
-            provider,
-            MachineState::Ready,
-            explicit_target,
-            max_concurrent,
-        );
+        let machine =
+            CloudMachine::from_lease(lease, provider, state, explicit_target, max_concurrent);
         self.machine_found(&machine);
         guard
             .workers
             .push(Arc::new(WarmWorker::on_machine(&machine, address)));
+        if state == MachineState::Reconnecting {
+            self.worker_lost(&machine);
+        }
     }
 }

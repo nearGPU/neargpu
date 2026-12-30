@@ -32,6 +32,10 @@ const LONGEST_DELETION_PAUSE: Duration = Duration::from_secs(5 * 60);
 pub struct MachineTiming {
     /// For the worker of a new machine to join
     pub join: Duration,
+    /// For a worker that has lost its connection to come back. Zero if its machine is to go at once.
+    pub reconnect: Duration,
+    /// For a sign of life from a connected worker, before its connection counts as broken
+    pub silence: Duration,
     /// Before the Control Plane gets a lease again that it did not take. Doubles with each failure.
     pub lease_pause: Duration,
     /// Before a provider is asked again to delete a machine. Doubles with each failure.
@@ -46,12 +50,20 @@ impl MachineTiming {
     pub fn from_env() -> Self {
         Self {
             join: Duration::from_millis(env_timeout_ms("WORKER_JOIN_TIMEOUT_SEC", 180)),
+            reconnect: reconnect_window(std::env::var("WORKER_RECONNECT_TIMEOUT_SEC").ok()),
+            silence: Duration::from_secs(60),
             lease_pause: Duration::from_secs(1),
             deletion_pause: Duration::from_secs(5),
             settling: Duration::from_secs(5 * 60),
             second_look: Duration::from_secs(60),
         }
     }
+}
+
+/// A minute, unless the setting is a number of seconds. Unlike for other settings, `0` means zero.
+fn reconnect_window(setting: Option<String>) -> Duration {
+    let seconds = setting.and_then(|setting| setting.trim().parse().ok());
+    Duration::from_secs(seconds.unwrap_or(60))
 }
 
 /// The pause after this many failures in a row: `first`, and then twice as long each time.
@@ -74,6 +86,8 @@ pub enum MachineState {
     /// The worker has not joined yet.
     Starting,
     Ready,
+    /// The worker has lost its connection and may come back.
+    Reconnecting,
     /// Nobody needs the machine any more.
     Deleting,
     /// The provider has deleted the machine, or has never created it.
@@ -102,8 +116,11 @@ struct Progress {
     state: MachineState,
     /// Unknown until the provider has answered the create call
     instance: Option<Instance>,
-    /// Where the worker answers requests. Empty until it has joined.
+    /// Where the worker answers requests. Empty until it has joined, and once nobody needs it any more.
+    /// So a restarted gateway can tell from the lease whether to wait for a worker.
     address: String,
+    /// When the worker has last lost its connection
+    last_lost: Option<Instant>,
     /// Why the last attempt to delete the machine has failed
     deletion_error: Option<String>,
 }
@@ -173,6 +190,7 @@ impl CloudMachine {
                 state: MachineState::Starting,
                 instance: None,
                 address: String::new(),
+                last_lost: None,
                 deletion_error: None,
             }),
         })
@@ -201,6 +219,7 @@ impl CloudMachine {
                 state,
                 instance: Some(Instance::known_from_now_on(lease.provider_instance_id)),
                 address: lease.inference_base_url,
+                last_lost: None,
                 deletion_error: None,
             }),
         })
@@ -212,6 +231,10 @@ impl CloudMachine {
 
     pub(super) fn set_state(&self, state: MachineState) {
         self.progress.send_modify(|progress| progress.state = state);
+    }
+
+    fn address(&self) -> String {
+        self.progress.borrow().address.clone()
     }
 
     pub(super) fn instance_id(&self) -> Option<String> {
@@ -294,12 +317,12 @@ impl ScaleToZeroCoordinator {
             warn!(worker_id = %req.worker_id, "rejected node registration without an HTTP address");
             return Ok(false);
         }
-        let joined = self.take_in(&req, |_| req.inference_base_url.clone()).await;
-        Ok(joined.is_some())
+        Ok(self.take_in(&req, None).await.is_some())
     }
 
-    /// Takes in a worker that is only reachable through its own connection to the gateway. Returns the
-    /// ID under which it is known here, or the code with which its connection has to end.
+    /// Takes in a worker that is only reachable through its own connection to the gateway, for the first
+    /// time or once more. Returns the ID under which it is known here, or the code with which its
+    /// connection has to end.
     pub async fn register_tunnel(
         &self,
         req: &NodeRegistrationRequest,
@@ -311,12 +334,7 @@ impl ScaleToZeroCoordinator {
         } else {
             NOT_YET
         };
-        self.take_in(req, |worker_id| {
-            self.tunnels.open_worker_tunnel(worker_id, session);
-            format!("tunnel://{worker_id}")
-        })
-        .await
-        .ok_or(refusal)
+        self.take_in(req, Some(session)).await.ok_or(refusal)
     }
 
     /// Lets a worker answer requests if it has the join token of a machine that waits for it. The rest
@@ -324,27 +342,47 @@ impl ScaleToZeroCoordinator {
     async fn take_in(
         &self,
         req: &NodeRegistrationRequest,
-        connect: impl FnOnce(&str) -> String,
+        session: Option<&Arc<TunnelSession>>,
     ) -> Option<String> {
         let Some(machine) = self.machine_with_token(&req.join_token) else {
             warn!(worker_id = %req.worker_id, "rejected node registration with unknown join_token");
             return None;
         };
+        let address = match session {
+            Some(_) => format!("tunnel://{}", machine.worker_id),
+            None => req.inference_base_url.clone(),
+        };
         let slot = self.slot_for(&machine.model_id);
         let mut guard = slot.lock().await;
-        if machine.state() != MachineState::Starting {
-            warn!(worker_id = %machine.worker_id, "rejected node registration with used join_token");
-            return None;
+        let returns = match machine.state() {
+            MachineState::Starting => false,
+            // Perhaps before the gateway has noticed that the old connection is broken
+            MachineState::Ready | MachineState::Reconnecting
+                if session.is_some() && machine.address() == address =>
+            {
+                true
+            }
+            _ => {
+                warn!(worker_id = %machine.worker_id, "rejected node registration with used join_token");
+                return None;
+            }
+        };
+        if let Some(session) = session {
+            self.tunnels.open_worker_tunnel(&machine.worker_id, session);
         }
-        let address = connect(&machine.worker_id);
         machine.progress.send_modify(|progress| {
             progress.state = MachineState::Ready;
             progress.address = address.clone();
         });
-        guard
-            .workers
-            .push(Arc::new(WarmWorker::on_machine(&machine, address)));
-        guard.end_provisioning(&machine.explicit_target, None);
+        if returns {
+            info!(worker_id = %machine.worker_id, "a cloud worker is back");
+            guard.notify.notify_waiters();
+        } else {
+            guard
+                .workers
+                .push(Arc::new(WarmWorker::on_machine(&machine, address)));
+            guard.end_provisioning(&machine.explicit_target, None);
+        }
         Some(machine.worker_id.clone())
     }
 
@@ -477,22 +515,69 @@ impl ScaleToZeroCoordinator {
         self.give_up(&mut guard, &machine);
     }
 
-    /// Gives a machine up because the connection of its worker has ended.
-    pub async fn tunnel_ended(self: &Arc<Self>, worker_id: &str) {
+    /// Goes on without a connection of a worker. If the worker may come back, its machine stays for a
+    /// while.
+    pub async fn tunnel_ended(
+        self: &Arc<Self>,
+        worker_id: &str,
+        session: &Arc<TunnelSession>,
+        may_return: bool,
+    ) {
         let Some(machine) = self.machines.get(worker_id).map(|m| Arc::clone(m.value())) else {
             return;
         };
         let slot = self.slot_for(&machine.model_id);
         let mut guard = slot.lock().await;
-        if machine.state() == MachineState::Ready {
+        // Otherwise the worker has a new connection already, or nobody needs it any more
+        if !self.tunnels.close_worker_tunnel(worker_id, session) {
+            return;
+        }
+        if may_return {
+            self.worker_lost(&machine);
+        } else {
             self.give_up(&mut guard, &machine);
         }
+    }
+
+    /// Waits for a worker that has no connection. The slot of its model has to be locked.
+    pub(super) fn worker_lost(self: &Arc<Self>, machine: &Arc<CloudMachine>) {
+        let lost = Instant::now();
+        machine.progress.send_modify(|progress| {
+            progress.state = MachineState::Reconnecting;
+            progress.last_lost = Some(lost);
+        });
+        tokio::spawn(Arc::clone(self).expect_return(Arc::clone(machine), lost));
+    }
+
+    /// Gives a machine up if its worker has not come back in time.
+    async fn expect_return(self: Arc<Self>, machine: Arc<CloudMachine>, lost: Instant) {
+        sleep(self.timing.reconnect).await;
+        let slot = self.slot_for(&machine.model_id);
+        let mut guard = slot.lock().await;
+        // It may have come back in the meantime and be lost once more. Then it has more time.
+        let still_lost = machine.state() == MachineState::Reconnecting
+            && machine.progress.borrow().last_lost == Some(lost);
+        if !still_lost {
+            return;
+        }
+        warn!(
+            model_id = %machine.model_id,
+            worker_id = %machine.worker_id,
+            instance_id = %machine.instance_id().unwrap_or_default(),
+            "a cloud worker has not come back in time; deleting its machine"
+        );
+        self.give_up(&mut guard, &machine);
     }
 
     /// Deletes a machine that nobody needs any more. Every machine goes this way, whatever the reason.
     pub(super) fn give_up(self: &Arc<Self>, slot: &mut ModelSlot, machine: &Arc<CloudMachine>) {
         self.take_out(slot, machine);
-        machine.set_state(MachineState::Deleting);
+        machine.progress.send_modify(|progress| {
+            progress.state = MachineState::Deleting;
+            progress.address.clear();
+        });
+        // Requests that have waited for the worker start a new machine
+        slot.notify.notify_waiters();
         tokio::spawn(Arc::clone(self).delete_machine(Arc::clone(machine)));
     }
 
@@ -569,6 +654,15 @@ impl ScaleToZeroCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_workers_have_a_minute_unless_the_setting_says_otherwise() {
+        let window = |setting: Option<&str>| reconnect_window(setting.map(str::to_string));
+        assert_eq!(window(None), Duration::from_secs(60));
+        assert_eq!(window(Some("a while")), Duration::from_secs(60));
+        assert_eq!(window(Some("15")), Duration::from_secs(15));
+        assert_eq!(window(Some("0")), Duration::ZERO);
+    }
 
     #[test]
     fn the_pauses_between_deletions_grow_to_five_minutes() {

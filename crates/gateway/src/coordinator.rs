@@ -5,7 +5,7 @@ use crate::tunnel::TunnelRegistry;
 use anyhow::{Context, Result, anyhow};
 use dashmap::DashMap;
 pub use machines::MachineTiming;
-use machines::{CloudMachine, FleetMachineSnapshot};
+use machines::{CloudMachine, FleetMachineSnapshot, MachineState};
 use neargpu_protocol::{
     EngineKind, ProviderKind, ProviderRecord, ResolvedDeploymentTopology, WorkerBootstrapPayload,
 };
@@ -91,6 +91,14 @@ impl WarmWorker {
 
     pub fn mark_active(&self) {
         self.last_active_ms.store(now_epoch_ms(), Ordering::SeqCst);
+    }
+
+    /// Whether requests can reach the worker.
+    fn is_connected(&self) -> bool {
+        match &self.host {
+            WorkerHost::Nodes(_) => true,
+            WorkerHost::Rented(machine) => machine.state() == MachineState::Ready,
+        }
     }
 
     fn is_idle_at(&self, now_ms: u64) -> bool {
@@ -291,6 +299,11 @@ impl ScaleToZeroCoordinator {
         Duration::from_millis(self.upstream_header_timeout_ms.load(Ordering::Relaxed))
     }
 
+    /// How long a connected cloud worker may give no sign of life.
+    pub fn longest_silence(&self) -> Duration {
+        self.timing.silence
+    }
+
     pub fn upstream_stream_idle_timeout(&self) -> Duration {
         Duration::from_millis(self.upstream_stream_idle_timeout_ms.load(Ordering::Relaxed))
     }
@@ -354,7 +367,8 @@ impl ScaleToZeroCoordinator {
     ) -> bool {
         let slot = self.slot_for(model_id);
         let guard = slot.lock().await;
-        !guard.matching_workers(target_provider).is_empty()
+        let matching = guard.matching_workers(target_provider);
+        matching.iter().any(|worker| worker.is_connected())
     }
 
     pub async fn heartbeat(&self, model_id: &str, worker_id: &str) {
@@ -381,7 +395,7 @@ impl ScaleToZeroCoordinator {
         for key in keys {
             let slot = self.slot_for(&key);
             let guard = slot.lock().await;
-            for w in &guard.workers {
+            for w in guard.workers.iter().filter(|w| w.is_connected()) {
                 let last = w.last_active_ms.load(Ordering::SeqCst);
                 out.push(FleetWorkerSnapshot {
                     worker_id: w.worker_id.clone(),
@@ -412,7 +426,8 @@ impl ScaleToZeroCoordinator {
 
     /// Acquires a warm worker matching `(model_id, target_provider)` using sticky prefix hashing among
     /// unsaturated replicas, scales `0 -> 1` on cold start, and scales out `1 -> maxReplicas` in the
-    /// background when all matching warm workers reach `maxConcurrentPerWorker`.
+    /// background when all matching warm workers reach `maxConcurrentPerWorker`. Waits if the only
+    /// matching workers have lost their connection and may come back.
     pub async fn acquire_worker_for_target(
         self: &Arc<Self>,
         model_id: &str,
@@ -430,7 +445,10 @@ impl ScaleToZeroCoordinator {
         loop {
             let slot = self.slot_for(model_id);
             let mut guard = slot.lock().await;
-            let matching = guard.matching_workers(target_provider);
+            let (matching, lost): (Vec<_>, Vec<_>) = guard
+                .matching_workers(target_provider)
+                .into_iter()
+                .partition(|worker| worker.is_connected());
 
             if !matching.is_empty() {
                 // 1. Prefer sticky prefix-matched worker if it has available concurrency capacity
@@ -476,8 +494,9 @@ impl ScaleToZeroCoordinator {
 
                 // 2. All matching warm workers are at >= max_concurrent: trigger scale-out up to max_replicas,
                 // while routing this request to the least-loaded matching warm worker without stalling on cloud boot.
+                let replicas = matching.len() + lost.len();
                 let ts = guard.target_state_mut(&target_key);
-                if matching.len() + ts.provisioning_count < ts.max_replicas {
+                if replicas + ts.provisioning_count < ts.max_replicas {
                     ts.provisioning_count += 1;
                     ts.last_provision_error = None;
                     let this = Arc::clone(self);
@@ -519,7 +538,7 @@ impl ScaleToZeroCoordinator {
 
             // Cold start (0 matching warm workers): trigger single-flight 0 -> 1 provisioning if none in progress.
             let ts = guard.target_state_mut(&target_key);
-            if ts.provisioning_count == 0 {
+            if lost.is_empty() && ts.provisioning_count == 0 {
                 ts.provisioning_count = 1;
                 ts.last_provision_error = None;
                 let this = Arc::clone(self);
@@ -546,6 +565,18 @@ impl ScaleToZeroCoordinator {
                 });
             }
 
+            // A worker that a request waits for is in use, so it does not become idle
+            let awaited: Vec<ActiveWorkerLease> = lost
+                .into_iter()
+                .map(|worker| {
+                    worker.in_flight.fetch_add(1, Ordering::SeqCst);
+                    ActiveWorkerLease {
+                        worker,
+                        cold_start_ms: 0,
+                    }
+                })
+                .collect();
+
             let notify = Arc::clone(&guard.notify);
             let notified = notify.notified();
             tokio::pin!(notified);
@@ -561,7 +592,8 @@ impl ScaleToZeroCoordinator {
                 .await
                 .map_err(|_| anyhow!("cold-start wait exceeded timeout for '{target_label}'"))?;
 
-            {
+            // Whoever has waited for a lost worker in vain can still start a new one
+            if awaited.is_empty() {
                 let mut guard = slot.lock().await;
                 let matching_now = guard.matching_workers(target_provider);
                 let ts = guard.target_state_mut(&target_key);

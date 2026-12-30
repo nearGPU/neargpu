@@ -96,7 +96,7 @@ _Alternative:_ RunPod's `stopAt`, a fixed end time. Rejected because it would al
 
 ### 10. A silent connection is a broken one
 
-Each side notes when it last received anything. The other side's pings are enough for that. After 60 seconds without any, it closes the connection and goes on as after any other break. The check runs with every ping, so it takes 60 to 80 seconds.
+Each side notes when it last received anything. The other side's pings are enough for that. After 60 seconds without any, it closes the connection and goes on as after any other break.
 
 ### 11. Storage keys stay with storage
 
@@ -104,7 +104,7 @@ One function builds the login for both S3 and EC2, and it falls back to the stor
 
 ## Risks / Trade-offs
 
-- **A request can wait up to 60 seconds longer when a worker is really gone,** or up to 140 when its connection went silent. That time counts towards `COLD_START_TIMEOUT_SEC`. → The window can be shortened or switched off.
+- **A request can wait up to 60 seconds longer when a worker is really gone,** or up to 120 when its connection went silent. That time counts towards `COLD_START_TIMEOUT_SEC`. → The window can be shortened or switched off.
 - **The join token stays valid for as long as its machine exists, and on EC2 it can also be read as a tag.** Whoever has it together with the cluster token can take over the worker's connection and read its requests. → The cluster token is not in the tags, and the Gateway does not start without one.
 - **Machines on OpenStack, Akash and Prime Intellect do not end by themselves.** → If the Gateway stays off, they have to be deleted by hand. The guide will say so.
 - **A deletion that keeps failing is only visible in the log and in `ngpu fleet`.** Nothing sends an alert.
