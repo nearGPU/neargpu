@@ -187,11 +187,12 @@ CREATE TABLE IF NOT EXISTS "adaptation_jobs" (
 
 CREATE TABLE IF NOT EXISTS "worker_leases" (
   "worker_id" text PRIMARY KEY NOT NULL,
-  "deployment_id" text REFERENCES "deployments"("id") ON DELETE CASCADE,
+  "deployment_id" text REFERENCES "deployments"("id") ON DELETE SET NULL,
   "model_id" text NOT NULL,
   "provider_id" text NOT NULL,
   "provider_instance_id" text NOT NULL,
   "inference_base_url" text NOT NULL,
+  "join_token_hash" text,
   "engine" text,
   "idle_timeout_sec" integer NOT NULL DEFAULT 600,
   "created_at" timestamp NOT NULL DEFAULT now(),
@@ -199,6 +200,7 @@ CREATE TABLE IF NOT EXISTS "worker_leases" (
 );
 
 ALTER TABLE "worker_leases" ADD COLUMN IF NOT EXISTS "engine" text;
+ALTER TABLE "worker_leases" ADD COLUMN IF NOT EXISTS "join_token_hash" text;
 
 CREATE TABLE IF NOT EXISTS "usage_events" (
   "id" text PRIMARY KEY NOT NULL,
@@ -229,15 +231,39 @@ ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "prompt_tok_per_sec" double 
 ALTER TABLE "usage_events" ADD COLUMN IF NOT EXISTS "generation_tok_per_sec" double precision NOT NULL DEFAULT 0;
 `;
 
+/**
+ * In older databases, deleting a deployment deletes its leases too, and the gateway then forgets
+ * machines that still run. Replaces that foreign key, whose name depends on whether this file or
+ * drizzle-kit has created the table. This can run for every request, so it only changes a key that
+ * is still the old one, in a single statement that a second one at the same time doesn't break.
+ */
+async function keepLeasesOfDeletedDeployments(db: AppDatabase) {
+  const { rows } = await (db as any).execute(sql`
+    SELECT "conname" FROM "pg_constraint"
+    WHERE "contype" = 'f' AND "confdeltype" <> 'n'
+      AND "conrelid" = '"worker_leases"'::regclass AND "confrelid" = '"deployments"'::regclass
+  `);
+  for (const { conname } of rows as { conname: string }[]) {
+    await (db as any).execute(sql`
+      ALTER TABLE "worker_leases"
+        DROP CONSTRAINT IF EXISTS ${sql.identifier(conname)},
+        DROP CONSTRAINT IF EXISTS "worker_leases_deployment_id_fkey",
+        ADD CONSTRAINT "worker_leases_deployment_id_fkey"
+          FOREIGN KEY ("deployment_id") REFERENCES "deployments"("id") ON DELETE SET NULL
+    `);
+  }
+}
+
 export async function bootstrapSchema(db: AppDatabase, pglite: PGlite | null = null) {
   if (pglite) {
     await pglite.exec(BOOTSTRAP_DDL);
-    return;
+  } else {
+    const statements = BOOTSTRAP_DDL.split(";")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    for (const stmt of statements) {
+      await (db as any).execute(sql.raw(stmt));
+    }
   }
-  const statements = BOOTSTRAP_DDL.split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-  for (const stmt of statements) {
-    await (db as any).execute(sql.raw(stmt));
-  }
+  await keepLeasesOfDeletedDeployments(db);
 }

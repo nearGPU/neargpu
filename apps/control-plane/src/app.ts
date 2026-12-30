@@ -11,6 +11,7 @@ import {
   loraAdapters,
   member,
   models,
+  sql,
   usageEvents,
   workerLeases,
 } from "@neargpu/db";
@@ -1078,7 +1079,12 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       modelId: z.string().min(1),
       providerId: z.string().min(1),
       providerInstanceId: z.string().min(1),
-      inferenceBaseUrl: z.string().min(1),
+      // Missing as long as the machine's worker has not joined
+      inferenceBaseUrl: z.string().default(""),
+      joinTokenHash: z
+        .string()
+        .regex(/^[0-9a-f]{64}$/)
+        .optional(),
       engine: z.enum(["llama-server", "mistral-rs", "mlx", "splash"]).optional(),
       idleTimeoutSec: z.number().int().positive().default(600),
     });
@@ -1087,35 +1093,23 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
 
-    const now = new Date();
+    const { workerId, deploymentId, ...rest } = parsed.data;
+    const lease = {
+      ...rest,
+      // Becomes null when the deployment has been deleted since the machine was started
+      deploymentId: sql<
+        string | null
+      >`(SELECT ${deployments.id} FROM ${deployments} WHERE ${deployments.id} = ${deploymentId ?? null})`,
+      joinTokenHash: rest.joinTokenHash ?? null,
+      engine: rest.engine ?? null,
+      updatedAt: new Date(),
+    };
     await db
       .insert(workerLeases)
-      .values({
-        workerId: parsed.data.workerId,
-        deploymentId: parsed.data.deploymentId ?? null,
-        modelId: parsed.data.modelId,
-        providerId: parsed.data.providerId,
-        providerInstanceId: parsed.data.providerInstanceId,
-        inferenceBaseUrl: parsed.data.inferenceBaseUrl,
-        engine: parsed.data.engine ?? null,
-        idleTimeoutSec: parsed.data.idleTimeoutSec,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({
-        target: workerLeases.workerId,
-        set: {
-          deploymentId: parsed.data.deploymentId ?? null,
-          modelId: parsed.data.modelId,
-          providerId: parsed.data.providerId,
-          providerInstanceId: parsed.data.providerInstanceId,
-          inferenceBaseUrl: parsed.data.inferenceBaseUrl,
-          engine: parsed.data.engine ?? null,
-          idleTimeoutSec: parsed.data.idleTimeoutSec,
-          updatedAt: now,
-        },
-      });
+      .values({ workerId, ...lease })
+      .onConflictDoUpdate({ target: workerLeases.workerId, set: lease });
 
-    return c.json({ workerId: parsed.data.workerId }, 201);
+    return c.json({ workerId }, 201);
   });
 
   app.delete("/internal/leases/:workerId", async (c) => {

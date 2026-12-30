@@ -266,15 +266,19 @@ export const adaptationJobs = pgTable("adaptation_jobs", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
+/** One row for each rented machine. Only the gateway deletes it, once the machine is gone. */
 export const workerLeases = pgTable("worker_leases", {
   workerId: text("worker_id").primaryKey(),
   deploymentId: text("deployment_id").references(() => deployments.id, {
-    onDelete: "cascade",
+    onDelete: "set null",
   }),
   modelId: text("model_id").notNull(),
   providerId: text("provider_id").notNull(),
   providerInstanceId: text("provider_instance_id").notNull(),
+  /** Empty until the worker has joined */
   inferenceBaseUrl: text("inference_base_url").notNull(),
+  /** SHA-256 of the token with which the machine's worker identifies itself */
+  joinTokenHash: text("join_token_hash"),
   engine: text("engine").$type<EngineKind>(),
   idleTimeoutSec: integer("idle_timeout_sec").notNull().default(600),
   createdAt: timestamp("created_at").notNull().defaultNow(),

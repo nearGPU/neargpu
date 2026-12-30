@@ -1,5 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { apikey, bootstrapSchema, computeProviders, createDatabase, eq } from "@neargpu/db";
+import {
+  apikey,
+  bootstrapSchema,
+  computeProviders,
+  createDatabase,
+  deployments,
+  eq,
+  models,
+} from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
 import { decryptProviderCredentials, encryptProviderCredentials } from "./crypto.ts";
@@ -1302,4 +1310,137 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       await close();
     }
   });
+
+  test("keeps the lease of a machine from its creation until the gateway deletes it", async () => {
+    const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+    try {
+      await bootstrapSchema(db, pglite);
+      const credentialsKey = "test-provider-encryption-secret!!";
+      const app = createControlPlaneApp({
+        db,
+        auth: createAuth(db, { secret: "test-secret-with-at-least-32-characters-long!!" }),
+        internalSharedSecret: "test-gateway-secret",
+        credentialsEncryptionSecret: credentialsKey,
+      });
+      await db.insert(computeProviders).values({
+        id: "runpod",
+        name: "RunPod",
+        kind: "runpod",
+        encryptedCredentials: await encryptProviderCredentials(
+          { apiKey: "rp-key" },
+          credentialsKey,
+        ),
+      });
+      await db.insert(models).values({
+        id: "qwen",
+        displayName: "Qwen",
+        hfRepo: "Qwen/Qwen3",
+        s3Uri: "s3://weights/qwen.gguf",
+      });
+      await db.insert(deployments).values({ id: "dep", modelId: "qwen", providerId: "runpod" });
+
+      const url = "http://localhost:3001/internal/leases";
+      const headers = {
+        "Content-Type": "application/json",
+        "x-internal-secret": "test-gateway-secret",
+      };
+      const joinTokenHash = "0123456789abcdef".repeat(4);
+      const write = async (lease: Record<string, string>) => {
+        const body = JSON.stringify({
+          workerId: "wrk-1",
+          deploymentId: "dep",
+          modelId: "qwen",
+          providerId: "runpod",
+          providerInstanceId: "pod-1",
+          joinTokenHash,
+          ...lease,
+        });
+        return (await app.request(url, { method: "POST", headers, body })).status;
+      };
+      const read = async () => {
+        const answer = await app.request(url, { headers });
+        return ((await answer.json()) as { leases: unknown[] }).leases;
+      };
+
+      // The machine has been created, and its worker has not joined yet
+      expect(await write({})).toBe(201);
+      expect(await read()).toMatchObject([
+        { workerId: "wrk-1", deploymentId: "dep", inferenceBaseUrl: "", joinTokenHash },
+      ]);
+
+      const joined = { inferenceBaseUrl: "tunnel://wrk-1" };
+      expect(await write(joined)).toBe(201);
+      expect(await read()).toMatchObject([{ workerId: "wrk-1", joinTokenHash, ...joined }]);
+
+      // Only a hash is taken, so that no token gets into the database by mistake
+      expect(await write({ joinTokenHash: "join-token-itself" })).toBe(400);
+
+      // The machine still has to be deleted, which needs the provider
+      const withoutDeployment = {
+        workerId: "wrk-1",
+        deploymentId: null,
+        providerInstanceId: "pod-1",
+        provider: { id: "runpod", credentials: { apiKey: "rp-key" } },
+      };
+      await db.delete(deployments).where(eq(deployments.id, "dep"));
+      expect(await read()).toMatchObject([withoutDeployment]);
+      // The gateway may not know yet that the deployment has gone
+      expect(await write(joined)).toBe(201);
+      expect(await read()).toMatchObject([withoutDeployment]);
+
+      const removal = await app.request(`${url}/wrk-1`, { method: "DELETE", headers });
+      expect(removal.status).toBe(200);
+      expect(await read()).toEqual([]);
+    } finally {
+      await close();
+    }
+  });
+
+  // The first name comes from `bootstrapSchema`, the second one from `drizzle-kit push`
+  test.each(["worker_leases_deployment_id_fkey", "worker_leases_deployment_id_deployments_id_fk"])(
+    "a database that deleted leases with their deployment through %s keeps them after an update",
+    async (oldKey) => {
+      const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+      try {
+        await pglite!.exec(`
+          CREATE TABLE "deployments" ("id" text PRIMARY KEY NOT NULL);
+          CREATE TABLE "worker_leases" (
+            "worker_id" text PRIMARY KEY NOT NULL,
+            "deployment_id" text CONSTRAINT "${oldKey}" REFERENCES "deployments"("id") ON DELETE CASCADE,
+            "model_id" text NOT NULL,
+            "provider_id" text NOT NULL,
+            "provider_instance_id" text NOT NULL,
+            "inference_base_url" text NOT NULL,
+            "idle_timeout_sec" integer NOT NULL DEFAULT 600,
+            "created_at" timestamp NOT NULL DEFAULT now(),
+            "updated_at" timestamp NOT NULL DEFAULT now()
+          );
+          INSERT INTO "deployments" VALUES ('dep');
+          INSERT INTO "worker_leases" VALUES ('wrk-1', 'dep', 'qwen', 'runpod', 'pod-1', 'tunnel://wrk-1');
+        `);
+        const keys = async () =>
+          (
+            await pglite!.query(`SELECT "oid", "conname" FROM "pg_constraint"
+            WHERE "contype" = 'f' AND "conrelid" = '"worker_leases"'::regclass`)
+          ).rows;
+
+        // Without a PGlite client, it runs statement by statement as on a hosted database
+        await bootstrapSchema(db, null);
+        const updated = await keys();
+        expect(updated).toMatchObject([{ conname: "worker_leases_deployment_id_fkey" }]);
+
+        // On Cloudflare it can run for every request, so it must not touch the key again
+        await bootstrapSchema(db, null);
+        await bootstrapSchema(db, pglite);
+        expect(await keys()).toEqual(updated);
+
+        await db.delete(deployments).where(eq(deployments.id, "dep"));
+        expect((await pglite!.query(`SELECT * FROM "worker_leases"`)).rows).toMatchObject([
+          { worker_id: "wrk-1", deployment_id: null, join_token_hash: null },
+        ]);
+      } finally {
+        await close();
+      }
+    },
+  );
 });

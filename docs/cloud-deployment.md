@@ -12,7 +12,7 @@ Create a PostgreSQL database (for example on **Neon**) and note its connection s
 postgresql://<user>:<password>@<endpoint>.neon.tech/<dbname>?sslmode=require
 ```
 
-On first deployment, setting `AUTO_BOOTSTRAP_SCHEMA=1` on the Control Plane automatically runs the idempotent DDL bootstrap (`packages/db/src/migrate.ts`), or you can push the Drizzle schema directly from your workstation:
+On the first deployment and after every update, setting `AUTO_BOOTSTRAP_SCHEMA=1` on the Control Plane automatically runs the idempotent DDL bootstrap (`packages/db/src/migrate.ts`), or you can push the Drizzle schema directly from your workstation. The container does this by itself at every start.
 
 ```bash
 DATABASE_URL="postgresql://..." bunx --cwd packages/db drizzle-kit push
@@ -73,7 +73,7 @@ Create a **read-only** R2 token for GPU workers — you will attach those read-o
    - `BETTER_AUTH_URL` (`https://your-control-plane.vercel.app`)
    - `INTERNAL_CONTROL_SECRET`
    - `PROVIDER_CREDENTIALS_KEY`
-   - `AUTO_BOOTSTRAP_SCHEMA=1` (can be removed after first request)
+   - `AUTO_BOOTSTRAP_SCHEMA=1` (can be removed after the first request, and is needed again for the first one after an update)
 3. Deploy with `vercel deploy --prod`.
 
 ### Option B — Cloudflare Workers (`apps/control-plane/wrangler.jsonc`)
