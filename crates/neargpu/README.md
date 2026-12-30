@@ -9,7 +9,7 @@ Umbrella Rust SDK crate for [nearGPU](https://github.com/nearGPU/neargpu), re-ex
 
 - **macOS Apple Silicon (Homebrew):**
   ```bash
-  brew install neargpu/tap/neargpu
+  brew install neargpu/tap/ngpu
   ```
 - **Operator CLI (Node.js 20+ or Bun):**
   ```bash

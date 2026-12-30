@@ -14,7 +14,7 @@ npx neargpu --help
 
 It runs on Node.js 20 or later, or on Bun.
 
-`ngpu node join` runs the worker binary. Install it with `cargo install neargpu-node-agent`, or point `NODE_AGENT_BIN` at a build. On Apple Silicon macOS, `brew install neargpu/tap/neargpu` (or `brew install neargpu/tap/ngpu`) installs prebuilt `ngpu`, `neargpu-node-agent`, and `neargpu-gateway` together.
+`ngpu node join` runs the worker binary. Install it with `cargo install neargpu-node-agent`, or point `NODE_AGENT_BIN` at a build. On Apple Silicon macOS, `brew install neargpu/tap/ngpu` installs prebuilt `ngpu`, `neargpu-node-agent`, and `neargpu-gateway` together.
 
 ## Quick start
 

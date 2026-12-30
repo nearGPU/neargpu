@@ -11,7 +11,7 @@ Five Rust crates, two npm CLI packages, and an Apple Silicon Homebrew tap formul
 | `neargpu-node-agent`  | crates.io              | Binary: `neargpu-node-agent`, which `ngpu node join` runs from PATH                         |
 | `neargpu`             | npm                    | Binary: `ngpu` (and `neargpu`) CLI for Node 20+ or Bun (`npx neargpu` / `npm i -g neargpu`) |
 | `@neargpu/cli`        | npm                    | Binary: `ngpu` under the `@neargpu` npm scope                                               |
-| `neargpu/tap/neargpu` | `nearGPU/homebrew-tap` | Prebuilt macOS `arm64` archive bundling `ngpu`, `neargpu-node-agent`, and `neargpu-gateway` |
+| `neargpu/tap/ngpu`    | `nearGPU/homebrew-tap` | Prebuilt macOS `arm64` archive bundling `ngpu`, `neargpu-node-agent`, and `neargpu-gateway` |
 
 `neargpu-local-reconciler` (`publish = false`) and the `private` workspaces (`@neargpu/bench`, `@neargpu/db`, `@neargpu/control-plane`) are not published. The Control Plane still runs from a checkout.
 
@@ -82,9 +82,11 @@ Five Rust crates, two npm CLI packages, and an Apple Silicon Homebrew tap formul
 ```bash
 cargo install neargpu-gateway neargpu-node-agent
 npm install -g neargpu   # or @neargpu/cli
-brew install neargpu/tap/neargpu
+brew install neargpu/tap/ngpu
 ngpu --help
 command -v neargpu-gateway neargpu-node-agent
 ```
+
+Always give people the formula's own name, `neargpu/tap/ngpu`. The tap has the alias `neargpu` too, but Homebrew 6 and later refuses an alias until its formula is trusted, so `brew install neargpu/tap/neargpu` fails on a Mac that never had nearGPU.
 
 The node agent still needs `llama-server` (or the engine a model names) on PATH, as it does in a checkout.
