@@ -4,6 +4,8 @@ pub mod aws_ec2;
 pub mod openstack;
 pub mod prime_intellect;
 pub mod runpod;
+#[cfg(test)]
+mod test_server;
 
 use anyhow::Result;
 use async_trait::async_trait;

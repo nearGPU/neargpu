@@ -23,13 +23,36 @@ impl AwsEndpointOptions {
     }
 }
 
-pub async fn build_aws_sdk_config(opts: &AwsEndpointOptions) -> Result<SdkConfig> {
-    build_aws_sdk_config_with_credentials(opts, None).await
+/// The provider's keys for AWS itself.
+fn aws_login(creds: Option<&ProviderRuntimeCredentials>) -> Option<Credentials> {
+    let creds = creds?;
+    Some(Credentials::new(
+        creds.aws_access_key_id.clone()?,
+        creds.aws_secret_access_key.clone()?,
+        creds.aws_session_token.clone(),
+        None,
+        "provider-runtime-aws",
+    ))
 }
 
-pub async fn build_aws_sdk_config_with_credentials(
+/// The provider's keys for its S3-compatible storage. That storage often belongs to another company,
+/// so these keys must not sign calls to any other service.
+fn storage_login(creds: Option<&ProviderRuntimeCredentials>) -> Option<Credentials> {
+    let creds = creds?;
+    Some(Credentials::new(
+        creds.s3_access_key_id.clone()?,
+        creds.s3_secret_access_key.clone()?,
+        None,
+        None,
+        "provider-runtime-s3",
+    ))
+}
+
+/// Without a `login`, calls are signed with the AWS credentials of the environment. For an endpoint on
+/// localhost, the emulator's keys take their place unless `AWS_ACCESS_KEY_ID` is set.
+async fn build_aws_sdk_config(
     opts: &AwsEndpointOptions,
-    runtime_creds: Option<&ProviderRuntimeCredentials>,
+    login: Option<Credentials>,
 ) -> Result<SdkConfig> {
     let ca_path = opts
         .ca_bundle_path
@@ -68,36 +91,10 @@ pub async fn build_aws_sdk_config_with_credentials(
         loader = loader.http_client(http_client);
     }
 
-    // 1. Prefer explicit decrypted per-provider AWS/S3 credentials if supplied
-    let explicit_aws =
-        runtime_creds.and_then(
-            |rc| match (&rc.aws_access_key_id, &rc.aws_secret_access_key) {
-                (Some(k), Some(s)) => Some(Credentials::new(
-                    k.clone(),
-                    s.clone(),
-                    rc.aws_session_token.clone(),
-                    None,
-                    "provider-runtime-aws",
-                )),
-                _ => match (&rc.s3_access_key_id, &rc.s3_secret_access_key) {
-                    (Some(k), Some(s)) => Some(Credentials::new(
-                        k.clone(),
-                        s.clone(),
-                        None,
-                        None,
-                        "provider-runtime-s3",
-                    )),
-                    _ => None,
-                },
-            },
-        );
-
-    if let Some(creds) = explicit_aws {
+    if let Some(creds) = login {
         loader = loader.credentials_provider(creds);
     } else if opts.is_local_emulator() && std::env::var("AWS_ACCESS_KEY_ID").is_err() {
-        // 2. Fallback to `aws/aws-emulator` local credentials when targeting localhost
-        let creds = build_emulator_or_fallback_credentials();
-        loader = loader.credentials_provider(creds);
+        loader = loader.credentials_provider(build_emulator_or_fallback_credentials());
     }
 
     Ok(loader.load().await)
@@ -140,7 +137,8 @@ pub async fn build_s3_client_with_credentials(
     opts: &AwsEndpointOptions,
     runtime_creds: Option<&ProviderRuntimeCredentials>,
 ) -> Result<aws_sdk_s3::Client> {
-    let sdk_cfg = build_aws_sdk_config_with_credentials(opts, runtime_creds).await?;
+    let login = aws_login(runtime_creds).or_else(|| storage_login(runtime_creds));
+    let sdk_cfg = build_aws_sdk_config(opts, login).await?;
     let s3_cfg = aws_sdk_s3::config::Builder::from(&sdk_cfg)
         .force_path_style(true)
         .request_checksum_calculation(aws_sdk_s3::config::RequestChecksumCalculation::WhenRequired)
@@ -157,6 +155,103 @@ pub async fn build_ec2_client_with_credentials(
     opts: &AwsEndpointOptions,
     runtime_creds: Option<&ProviderRuntimeCredentials>,
 ) -> Result<aws_sdk_ec2::Client> {
-    let sdk_cfg = build_aws_sdk_config_with_credentials(opts, runtime_creds).await?;
+    let sdk_cfg = build_aws_sdk_config(opts, aws_login(runtime_creds)).await?;
     Ok(aws_sdk_ec2::Client::new(&sdk_cfg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ComputeProvider, InstanceHandle, aws_ec2::AwsEc2Provider, test_server::ApiStandIn,
+    };
+    use neargpu_protocol::ProviderKind;
+
+    const AWS_KEY: &str = "AKIAPROVIDERAWSKEY00";
+    const STORAGE_KEY: &str = "provider-storage-key";
+    const GATEWAY_KEY: &str = "AKIAGATEWAYROLE00000";
+
+    fn storage_keys_only() -> ProviderRuntimeCredentials {
+        ProviderRuntimeCredentials {
+            s3_access_key_id: Some(STORAGE_KEY.to_string()),
+            s3_secret_access_key: Some("storage-secret".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn both_kinds_of_keys() -> ProviderRuntimeCredentials {
+        ProviderRuntimeCredentials {
+            aws_access_key_id: Some(AWS_KEY.to_string()),
+            aws_secret_access_key: Some("aws-secret".to_string()),
+            ..storage_keys_only()
+        }
+    }
+
+    /// The ID of the key that a request is signed with.
+    fn signer(request: &str) -> String {
+        let (_, credential) = request.split_once("Credential=").expect("not signed");
+        credential.split('/').next().unwrap().to_string()
+    }
+
+    async fn ec2_signer(creds: &ProviderRuntimeCredentials) -> String {
+        let mut api = ApiStandIn::answering("400 Bad Request", "").await;
+        let region = "us-east-1".to_string();
+        let provider =
+            AwsEc2Provider::new_with_credentials(Some(api.url.clone()), region, Some(creds))
+                .await
+                .unwrap();
+        let machine = InstanceHandle {
+            provider_kind: ProviderKind::AwsEc2,
+            instance_id: "i-0123456789abcdef0".to_string(),
+        };
+        let _ = provider.terminate(&machine).await;
+        signer(&api.next_request().await)
+    }
+
+    #[tokio::test]
+    async fn ec2_uses_the_aws_keys_of_the_provider() {
+        assert_eq!(ec2_signer(&both_kinds_of_keys()).await, AWS_KEY);
+    }
+
+    #[tokio::test]
+    async fn ec2_on_the_emulator_uses_the_emulators_keys_next_to_storage_keys() {
+        // Keys in the environment come first, also when these tests run
+        let expected = std::env::var("AWS_ACCESS_KEY_ID")
+            .unwrap_or_else(|_| "AKIAEMULATORLOCAL000".to_string());
+        assert_eq!(ec2_signer(&storage_keys_only()).await, expected);
+    }
+
+    #[tokio::test]
+    async fn ec2_uses_the_gateways_own_login_next_to_storage_keys() {
+        if std::env::var("AWS_ACCESS_KEY_ID").as_deref() == Ok(GATEWAY_KEY) {
+            assert_eq!(ec2_signer(&storage_keys_only()).await, GATEWAY_KEY);
+            return;
+        }
+        // The SDK reads the environment of its process, so this test runs again in one of its own
+        let name = "aws_client::tests::ec2_uses_the_gateways_own_login_next_to_storage_keys";
+        let run = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("AWS_ACCESS_KEY_ID", GATEWAY_KEY)
+            .env("AWS_SECRET_ACCESS_KEY", "gateway-secret")
+            .output()
+            .await
+            .unwrap();
+        let report = String::from_utf8_lossy(&run.stdout);
+        assert!(report.contains("1 passed"), "{report}");
+    }
+
+    #[tokio::test]
+    async fn s3_still_uses_storage_keys() {
+        let mut api = ApiStandIn::answering("400 Bad Request", "").await;
+        let opts = AwsEndpointOptions {
+            endpoint_url: Some(api.url.clone()),
+            region: "auto".to_string(),
+            ca_bundle_path: None,
+        };
+        let s3 = build_s3_client_with_credentials(&opts, Some(&storage_keys_only()))
+            .await
+            .unwrap();
+        let _ = s3.head_object().bucket("weights").key("model").send().await;
+        assert_eq!(signer(&api.next_request().await), STORAGE_KEY);
+    }
 }
