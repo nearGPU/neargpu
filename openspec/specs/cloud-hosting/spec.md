@@ -29,3 +29,10 @@ The repository SHALL include a Cloudflare Worker + Container configuration (`inf
 #### Scenario: Forwarding WebSocket worker upgrades and SSE inference to the same Gateway container
 - **WHEN** the Cloudflare Gateway Worker receives an `Upgrade: websocket` request on `/internal/tunnel` or an HTTP request on `/v1/chat/completions`
 - **THEN** it SHALL resolve the singleton Durable Object container stub by constant name and forward the request without dropping `Upgrade`, `Authorization`, or `x-cluster-token` headers
+
+### Requirement: Missing Cluster Token on Cloudflare
+While `GATEWAY_CLUSTER_TOKEN` is unset or blank, the Cloudflare Gateway Worker SHALL answer every request with HTTP `500` and an error that names the variable, and SHALL NOT start the Gateway container.
+
+#### Scenario: A request arrives before the token is set
+- **WHEN** a request for `/v1/models` arrives while `GATEWAY_CLUSTER_TOKEN` is unset
+- **THEN** the Worker SHALL answer `500`, name `GATEWAY_CLUSTER_TOKEN` and leave the container stopped
