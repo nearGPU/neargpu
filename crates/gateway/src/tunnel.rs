@@ -3,7 +3,7 @@ use anyhow::{Result, anyhow};
 use axum::{
     extract::{
         State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseCode, CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -11,7 +11,11 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
 use dashmap::DashMap;
-use futures_util::{SinkExt, StreamExt, future::join_all, stream::FuturesUnordered};
+use futures_util::{
+    SinkExt, StreamExt,
+    future::join_all,
+    stream::{FuturesUnordered, SplitSink, SplitStream},
+};
 use neargpu_protocol::{
     GangBootstrapConfig, GangPeerSpec, GangTransport, GatewayToNodeFrame, NodeToGatewayFrame,
     ProviderRecord, WorkerBootstrapPayload,
@@ -35,6 +39,12 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How long the gateway waits for a worker to confirm the end of its connection.
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tells a cloud worker that nobody needs it any more, so that it ends instead of coming back.
+const REFUSED: CloseCode = close_code::POLICY;
 
 /// How long a gang start goes on listening after its first failure. One rank that fails can break the
 /// others within milliseconds, and the error lists all of them in the order they came.
@@ -107,14 +117,21 @@ impl PendingHttpStream {
     }
 }
 
+/// What a session is to send to its worker.
+enum Outgoing {
+    Frame(GatewayToNodeFrame),
+    /// The end of the connection, and why
+    Close(CloseCode),
+}
+
 pub struct TunnelSession {
-    tx: mpsc::UnboundedSender<GatewayToNodeFrame>,
+    tx: mpsc::UnboundedSender<Outgoing>,
     pending_control: DashMap<String, oneshot::Sender<Result<(), String>>>,
     pending_streams: DashMap<String, PendingHttpStream>,
 }
 
 impl TunnelSession {
-    fn new(tx: mpsc::UnboundedSender<GatewayToNodeFrame>) -> Arc<Self> {
+    fn new(tx: mpsc::UnboundedSender<Outgoing>) -> Arc<Self> {
         Arc::new(Self {
             tx,
             pending_control: DashMap::new(),
@@ -124,8 +141,13 @@ impl TunnelSession {
 
     fn send_frame(&self, frame: GatewayToNodeFrame) -> Result<()> {
         self.tx
-            .send(frame)
+            .send(Outgoing::Frame(frame))
             .map_err(|_| anyhow!("worker WebSocket tunnel closed"))
+    }
+
+    fn close(&self, code: CloseCode) {
+        // If it cannot be sent, the connection has ended already
+        let _ = self.tx.send(Outgoing::Close(code));
     }
 
     async fn handle_incoming_frame(&self, frame: NodeToGatewayFrame) {
@@ -744,6 +766,13 @@ impl TunnelRegistry {
             .insert(worker_id.to_string(), Arc::clone(session));
     }
 
+    /// Ends the connection of a cloud worker that nobody needs any more, and the worker with it.
+    pub fn refuse_worker(&self, worker_id: &str) {
+        if let Some((_, session)) = self.worker_sessions.remove(worker_id) {
+            session.close(REFUSED);
+        }
+    }
+
     /// Whether a worker on standby nodes is still in use. It ends when one of its engines stops.
     pub fn has_standby_worker(&self, worker_id: &str) -> bool {
         self.standby_members_by_worker.contains_key(worker_id)
@@ -911,9 +940,26 @@ async fn retire_standby_worker(
     }
 }
 
+/// Ends a connection and says why.
+async fn close_socket(
+    mut sink: SplitSink<WebSocket, Message>,
+    mut stream: SplitStream<WebSocket>,
+    code: CloseCode,
+) {
+    let goodbye = async {
+        let reason = Utf8Bytes::default();
+        let frame = CloseFrame { code, reason };
+        if sink.send(Message::Close(Some(frame))).await.is_ok() {
+            // The code can get lost if the connection is dropped before the worker has answered
+            while let Some(Ok(_)) = stream.next().await {}
+        }
+    };
+    let _ = tokio::time::timeout(WS_CLOSE_TIMEOUT, goodbye).await;
+}
+
 async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordinator>) {
     let (mut ws_sink, mut ws_stream) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<GatewayToNodeFrame>();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outgoing>();
     let session = TunnelSession::new(out_tx);
 
     // Wait for initial Hello frame (`StandbyHello` or `EphemeralHello`)
@@ -980,7 +1026,7 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
         }
         NodeToGatewayFrame::EphemeralHello { registration } => {
             let Some(worker_id) = coord.register_tunnel(&registration, &session).await else {
-                let _ = ws_sink.send(Message::Close(None)).await;
+                close_socket(ws_sink, ws_stream, REFUSED).await;
                 return;
             };
             info!(worker_id = %worker_id, "ephemeral tunnel worker registered READY");
@@ -995,17 +1041,21 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
     let mut ping_interval = tokio::time::interval(WS_KEEPALIVE_INTERVAL);
     ping_interval.tick().await;
 
-    loop {
+    let closing = loop {
         tokio::select! {
             _ = ping_interval.tick() => {
                 if ws_sink.send(Message::Ping(Bytes::from_static(b"gw-ping"))).await.is_err() {
-                    break;
+                    break None;
                 }
             }
-            Some(frame) = out_rx.recv() => {
+            Some(outgoing) = out_rx.recv() => {
+                let frame = match outgoing {
+                    Outgoing::Frame(frame) => frame,
+                    Outgoing::Close(code) => break Some(code),
+                };
                 if let Ok(json_text) = serde_json::to_string(&frame)
                     && ws_sink.send(Message::Text(json_text.into())).await.is_err() {
-                        break;
+                        break None;
                     }
             }
             msg_opt = ws_stream.next() => {
@@ -1031,18 +1081,18 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         if ws_sink.send(Message::Pong(payload)).await.is_err() {
-                            break;
+                            break None;
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                        break;
+                        break None;
                     }
                     _ => {}
                 }
             }
         }
-    }
+    };
 
     // From here on nothing can be sent, so a request that still comes this way fails at once
     drop(out_rx);
@@ -1063,11 +1113,15 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
     }
 
     if let Some(wrk_id) = registered_ephemeral_worker_id {
-        coord.tunnels.worker_sessions.remove(&wrk_id);
-        coord.evict_worker_by_id(&wrk_id).await;
         info!(worker_id = %wrk_id, "ephemeral tunnel worker disconnected");
+        coord.tunnel_ended(&wrk_id).await;
     }
-    session.fail_streams("worker tunnel disconnected").await;
+    let goodbye = async {
+        if let Some(code) = closing {
+            close_socket(ws_sink, ws_stream, code).await;
+        }
+    };
+    tokio::join!(goodbye, session.fail_streams("worker tunnel disconnected"));
 }
 
 #[cfg(test)]

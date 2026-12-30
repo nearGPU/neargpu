@@ -9,7 +9,7 @@ use neargpu_protocol::{
     EngineKind, PersistedWorkerLease, ProviderKind, ProviderRecord, ResolvedDeploymentTopology,
     WorkerBootstrapPayload,
 };
-use neargpu_provisioner::{InstanceHandle, SpawnWorkerRequest, build_provider_from_record};
+use neargpu_provisioner::{SpawnWorkerRequest, build_provider_from_record};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -83,6 +83,12 @@ impl WarmWorker {
 
     pub fn mark_active(&self) {
         self.last_active_ms.store(now_epoch_ms(), Ordering::SeqCst);
+    }
+
+    fn is_idle_at(&self, now_ms: u64) -> bool {
+        let idle_ms = now_ms.saturating_sub(self.last_active_ms.load(Ordering::SeqCst));
+        self.in_flight.load(Ordering::SeqCst) == 0
+            && idle_ms >= self.idle_timeout_sec.saturating_mul(1000)
     }
 
     pub fn provider_instance_id(&self) -> String {
@@ -357,7 +363,7 @@ impl ScaleToZeroCoordinator {
 
     /// Reconciles persisted `worker_leases` from the Control Plane on Gateway startup:
     /// - Re-adopts direct HTTP(S) workers whose `/health` endpoint returns 2xx.
-    /// - Invokes `ComputeProvider::terminate` and deletes stale lease records for unreachable or orphaned cloud workers.
+    /// - Deletes all other machines.
     pub async fn reconcile_persisted_leases(self: &Arc<Self>) -> Result<ReconcileSummary> {
         let _reconcile_guard = self.reconcile_lock.lock().await;
 
@@ -462,6 +468,7 @@ impl ScaleToZeroCoordinator {
                 let machine = CloudMachine::from_lease(
                     lease,
                     provider_record,
+                    MachineState::Ready,
                     resolved_engine,
                     explicit_target,
                     max_concurrent,
@@ -475,55 +482,34 @@ impl ScaleToZeroCoordinator {
                 continue;
             }
 
-            // Unreachable endpoint, disconnected tunnel lease from prior Gateway process, or missing provider record:
-            // terminate any underlying cloud instance before deleting the lease row.
             info!(
                 worker_id = %lease.worker_id,
                 instance_id = %lease.provider_instance_id,
                 model_id = %lease.model_id,
-                "terminating unreachable or orphaned cloud worker lease"
+                "deleting the machine of an unreachable or orphaned cloud worker lease"
             );
-
-            let mut can_delete_lease = true;
-            if let Some(provider_rec) = lease.provider
-                && provider_rec.kind != ProviderKind::RemoteNode
-            {
-                match build_provider_from_record(&provider_rec).await {
-                    Ok(provider) => {
-                        let handle = InstanceHandle {
-                            provider_kind: provider_rec.kind,
-                            instance_id: lease.provider_instance_id.clone(),
-                        };
-                        if let Err(err) = provider.terminate(&handle).await {
-                            warn!(
-                                worker_id = %lease.worker_id,
-                                instance_id = %lease.provider_instance_id,
-                                error = %err,
-                                "failed terminating orphaned cloud worker during startup reconciliation"
-                            );
-                            can_delete_lease = false;
-                        }
-                    }
-                    Err(err) => {
-                        warn!(
-                            worker_id = %lease.worker_id,
-                            error = %err,
-                            "failed building provider driver during startup reconciliation"
-                        );
-                        can_delete_lease = false;
-                    }
-                }
-            }
-
-            if can_delete_lease {
-                if let Err(err) = self.store_lease(&lease.worker_id, None).await {
-                    warn!(
-                        worker_id = %lease.worker_id,
-                        error = %err,
-                        "failed deleting worker lease from control plane"
-                    );
-                }
-                summary.terminated += 1;
+            summary.terminated += 1;
+            if let Some(provider) = lease.provider.clone() {
+                let engine = lease.engine.clone();
+                let idle_timeout_sec = lease.idle_timeout_sec;
+                let machine = CloudMachine::from_lease(
+                    lease,
+                    provider,
+                    MachineState::Deleting,
+                    engine,
+                    None,
+                    1,
+                    idle_timeout_sec,
+                );
+                self.machine_found(&machine);
+                let slot = self.slot_for(&machine.model_id);
+                self.give_up(&mut *slot.lock().await, &machine);
+            } else if let Err(err) = self.store_lease(&lease.worker_id, None).await {
+                warn!(
+                    worker_id = %lease.worker_id,
+                    error = %err,
+                    "failed deleting worker lease from control plane"
+                );
             }
         }
 
@@ -1060,7 +1046,7 @@ impl ScaleToZeroCoordinator {
         ))
     }
 
-    async fn run_idle_reaper_loop(&self) {
+    async fn run_idle_reaper_loop(self: Arc<Self>) {
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         loop {
             ticker.tick().await;
@@ -1069,51 +1055,38 @@ impl ScaleToZeroCoordinator {
 
             for model_id in model_keys {
                 let slot = self.slot_for(&model_id);
-                let mut to_terminate: Vec<Arc<WarmWorker>> = Vec::new();
+                let mut on_nodes: Vec<Arc<WarmWorker>> = Vec::new();
                 {
                     let mut guard = slot.lock().await;
-                    let mut keep = Vec::with_capacity(guard.workers.len());
-                    for w in guard.workers.drain(..) {
-                        let active = w.in_flight.load(Ordering::SeqCst);
-                        let idle_ms = now.saturating_sub(w.last_active_ms.load(Ordering::SeqCst));
-                        let is_idle = active == 0 && idle_ms >= w.idle_timeout_sec * 1000;
-                        match &w.host {
-                            // Without its ID, a machine cannot be deleted
-                            WorkerHost::Rented(machine)
-                                if is_idle && machine.instance_id().is_some() =>
-                            {
-                                machine.set_state(MachineState::Deleting);
-                                to_terminate.push(w);
+                    let (idle, in_use): (Vec<_>, Vec<_>) = guard
+                        .workers
+                        .drain(..)
+                        .partition(|worker| worker.is_idle_at(now));
+                    guard.workers = in_use;
+                    for worker in idle {
+                        info!(
+                            worker_id = %worker.worker_id,
+                            instance_id = %worker.provider_instance_id(),
+                            model_id = %worker.model_id,
+                            idle_timeout_sec = worker.idle_timeout_sec,
+                            "idle TTL reached -> scaling worker down to zero"
+                        );
+                        match &worker.host {
+                            WorkerHost::Rented(machine) => {
+                                self.give_up(&mut guard, machine);
                             }
-                            WorkerHost::Nodes(_) if is_idle => to_terminate.push(w),
-                            _ => keep.push(w),
+                            WorkerHost::Nodes(_) => on_nodes.push(worker),
                         }
                     }
-                    guard.workers = keep;
                 }
 
-                for expired in to_terminate {
-                    let expired_instance_id = expired.provider_instance_id();
-                    info!(
-                        worker_id = %expired.worker_id,
-                        instance_id = %expired_instance_id,
-                        model_id = %expired.model_id,
-                        idle_timeout_sec = expired.idle_timeout_sec,
-                        "idle TTL reached -> scaling worker down to zero"
-                    );
-                    match &expired.host {
-                        WorkerHost::Rented(machine) => self.delete_machine(machine).await,
-                        WorkerHost::Nodes(_) => {
-                            if let Err(err) =
-                                self.tunnels.stop_standby_worker(&expired.worker_id).await
-                            {
-                                warn!(
-                                    worker_id = %expired.worker_id,
-                                    error = %err,
-                                    "failed stopping standby tunnel worker"
-                                );
-                            }
-                        }
+                for worker in on_nodes {
+                    if let Err(err) = self.tunnels.stop_standby_worker(&worker.worker_id).await {
+                        warn!(
+                            worker_id = %worker.worker_id,
+                            error = %err,
+                            "failed stopping standby tunnel worker"
+                        );
                     }
                 }
             }

@@ -13,7 +13,7 @@
 
 ## 3. Deletion
 
-- [ ] 3.1 Send every cloud machine that is no longer needed through one path that repeats the deletion until the provider confirms it, in a task per machine. Test a failed first attempt after the idle timeout and after a missed join, a provider that does not answer while another machine becomes idle, and "not found" for a new and for an old machine, verifying `bun run check` passes
+- [x] 3.1 Send every cloud machine that is no longer needed through one path that repeats the deletion until the provider confirms it, in a task per machine. Test a failed first attempt after the idle timeout and after a missed join, a provider that does not answer while another machine becomes idle, and "not found" for a new and for an old machine, verifying `bun run check` passes
 - [ ] 3.2 Read the leases at startup until the Control Plane answers, start no cloud machine before that, and keep leases whose provider cannot be resolved. Test a Control Plane that comes back late, unreadable credentials, a deleted deployment, and a machine that was still starting. Update `docs/developer-guide.md`, verifying `bun run check` passes
 - [ ] 3.3 List every cloud machine with its state and its last deletion error in `GET /internal/fleet` and `ngpu fleet`. Update `docs/api-reference.md`, verifying `bun run check` passes
 

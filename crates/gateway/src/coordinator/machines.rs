@@ -3,21 +3,27 @@
 //! A lease is all that a restarted gateway knows of a machine. So there is one from the moment the
 //! provider has returned the machine's ID until it has deleted the machine.
 
-use super::{ScaleToZeroCoordinator, WarmWorker, env_timeout_ms};
+use super::{ModelSlot, ScaleToZeroCoordinator, WarmWorker, env_timeout_ms};
 use crate::tunnel::TunnelSession;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 use neargpu_protocol::{
     EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderRecord,
     WorkerBootstrapPayload,
 };
-use neargpu_provisioner::{InstanceHandle, build_provider_from_record};
+use neargpu_provisioner::{InstanceHandle, Termination, build_provider_from_record};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep, timeout},
+};
 use tracing::{info, warn};
 
 /// The longest pause before the Control Plane gets a lease again that it did not take.
 const LONGEST_LEASE_PAUSE: Duration = Duration::from_secs(60);
+
+/// The longest pause before a provider is asked again to delete a machine.
+const LONGEST_DELETION_PAUSE: Duration = Duration::from_secs(5 * 60);
 
 /// How long the gateway waits for others. Tests wait less.
 #[derive(Clone, Copy)]
@@ -26,6 +32,10 @@ pub struct MachineTiming {
     pub join: Duration,
     /// Before the Control Plane gets a lease again that it did not take. Doubles with each failure.
     pub lease_pause: Duration,
+    /// Before a provider is asked again to delete a machine. Doubles with each failure.
+    pub deletion_pause: Duration,
+    /// For a provider to know every machine that it has created. EC2 can take a few minutes.
+    pub settling: Duration,
 }
 
 impl MachineTiming {
@@ -33,6 +43,8 @@ impl MachineTiming {
         Self {
             join: Duration::from_millis(env_timeout_ms("WORKER_JOIN_TIMEOUT_SEC", 180)),
             lease_pause: Duration::from_secs(1),
+            deletion_pause: Duration::from_secs(5),
+            settling: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -63,10 +75,27 @@ pub(super) enum MachineState {
 }
 
 #[derive(Clone)]
+struct Instance {
+    /// What the provider calls the machine
+    id: String,
+    /// When the provider has returned the ID, or this gateway has found it in a lease
+    known_since: Instant,
+}
+
+impl Instance {
+    fn known_from_now_on(id: String) -> Self {
+        Self {
+            id,
+            known_since: Instant::now(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Progress {
     state: MachineState,
-    /// What the provider calls the machine. Unknown until it has answered the create call.
-    instance_id: Option<String>,
+    /// Unknown until the provider has answered the create call
+    instance: Option<Instance>,
     /// Where the worker answers requests. Empty until it has joined.
     address: String,
 }
@@ -116,16 +145,17 @@ impl CloudMachine {
             bootstrap: Some(bootstrap),
             progress: watch::Sender::new(Progress {
                 state: MachineState::Starting,
-                instance_id: None,
+                instance: None,
                 address: String::new(),
             }),
         })
     }
 
-    /// A machine from an earlier run of the gateway, whose worker answers requests.
+    /// A machine from an earlier run of the gateway.
     pub(super) fn from_lease(
         lease: PersistedWorkerLease,
         provider: ProviderRecord,
+        state: MachineState,
         engine: Option<EngineKind>,
         explicit_target: Option<String>,
         max_concurrent: usize,
@@ -143,8 +173,8 @@ impl CloudMachine {
             join_token_hash: lease.join_token_hash,
             bootstrap: None,
             progress: watch::Sender::new(Progress {
-                state: MachineState::Ready,
-                instance_id: Some(lease.provider_instance_id),
+                state,
+                instance: Some(Instance::known_from_now_on(lease.provider_instance_id)),
                 address: lease.inference_base_url,
             }),
         })
@@ -159,7 +189,11 @@ impl CloudMachine {
     }
 
     pub(super) fn instance_id(&self) -> Option<String> {
-        self.progress.borrow().instance_id.clone()
+        let progress = self.progress.borrow();
+        progress
+            .instance
+            .as_ref()
+            .map(|instance| instance.id.clone())
     }
 
     /// What the Control Plane should know about the machine: nothing before the provider has returned
@@ -173,7 +207,7 @@ impl CloudMachine {
             deployment_id: self.deployment_id.clone(),
             model_id: self.model_id.clone(),
             provider_id: self.provider.id.clone(),
-            provider_instance_id: progress.instance_id.clone()?,
+            provider_instance_id: progress.instance.as_ref()?.id.clone(),
             inference_base_url: progress.address.clone(),
             join_token_hash: self.join_token_hash.clone(),
             engine: self.engine.clone(),
@@ -261,7 +295,7 @@ impl ScaleToZeroCoordinator {
     pub(super) fn machine_exists(self: &Arc<Self>, machine: &Arc<CloudMachine>, id: String) {
         machine
             .progress
-            .send_modify(|progress| progress.instance_id = Some(id));
+            .send_modify(|progress| progress.instance = Some(Instance::known_from_now_on(id)));
         tokio::spawn(Arc::clone(self).keep_lease(Arc::clone(machine), None));
         tokio::spawn(Arc::clone(self).expect_worker(Arc::clone(machine)));
     }
@@ -274,25 +308,29 @@ impl ScaleToZeroCoordinator {
         tokio::spawn(Arc::clone(self).keep_lease(Arc::clone(machine), stored));
     }
 
-    /// Forgets a machine whose create call has failed. A worker that has joined all the same gets no
-    /// more requests, because nobody could ever delete its machine.
+    /// Forgets a machine whose create call has failed. If a worker has joined all the same, nobody can
+    /// ever ask the provider to delete its machine. So the worker has to end by itself.
     pub(super) async fn machine_not_created(&self, machine: &CloudMachine) {
         let slot = self.slot_for(&machine.model_id);
         let mut guard = slot.lock().await;
-        self.machines.remove(&machine.worker_id);
-        if machine.state() == MachineState::Ready {
+        if machine.state() != MachineState::Starting {
             warn!(
                 worker_id = %machine.worker_id,
                 provider_id = %machine.provider.id,
-                "a worker runs on a machine whose ID the provider has not returned"
+                "a worker has joined from a machine whose ID the provider has not returned"
             );
-            guard.workers.retain(|w| w.worker_id != machine.worker_id);
+            self.take_out(&mut guard, machine);
             // It took the place of the replica that is still being started
             guard
                 .target_state_mut(&machine.explicit_target)
                 .provisioning_count += 1;
         }
+        self.machine_gone(machine);
+    }
+
+    fn machine_gone(&self, machine: &CloudMachine) {
         machine.set_state(MachineState::Gone);
+        self.machines.remove(&machine.worker_id);
     }
 
     /// Writes the lease of a machine whenever something in it has changed, and deletes it once the
@@ -327,7 +365,7 @@ impl ScaleToZeroCoordinator {
                     let pause = pause_after(failures, self.timing.lease_pause, LONGEST_LEASE_PAUSE);
                     warn!(
                         worker_id = %machine.worker_id,
-                        instance_id = %progress.instance_id.unwrap_or_default(),
+                        instance_id = %machine.instance_id().unwrap_or_default(),
                         error = %format!("{err:#}"),
                         retry_in = ?pause,
                         "the control plane has not taken the change of a worker lease"
@@ -365,58 +403,122 @@ impl ScaleToZeroCoordinator {
         if timeout(self.timing.join, joined).await.is_ok() {
             return;
         }
-        {
-            let slot = self.slot_for(&machine.model_id);
-            let mut guard = slot.lock().await;
-            if machine.state() != MachineState::Starting {
-                return;
-            }
-            machine.set_state(MachineState::Deleting);
-            let target = guard.target_state_mut(&machine.explicit_target);
-            target.provisioning_count = target.provisioning_count.saturating_sub(1);
-            target.last_provision_error = Some(format!(
-                "spawned worker '{}' timed out before registering",
-                machine.instance_id().unwrap_or_default()
-            ));
-            guard.notify.notify_waiters();
+        let slot = self.slot_for(&machine.model_id);
+        let mut guard = slot.lock().await;
+        if machine.state() != MachineState::Starting {
+            return;
         }
+        let target = guard.target_state_mut(&machine.explicit_target);
+        target.provisioning_count = target.provisioning_count.saturating_sub(1);
+        target.last_provision_error = Some(format!(
+            "spawned worker '{}' timed out before registering",
+            machine.instance_id().unwrap_or_default()
+        ));
+        guard.notify.notify_waiters();
         warn!(
             model_id = %machine.model_id,
             worker_id = %machine.worker_id,
             instance_id = %machine.instance_id().unwrap_or_default(),
-            "spawned cloud worker timed out before registering; terminating instance"
+            "spawned cloud worker timed out before registering; deleting its machine"
         );
-        self.delete_machine(&machine).await;
+        self.give_up(&mut guard, &machine);
     }
 
-    pub(super) async fn delete_machine(&self, machine: &CloudMachine) {
-        match self.ask_provider_to_delete(machine).await {
-            Ok(()) => {
-                machine.set_state(MachineState::Gone);
-                self.machines.remove(&machine.worker_id);
-                info!(worker_id = %machine.worker_id, "deleted a rented machine");
-            }
-            Err(err) => warn!(
-                worker_id = %machine.worker_id,
-                instance_id = %machine.instance_id().unwrap_or_default(),
-                error = %format!("{err:#}"),
-                "failed deleting a rented machine"
-            ),
+    /// Gives a machine up because the connection of its worker has ended.
+    pub async fn tunnel_ended(self: &Arc<Self>, worker_id: &str) {
+        let Some(machine) = self.machines.get(worker_id).map(|m| Arc::clone(m.value())) else {
+            return;
+        };
+        let slot = self.slot_for(&machine.model_id);
+        let mut guard = slot.lock().await;
+        if machine.state() == MachineState::Ready {
+            self.give_up(&mut guard, &machine);
         }
     }
 
-    async fn ask_provider_to_delete(&self, machine: &CloudMachine) -> Result<()> {
-        let Some(instance_id) = machine.instance_id() else {
-            bail!("the provider has not returned the machine's ID yet");
+    /// Deletes a machine that nobody needs any more. Every machine goes this way, whatever the reason.
+    pub(super) fn give_up(self: &Arc<Self>, slot: &mut ModelSlot, machine: &Arc<CloudMachine>) {
+        self.take_out(slot, machine);
+        machine.set_state(MachineState::Deleting);
+        tokio::spawn(Arc::clone(self).delete_machine(Arc::clone(machine)));
+    }
+
+    /// Sends no more requests to the worker of a machine and tells it to end. On some providers, its
+    /// machine ends with it.
+    fn take_out(&self, slot: &mut ModelSlot, machine: &CloudMachine) {
+        slot.workers.retain(|w| w.worker_id != machine.worker_id);
+        self.tunnels.refuse_worker(&machine.worker_id);
+    }
+
+    /// Asks the provider to delete a machine until it confirms that. In a task of its own, so that a
+    /// slow provider holds up nothing else.
+    async fn delete_machine(self: Arc<Self>, machine: Arc<CloudMachine>) {
+        // A worker can have come and gone before the provider has returned the ID of its machine
+        let mut changes = machine.progress.subscribe();
+        let answered = |progress: &Progress| {
+            progress.instance.is_some() || progress.state == MachineState::Gone
         };
+        let instance = match changes.wait_for(answered).await {
+            Ok(progress) => progress.instance.clone(),
+            Err(_) => None,
+        };
+        // Without an ID, the create call has failed
+        let Some(instance) = instance else { return };
+
+        let mut failures = 0;
+        while let Err(err) = self.ask_provider_to_delete(&machine, &instance).await {
+            failures += 1;
+            let pause = pause_after(failures, self.timing.deletion_pause, LONGEST_DELETION_PAUSE);
+            warn!(
+                worker_id = %machine.worker_id,
+                instance_id = %instance.id,
+                provider_id = %machine.provider.id,
+                error = %format!("{err:#}"),
+                retry_in = ?pause,
+                "the provider has not deleted a rented machine"
+            );
+            sleep(pause).await;
+        }
+        info!(
+            worker_id = %machine.worker_id,
+            instance_id = %instance.id,
+            "a rented machine is gone"
+        );
+        self.machine_gone(&machine);
+    }
+
+    async fn ask_provider_to_delete(
+        &self,
+        machine: &CloudMachine,
+        instance: &Instance,
+    ) -> Result<()> {
         let provider = build_provider_from_record(&machine.provider)
             .await
             .context("failed building the provider's client")?;
         let handle = InstanceHandle {
             provider_kind: machine.provider.kind.clone(),
-            instance_id,
+            instance_id: instance.id.clone(),
         };
-        provider.terminate(&handle).await?;
+        let answer = provider.terminate(&handle).await?;
+        ensure!(
+            answer == Termination::Accepted
+                || instance.known_since.elapsed() >= self.timing.settling,
+            "the provider doesn't know the machine, but may only not have found it yet"
+        );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pauses_between_deletions_grow_to_five_minutes() {
+        let first = MachineTiming::from_env().deletion_pause;
+        let pause = |failures| pause_after(failures, first, LONGEST_DELETION_PAUSE).as_secs();
+        let pauses: Vec<u64> = (1..=8).map(pause).collect();
+        assert_eq!(pauses, [5, 10, 20, 40, 80, 160, 300, 300]);
+        assert_eq!(pause(u32::MAX), 300);
     }
 }

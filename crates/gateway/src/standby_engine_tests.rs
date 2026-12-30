@@ -9,6 +9,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
+    extract::Path,
     http::{HeaderValue, StatusCode},
     routing::{get, post},
 };
@@ -72,7 +73,8 @@ pub(crate) fn deployment_on(provider: ProviderRecord) -> ResolvedDeploymentTopol
     }
 }
 
-/// The part of a Control Plane that every request needs. It accepts any API key for `model-1`.
+/// The part of a Control Plane that every request needs. It accepts any API key for `model-1`, and has a
+/// deployment like this one for every model.
 pub(crate) fn control_plane_with(topology: ResolvedDeploymentTopology) -> Router {
     Router::new()
         .route(
@@ -88,7 +90,12 @@ pub(crate) fn control_plane_with(topology: ResolvedDeploymentTopology) -> Router
         )
         .route(
             "/internal/deployments/{model_id}",
-            get(move || async move { Json(topology) }),
+            get(async move |Path(model_id): Path<String>| {
+                let mut topology = topology;
+                topology.deployment.model_id.clone_from(&model_id);
+                topology.model.id = model_id;
+                Json(topology)
+            }),
         )
         .route(
             "/internal/usage",
@@ -250,6 +257,22 @@ impl Node {
     pub(crate) async fn send(&mut self, frame: NodeToGatewayFrame) {
         let text = serde_json::to_string(&frame).unwrap();
         self.socket.send(Message::Text(text.into())).await.unwrap();
+    }
+
+    /// Waits until the Gateway ends the connection, and returns the status code that it gives as a reason.
+    pub(crate) async fn closed(&mut self) -> Option<u16> {
+        let end = async {
+            loop {
+                match self.socket.next().await {
+                    Some(Ok(Message::Close(frame))) => break frame.map(|frame| frame.code.into()),
+                    Some(Ok(_)) => {}
+                    None | Some(Err(_)) => break None,
+                }
+            }
+        };
+        timeout(PATIENCE, end)
+            .await
+            .expect("the connection is still open")
     }
 
     async fn next(&mut self) -> GatewayToNodeFrame {

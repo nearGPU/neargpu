@@ -328,8 +328,8 @@ mod tests {
         EngineKind, ModelEngineConfig, PersistedWorkerLease, WorkerBootstrapPayload,
     };
 
-    /// Returns the only lease of a stand-in Control Plane. The Gateway writes it as soon as the provider
-    /// has answered, which can be a moment after the worker has joined.
+    /// Waits until a stand-in Control Plane has a single lease, and returns it. The Gateway writes and
+    /// deletes leases on the side, as soon as the provider has answered.
     async fn only_lease(
         leases: &tokio::sync::Mutex<Vec<PersistedWorkerLease>>,
     ) -> PersistedWorkerLease {
@@ -1400,16 +1400,13 @@ mod tests {
         assert_eq!(fleet[0].worker_id, "wrk-healthy-1");
         assert_eq!(fleet[0].max_concurrent, 2);
 
+        assert_eq!(only_lease(&leases_store).await.worker_id, "wrk-healthy-1");
         let mut term = terminated_pods.lock().await.clone();
         term.sort();
         assert_eq!(
             term,
             vec!["pod_orphan_77".to_string(), "pod_tunnel_88".to_string()]
         );
-
-        let remaining_leases = leases_store.lock().await.clone();
-        assert_eq!(remaining_leases.len(), 1);
-        assert_eq!(remaining_leases[0].worker_id, "wrk-healthy-1");
 
         cp_srv.abort();
         runpod_srv.abort();

@@ -21,10 +21,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    future::pending,
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 use tokio::time::{Instant, sleep};
+
+/// The WebSocket status code that tells a worker to end.
+const REFUSED: u16 = 1008;
 
 /// What the provider and the Control Plane have got to see, and how they are to answer.
 #[derive(Default)]
@@ -35,12 +39,22 @@ struct Outside {
     provider_is_slow: bool,
     /// The provider answers create calls with an error
     provider_refuses: bool,
-    /// The machines that the provider was asked to delete
-    deleted: Vec<String>,
+    /// Each time that the provider was asked to delete a machine: which one, and whether the Control
+    /// Plane still had its lease
+    deletions: Vec<(String, bool)>,
+    /// What the provider answers when it is to delete a machine, instead of accepting that
+    deletion_answer: Option<StatusCode>,
+    /// The machine for which the provider doesn't even answer that
+    silent_about: Option<String>,
     /// The leases at the Control Plane, by worker ID
     leases: BTreeMap<String, Value>,
     /// How many more leases the Control Plane refuses
     refuse_leases: usize,
+}
+
+/// A call to delete a machine that still had its lease.
+fn recorded(instance_id: &str) -> (String, bool) {
+    (instance_id.to_string(), true)
 }
 
 struct Cloud {
@@ -48,9 +62,22 @@ struct Cloud {
     outside: Arc<Mutex<Outside>>,
 }
 
+/// The Gateway's own times, but with short pauses.
+fn quick() -> MachineTiming {
+    MachineTiming {
+        lease_pause: Duration::from_millis(50),
+        deletion_pause: Duration::from_millis(50),
+        ..MachineTiming::from_env()
+    }
+}
+
 impl Cloud {
     async fn start() -> Self {
-        let outside = Arc::new(Mutex::new(Outside::default()));
+        Self::start_with(Outside::default(), quick()).await
+    }
+
+    async fn start_with(outside: Outside, timing: MachineTiming) -> Self {
+        let outside = Arc::new(Mutex::new(outside));
         let address = serve(provider(&outside)).await;
         let record = ProviderRecord {
             id: "cloud".to_string(),
@@ -63,10 +90,6 @@ impl Cloud {
         };
         let control_plane =
             control_plane_with(deployment_on(record.clone())).merge(lease_routes(&outside, record));
-        let timing = MachineTiming {
-            lease_pause: Duration::from_millis(50),
-            ..MachineTiming::from_env()
-        };
         Self {
             gateway: TestGateway::with_control_plane(control_plane, timing).await,
             outside,
@@ -105,6 +128,43 @@ impl Cloud {
             (lease["inferenceBaseUrl"] == address).then(|| lease.clone())
         })
         .await
+    }
+
+    /// Waits until the Control Plane has no lease for the machine any more.
+    async fn lease_gone(&self, machine: &WorkerBootstrapPayload) {
+        let worker_id = machine.worker_id.as_ref().unwrap();
+        self.find(&format!("the end of the lease of {worker_id}"), |outside| {
+            (!outside.leases.contains_key(worker_id)).then_some(())
+        })
+        .await;
+    }
+
+    /// Waits until the provider was asked so many times to delete a machine, and returns every time.
+    async fn deletions(&self, count: usize) -> Vec<(String, bool)> {
+        self.find(&format!("{count} deletions"), |outside| {
+            (outside.deletions.len() >= count).then(|| outside.deletions.clone())
+        })
+        .await
+    }
+
+    /// Rents a machine for a model and connects its worker.
+    async fn warm_worker(&self, model_id: &'static str) -> (WorkerBootstrapPayload, Node) {
+        let number = self.outside.lock().unwrap().machines.len() + 1;
+        let coordinator = Arc::clone(&self.gateway.coordinator);
+        let request = tokio::spawn(async move { coordinator.acquire_worker(model_id, 0).await });
+        let machine = self.machine(number).await;
+        let worker = self.join(&machine).await;
+        request.await.unwrap().unwrap();
+        (machine, worker)
+    }
+
+    /// Lets the worker of a model look as if its last request had been long ago.
+    async fn let_idle(&self, model_id: &str) {
+        let coordinator = &self.gateway.coordinator;
+        let lease = coordinator.acquire_worker(model_id, 0).await.unwrap();
+        let worker = Arc::clone(&lease.worker);
+        drop(lease);
+        worker.last_active_ms.store(0, Ordering::SeqCst);
     }
 
     /// Connects the worker of a machine.
@@ -155,8 +215,19 @@ fn provider(outside: &Arc<Mutex<Outside>>) -> Router {
         .route(
             "/pods/{id}",
             delete(async move |Path(id): Path<String>| {
-                deleted.lock().unwrap().deleted.push(id);
-                StatusCode::NO_CONTENT
+                let answer = {
+                    let mut outside = deleted.lock().unwrap();
+                    let mut leases = outside.leases.values();
+                    let recorded = leases.any(|lease| lease["providerInstanceId"] == *id);
+                    outside.deletions.push((id.clone(), recorded));
+                    let silent = outside.silent_about.as_ref() == Some(&id);
+                    let answer = outside.deletion_answer.unwrap_or(StatusCode::NO_CONTENT);
+                    (!silent).then_some(answer)
+                };
+                match answer {
+                    Some(status) => status,
+                    None => pending().await,
+                }
             }),
         )
 }
@@ -273,6 +344,8 @@ async fn a_worker_on_a_machine_without_an_id_gets_no_more_requests() {
         assert!(Instant::now() < deadline, "the worker is still in use");
         sleep(Duration::from_millis(10)).await;
     }
+    // Nobody can delete its machine, so the worker has to end by itself
+    assert_eq!(worker.closed().await, Some(REFUSED));
     // The next request asks for a machine of its own
     let (status, body) = finished(cloud.gateway.ask(false)).await;
     assert_eq!(status, 503, "{body}");
@@ -288,7 +361,7 @@ async fn the_cleanup_at_startup_spares_the_machines_of_this_run() {
     // As if the Control Plane had answered the Gateway's first question only now
     let coordinator = &cloud.gateway.coordinator;
     coordinator.reconcile_persisted_leases().await.unwrap();
-    assert!(cloud.outside.lock().unwrap().deleted.is_empty());
+    assert!(cloud.outside.lock().unwrap().deletions.is_empty());
 
     cloud.join(&machine).await.answer_request().await;
     assert_eq!(finished(reply).await.0, 200);
@@ -321,4 +394,149 @@ async fn the_gateway_goes_by_its_own_records_when_a_worker_joins() {
     assert_eq!(listed.model_id, "model-1");
     assert_eq!(listed.provider_instance_id, "pod-1");
     assert_eq!(listed.inference_base_url, format!("tunnel://{worker_id}"));
+}
+
+#[tokio::test]
+async fn an_idle_machine_is_deleted_until_the_provider_confirms_it() {
+    let cloud = Cloud::start().await;
+    cloud.set(|outside| outside.deletion_answer = Some(StatusCode::INTERNAL_SERVER_ERROR));
+    let (machine, mut worker) = cloud.warm_worker("model-1").await;
+    cloud.let_idle("model-1").await;
+
+    // The worker ends in any case, and on some providers that ends its machine too
+    assert_eq!(worker.closed().await, Some(REFUSED));
+    assert!(!cloud.gateway.is_warm().await);
+    let refused = cloud.deletions(2).await;
+    assert!(refused.iter().all(|call| *call == recorded("pod-1")));
+
+    cloud.set(|outside| outside.deletion_answer = None);
+    cloud.lease_gone(&machine).await;
+}
+
+#[tokio::test]
+async fn a_machine_whose_worker_never_joins_is_deleted_until_the_provider_confirms_it() {
+    let timing = MachineTiming {
+        join: Duration::from_millis(100),
+        ..quick()
+    };
+    let outside = Outside {
+        deletion_answer: Some(StatusCode::INTERNAL_SERVER_ERROR),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, timing).await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    let (status, body) = finished(reply).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("pod-1"), "{body}");
+    assert_eq!(cloud.deletions(2).await[1], recorded("pod-1"));
+
+    // Too late
+    let mut worker = cloud.join(&machine).await;
+    assert_eq!(worker.closed().await, Some(REFUSED));
+    assert!(!cloud.gateway.is_warm().await);
+
+    cloud.set(|outside| outside.deletion_answer = None);
+    cloud.lease_gone(&machine).await;
+}
+
+#[tokio::test]
+async fn a_silent_provider_holds_up_only_the_machine_it_is_asked_about() {
+    let cloud = Cloud::start().await;
+    cloud.set(|outside| outside.silent_about = Some("pod-1".to_string()));
+    let (first, _worker) = cloud.warm_worker("model-1").await;
+    let (second, _worker) = cloud.warm_worker("model-2").await;
+
+    cloud.let_idle("model-1").await;
+    cloud.deletions(1).await;
+    cloud.let_idle("model-2").await;
+    cloud.lease_gone(&second).await;
+    let deletions = cloud.deletions(2).await;
+    assert_eq!(deletions, [recorded("pod-1"), recorded("pod-2")]);
+    let worker_id = first.worker_id.as_ref().unwrap();
+    cloud.set(|outside| assert!(outside.leases.contains_key(worker_id)));
+}
+
+#[tokio::test]
+async fn a_new_machine_that_the_provider_does_not_know_yet_is_not_gone() {
+    let cloud = Cloud::start().await;
+    cloud.set(|outside| outside.deletion_answer = Some(StatusCode::NOT_FOUND));
+    let (machine, _worker) = cloud.warm_worker("model-1").await;
+    cloud.let_idle("model-1").await;
+    let deletions = cloud.deletions(3).await;
+    assert!(deletions.iter().all(|call| *call == recorded("pod-1")));
+
+    cloud.set(|outside| outside.deletion_answer = None);
+    cloud.lease_gone(&machine).await;
+}
+
+#[tokio::test]
+async fn an_older_machine_that_the_provider_does_not_know_is_gone() {
+    let timing = MachineTiming {
+        settling: Duration::from_millis(500),
+        ..quick()
+    };
+    let outside = Outside {
+        deletion_answer: Some(StatusCode::NOT_FOUND),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, timing).await;
+    let (machine, _worker) = cloud.warm_worker("model-1").await;
+    sleep(timing.settling).await;
+    cloud.let_idle("model-1").await;
+    cloud.lease_gone(&machine).await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-1")]);
+}
+
+#[tokio::test]
+async fn an_idle_machine_without_an_id_is_deleted_as_soon_as_it_has_one() {
+    let cloud = Cloud::start().await;
+    cloud.set(|outside| outside.provider_is_slow = true);
+    let (machine, mut worker) = cloud.warm_worker("model-1").await;
+    cloud.let_idle("model-1").await;
+    assert_eq!(worker.closed().await, Some(REFUSED));
+
+    cloud.set(|outside| outside.provider_is_slow = false);
+    assert_eq!(cloud.deletions(1).await[0].0, "pod-1");
+    cloud.lease_gone(&machine).await;
+}
+
+#[tokio::test]
+async fn a_machine_is_deleted_when_its_worker_has_gone() {
+    let cloud = Cloud::start().await;
+    let (machine, worker) = cloud.warm_worker("model-1").await;
+    let address = format!("tunnel://{}", machine.worker_id.as_ref().unwrap());
+    cloud.lease(&machine, &address).await;
+    drop(worker);
+    cloud.lease_gone(&machine).await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-1")]);
+    assert!(!cloud.gateway.is_warm().await);
+}
+
+#[tokio::test]
+async fn a_leftover_machine_is_deleted_until_the_provider_confirms_it() {
+    let leftover = json!({
+        "workerId": "wrk-before",
+        "deploymentId": "dep-1",
+        "modelId": "model-1",
+        "providerId": "cloud",
+        "providerInstanceId": "pod-before",
+        "inferenceBaseUrl": "",
+        "engine": "mlx",
+        "idleTimeoutSec": 300,
+    });
+    let outside = Outside {
+        leases: BTreeMap::from([("wrk-before".to_string(), leftover)]),
+        deletion_answer: Some(StatusCode::INTERNAL_SERVER_ERROR),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    assert_eq!(cloud.deletions(2).await[1], recorded("pod-before"));
+
+    cloud.set(|outside| outside.deletion_answer = None);
+    cloud
+        .find("the end of the lease", |outside| {
+            outside.leases.is_empty().then_some(())
+        })
+        .await;
 }
