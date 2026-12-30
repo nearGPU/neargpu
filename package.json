@@ -31,5 +31,8 @@
     "@types/bun": "1.4.5",
     "oxlint": "1.97.0",
     "typescript": "7.0.2"
+  },
+  "patchedDependencies": {
+    "drizzle-orm@0.45.2": "patches/drizzle-orm@0.45.2.patch"
   }
 }

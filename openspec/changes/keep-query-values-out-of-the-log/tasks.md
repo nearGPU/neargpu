@@ -2,7 +2,7 @@
 
 ## 1. Failed queries in the log
 
-- [ ] 1.1 Patch drizzle-orm 0.45.2 so that its error holds no values (`patches/`, `package.json`, `bun.lock`), copy the patch into `infra/containers/control-plane.Dockerfile`, and add tests in `packages/db/src/query-error.test.ts` and `apps/control-plane/src/log.test.ts`, verifying `bun run check` passes
+- [x] 1.1 Patch drizzle-orm 0.45.2 so that its error holds no values (`patches/`, `package.json`, `bun.lock`), copy the patch into `infra/containers/control-plane.Dockerfile`, and add tests in `packages/db/src/query-error.test.ts` and `apps/control-plane/src/log.test.ts`, verifying `bun run check` passes
 
 ## Workflow follow-up
 

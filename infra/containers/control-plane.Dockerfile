@@ -3,6 +3,7 @@ FROM oven/bun:1-slim AS deps
 WORKDIR /app
 
 COPY package.json bun.lock tsconfig.json ./
+COPY patches ./patches
 COPY packages/db/package.json ./packages/db/package.json
 COPY apps/control-plane/package.json ./apps/control-plane/package.json
 
