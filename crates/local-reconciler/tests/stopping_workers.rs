@@ -142,6 +142,7 @@ fn bootstrap() -> WorkerBootstrapPayload {
         gang: None,
         gateway_control_url: "http://127.0.0.1:1".to_string(),
         join_token: "token-1".to_string(),
+        worker_id: None,
         cluster_token: None,
     }
 }

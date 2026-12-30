@@ -14,34 +14,43 @@ pub(crate) struct ApiStandIn {
 impl ApiStandIn {
     /// Answers every request with `status`, such as `404 Not Found`, and `body`.
     pub(crate) async fn answering(status: &str, body: &str) -> Self {
-        Self::start(Some(format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )))
-        .await
+        Self::answering_in_turn(&[(status, body)]).await
+    }
+
+    /// Gives one answer after the other, and the last one to all further requests.
+    pub(crate) async fn answering_in_turn(answers: &[(&str, &str)]) -> Self {
+        let answer = |(status, body): &(&str, &str)| {
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        Self::start(answers.iter().map(answer).collect()).await
     }
 
     /// Takes every request and never answers.
     pub(crate) async fn silent() -> Self {
-        Self::start(None).await
+        Self::start(Vec::new()).await
     }
 
-    async fn start(answer: Option<String>) -> Self {
+    async fn start(answers: Vec<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (arrived, requests) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut unanswered = Vec::new();
+            let mut count = 0;
             while let Ok((mut stream, _)) = listener.accept().await {
                 let Some(request) = read_request(&mut stream).await else {
                     continue;
                 };
-                match &answer {
+                match answers.get(count).or(answers.last()) {
                     Some(answer) => {
                         let _ = stream.write_all(answer.as_bytes()).await;
                     }
                     None => unanswered.push(stream),
                 }
+                count += 1;
                 let _ = arrived.send(request);
             }
         });
@@ -51,6 +60,11 @@ impl ApiStandIn {
     /// The next request, with its head and its body.
     pub(crate) async fn next_request(&mut self) -> String {
         self.requests.recv().await.expect("the stand-in has ended")
+    }
+
+    /// The requests that have arrived and that `next_request` has not returned.
+    pub(crate) fn other_requests(&mut self) -> usize {
+        std::iter::from_fn(|| self.requests.try_recv().ok()).count()
     }
 }
 

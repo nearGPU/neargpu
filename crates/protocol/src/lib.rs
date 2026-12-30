@@ -210,6 +210,10 @@ pub struct WorkerBootstrapPayload {
     pub gang: Option<GangBootstrapConfig>,
     pub gateway_control_url: String,
     pub join_token: String,
+    /// The worker's ID on a rented machine. The gateway chooses it, so that it can record the machine
+    /// before the worker joins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
     #[serde(default)]
     pub cluster_token: Option<String>,
 }
@@ -302,16 +306,21 @@ pub struct ProviderRecord {
 #[serde(rename_all = "camelCase")]
 pub struct PersistedWorkerLease {
     pub worker_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment_id: Option<String>,
     pub model_id: String,
     pub provider_id: String,
     pub provider_instance_id: String,
+    /// Empty until the worker has joined.
     pub inference_base_url: String,
+    /// SHA-256 of the token with which the machine's worker identifies itself, as 64 hex digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_token_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<EngineKind>,
     pub idle_timeout_sec: u64,
-    #[serde(default)]
+    /// Only in the Control Plane's answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<ProviderRecord>,
 }
 

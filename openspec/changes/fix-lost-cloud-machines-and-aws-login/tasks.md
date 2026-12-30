@@ -9,7 +9,7 @@
 ## 2. Records
 
 - [x] 2.1 Accept leases without an address and with a `joinTokenHash` in the Control Plane, and keep them when their deployment is deleted. Test the migration on a database with the old foreign key. Update `docs/api-reference.md`, verifying `bun run check` passes
-- [ ] 2.2 Let the Gateway choose the worker ID, take worker ID, model and deployment from its own records when a worker joins, write the lease right after the machine was created, and repeat a create call whose answer got lost with the same key. Test a worker that joins before the create call has returned, a Control Plane that refuses the first lease, and a lost answer, verifying `bun run check` passes
+- [x] 2.2 Let the Gateway choose the worker ID, take worker ID, model and deployment from its own records when a worker joins, write the lease right after the machine was created, and repeat a create call whose answer got lost with the same key. Test a worker that joins before the create call has returned, a Control Plane that refuses the first lease, and a lost answer, verifying `bun run check` passes
 
 ## 3. Deletion
 

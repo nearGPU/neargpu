@@ -1,0 +1,422 @@
+//! The machines that the gateway rents from cloud providers, and their leases at the Control Plane.
+//!
+//! A lease is all that a restarted gateway knows of a machine. So there is one from the moment the
+//! provider has returned the machine's ID until it has deleted the machine.
+
+use super::{ScaleToZeroCoordinator, WarmWorker, env_timeout_ms};
+use crate::tunnel::TunnelSession;
+use anyhow::{Context, Result, bail};
+use neargpu_protocol::{
+    EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderRecord,
+    WorkerBootstrapPayload,
+};
+use neargpu_provisioner::{InstanceHandle, build_provider_from_record};
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::watch, time::timeout};
+use tracing::{info, warn};
+
+/// The longest pause before the Control Plane gets a lease again that it did not take.
+const LONGEST_LEASE_PAUSE: Duration = Duration::from_secs(60);
+
+/// How long the gateway waits for others. Tests wait less.
+#[derive(Clone, Copy)]
+pub struct MachineTiming {
+    /// For the worker of a new machine to join
+    pub join: Duration,
+    /// Before the Control Plane gets a lease again that it did not take. Doubles with each failure.
+    pub lease_pause: Duration,
+}
+
+impl MachineTiming {
+    pub fn from_env() -> Self {
+        Self {
+            join: Duration::from_millis(env_timeout_ms("WORKER_JOIN_TIMEOUT_SEC", 180)),
+            lease_pause: Duration::from_secs(1),
+        }
+    }
+}
+
+/// The pause after this many failures in a row: `first`, and then twice as long each time.
+fn pause_after(failures: u32, first: Duration, longest: Duration) -> Duration {
+    let doubled = 2u32.saturating_pow(failures.saturating_sub(1));
+    first.saturating_mul(doubled).min(longest)
+}
+
+fn hash_of(join_token: &str) -> String {
+    format!("{:x}", Sha256::digest(join_token))
+}
+
+pub(super) fn is_http(address: &str) -> bool {
+    address.starts_with("http://") || address.starts_with("https://")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MachineState {
+    /// The worker has not joined yet.
+    Starting,
+    Ready,
+    /// Nobody needs the machine any more.
+    Deleting,
+    /// The provider has deleted the machine, or has never created it.
+    Gone,
+}
+
+#[derive(Clone)]
+struct Progress {
+    state: MachineState,
+    /// What the provider calls the machine. Unknown until it has answered the create call.
+    instance_id: Option<String>,
+    /// Where the worker answers requests. Empty until it has joined.
+    address: String,
+}
+
+/// A rented machine, from the call that creates it until the provider has deleted it.
+///
+/// Whether its worker is in rotation only changes while the slot of its model is locked, so that the
+/// slot and the machine's state always say the same.
+pub(super) struct CloudMachine {
+    /// Chosen by the gateway, like everything else here that a worker could also claim about itself
+    pub(super) worker_id: String,
+    pub(super) deployment_id: Option<String>,
+    pub(super) model_id: String,
+    pub(super) engine: Option<EngineKind>,
+    pub(super) provider: ProviderRecord,
+    /// The provider that a request has to ask for, as in `model@provider`, to get this machine
+    pub(super) explicit_target: Option<String>,
+    pub(super) max_concurrent: usize,
+    pub(super) idle_timeout_sec: u64,
+    /// SHA-256 of the token with which the machine's worker identifies itself
+    join_token_hash: Option<String>,
+    /// What the worker was started with, if this gateway has started it
+    bootstrap: Option<WorkerBootstrapPayload>,
+    progress: watch::Sender<Progress>,
+}
+
+impl CloudMachine {
+    /// A machine that the provider is about to create.
+    pub(super) fn new(
+        worker_id: String,
+        bootstrap: WorkerBootstrapPayload,
+        provider: ProviderRecord,
+        explicit_target: Option<String>,
+        max_concurrent: usize,
+        idle_timeout_sec: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            worker_id,
+            deployment_id: Some(bootstrap.deployment_id.clone()),
+            model_id: bootstrap.model_id.clone(),
+            engine: Some(bootstrap.engine.clone()),
+            provider,
+            explicit_target,
+            max_concurrent,
+            idle_timeout_sec,
+            join_token_hash: Some(hash_of(&bootstrap.join_token)),
+            bootstrap: Some(bootstrap),
+            progress: watch::Sender::new(Progress {
+                state: MachineState::Starting,
+                instance_id: None,
+                address: String::new(),
+            }),
+        })
+    }
+
+    /// A machine from an earlier run of the gateway, whose worker answers requests.
+    pub(super) fn from_lease(
+        lease: PersistedWorkerLease,
+        provider: ProviderRecord,
+        engine: Option<EngineKind>,
+        explicit_target: Option<String>,
+        max_concurrent: usize,
+        idle_timeout_sec: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            worker_id: lease.worker_id,
+            deployment_id: lease.deployment_id,
+            model_id: lease.model_id,
+            engine,
+            provider,
+            explicit_target,
+            max_concurrent,
+            idle_timeout_sec,
+            join_token_hash: lease.join_token_hash,
+            bootstrap: None,
+            progress: watch::Sender::new(Progress {
+                state: MachineState::Ready,
+                instance_id: Some(lease.provider_instance_id),
+                address: lease.inference_base_url,
+            }),
+        })
+    }
+
+    pub(super) fn state(&self) -> MachineState {
+        self.progress.borrow().state
+    }
+
+    pub(super) fn set_state(&self, state: MachineState) {
+        self.progress.send_modify(|progress| progress.state = state);
+    }
+
+    pub(super) fn instance_id(&self) -> Option<String> {
+        self.progress.borrow().instance_id.clone()
+    }
+
+    /// What the Control Plane should know about the machine: nothing before the provider has returned
+    /// its ID, and nothing once it is gone.
+    fn lease(&self, progress: &Progress) -> Option<serde_json::Value> {
+        if progress.state == MachineState::Gone {
+            return None;
+        }
+        let lease = PersistedWorkerLease {
+            worker_id: self.worker_id.clone(),
+            deployment_id: self.deployment_id.clone(),
+            model_id: self.model_id.clone(),
+            provider_id: self.provider.id.clone(),
+            provider_instance_id: progress.instance_id.clone()?,
+            inference_base_url: progress.address.clone(),
+            join_token_hash: self.join_token_hash.clone(),
+            engine: self.engine.clone(),
+            idle_timeout_sec: self.idle_timeout_sec.max(1),
+            provider: None,
+        };
+        Some(serde_json::to_value(lease).expect("a lease has only fields that JSON knows"))
+    }
+}
+
+impl ScaleToZeroCoordinator {
+    pub(super) fn machine_with_token(&self, join_token: &str) -> Option<Arc<CloudMachine>> {
+        let hash = hash_of(join_token);
+        self.machines
+            .iter()
+            .find(|machine| machine.join_token_hash.as_ref() == Some(&hash))
+            .map(|machine| Arc::clone(machine.value()))
+    }
+
+    /// What the worker of a machine starts with, until it has joined.
+    pub fn lookup_bootstrap(&self, join_token: &str) -> Option<WorkerBootstrapPayload> {
+        let machine = self.machine_with_token(join_token)?;
+        let starting = machine.state() == MachineState::Starting;
+        machine.bootstrap.clone().filter(|_| starting)
+    }
+
+    /// Takes in a worker that listens on an address of its own.
+    pub async fn register_node(&self, req: NodeRegistrationRequest) -> Result<bool> {
+        // A `tunnel://` address would send this worker's requests to another one
+        if !is_http(&req.inference_base_url) {
+            warn!(worker_id = %req.worker_id, "rejected node registration without an HTTP address");
+            return Ok(false);
+        }
+        let joined = self.take_in(&req, |_| req.inference_base_url.clone()).await;
+        Ok(joined.is_some())
+    }
+
+    /// Takes in a worker that is only reachable through its own connection to the gateway. Returns the
+    /// ID under which it is known here.
+    pub async fn register_tunnel(
+        &self,
+        req: &NodeRegistrationRequest,
+        session: &Arc<TunnelSession>,
+    ) -> Option<String> {
+        self.take_in(req, |worker_id| {
+            self.tunnels.open_worker_tunnel(worker_id, session);
+            format!("tunnel://{worker_id}")
+        })
+        .await
+    }
+
+    /// Lets a worker answer requests if it has the join token of a machine that waits for it. The rest
+    /// of its message counts for nothing, because the gateway knows better what the machine is for.
+    async fn take_in(
+        &self,
+        req: &NodeRegistrationRequest,
+        connect: impl FnOnce(&str) -> String,
+    ) -> Option<String> {
+        let Some(machine) = self.machine_with_token(&req.join_token) else {
+            warn!(worker_id = %req.worker_id, "rejected node registration with unknown join_token");
+            return None;
+        };
+        let slot = self.slot_for(&machine.model_id);
+        let mut guard = slot.lock().await;
+        if machine.state() != MachineState::Starting {
+            warn!(worker_id = %machine.worker_id, "rejected node registration with used join_token");
+            return None;
+        }
+        let address = connect(&machine.worker_id);
+        machine.progress.send_modify(|progress| {
+            progress.state = MachineState::Ready;
+            progress.address = address.clone();
+        });
+        guard
+            .workers
+            .push(Arc::new(WarmWorker::on_machine(&machine, address)));
+        let target = guard.target_state_mut(&machine.explicit_target);
+        target.provisioning_count = target.provisioning_count.saturating_sub(1);
+        target.last_provision_error = None;
+        guard.notify.notify_waiters();
+        Some(machine.worker_id.clone())
+    }
+
+    /// Looks after a machine from the moment its provider has returned its ID.
+    pub(super) fn machine_exists(self: &Arc<Self>, machine: &Arc<CloudMachine>, id: String) {
+        machine
+            .progress
+            .send_modify(|progress| progress.instance_id = Some(id));
+        tokio::spawn(Arc::clone(self).keep_lease(Arc::clone(machine), None));
+        tokio::spawn(Arc::clone(self).expect_worker(Arc::clone(machine)));
+    }
+
+    /// Goes on with a machine from an earlier run of the gateway.
+    pub(super) fn machine_found(self: &Arc<Self>, machine: &Arc<CloudMachine>) {
+        self.machines
+            .insert(machine.worker_id.clone(), Arc::clone(machine));
+        let stored = machine.lease(&machine.progress.borrow());
+        tokio::spawn(Arc::clone(self).keep_lease(Arc::clone(machine), stored));
+    }
+
+    /// Forgets a machine whose create call has failed. A worker that has joined all the same gets no
+    /// more requests, because nobody could ever delete its machine.
+    pub(super) async fn machine_not_created(&self, machine: &CloudMachine) {
+        let slot = self.slot_for(&machine.model_id);
+        let mut guard = slot.lock().await;
+        self.machines.remove(&machine.worker_id);
+        if machine.state() == MachineState::Ready {
+            warn!(
+                worker_id = %machine.worker_id,
+                provider_id = %machine.provider.id,
+                "a worker runs on a machine whose ID the provider has not returned"
+            );
+            guard.workers.retain(|w| w.worker_id != machine.worker_id);
+            // It took the place of the replica that is still being started
+            guard
+                .target_state_mut(&machine.explicit_target)
+                .provisioning_count += 1;
+        }
+        machine.set_state(MachineState::Gone);
+    }
+
+    /// Writes the lease of a machine whenever something in it has changed, and deletes it once the
+    /// machine is gone. Repeats every call that fails. `stored` is what the Control Plane has already.
+    async fn keep_lease(
+        self: Arc<Self>,
+        machine: Arc<CloudMachine>,
+        stored: Option<serde_json::Value>,
+    ) {
+        // `None` after a failed call, because nobody knows then what the Control Plane has
+        let mut stored = Some(stored);
+        let mut failures = 0;
+        let mut changes = machine.progress.subscribe();
+        loop {
+            let progress = changes.borrow_and_update().clone();
+            let lease = machine.lease(&progress);
+            if stored.as_ref() == Some(&lease) {
+                if progress.state == MachineState::Gone {
+                    return;
+                }
+                let _ = changes.changed().await;
+                continue;
+            }
+            match self.store_lease(&machine.worker_id, lease.as_ref()).await {
+                Ok(()) => {
+                    stored = Some(lease);
+                    failures = 0;
+                }
+                Err(err) => {
+                    stored = None;
+                    failures += 1;
+                    let pause = pause_after(failures, self.timing.lease_pause, LONGEST_LEASE_PAUSE);
+                    warn!(
+                        worker_id = %machine.worker_id,
+                        instance_id = %progress.instance_id.unwrap_or_default(),
+                        error = %format!("{err:#}"),
+                        retry_in = ?pause,
+                        "the control plane has not taken the change of a worker lease"
+                    );
+                    let _ = timeout(pause, changes.changed()).await;
+                }
+            }
+        }
+    }
+
+    /// Writes a lease, or deletes it if there is none any more.
+    pub(super) async fn store_lease(
+        &self,
+        worker_id: &str,
+        lease: Option<&serde_json::Value>,
+    ) -> Result<()> {
+        let leases = format!("{}/internal/leases", self.control_plane_url);
+        let request = match lease {
+            Some(lease) => self.http.post(leases).json(lease),
+            None => self.http.delete(format!("{leases}/{worker_id}")),
+        };
+        request
+            .header("x-internal-secret", &self.internal_secret)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Gives a machine up if its worker has not joined in time.
+    async fn expect_worker(self: Arc<Self>, machine: Arc<CloudMachine>) {
+        let mut changes = machine.progress.subscribe();
+        let joined = changes.wait_for(|progress| progress.state != MachineState::Starting);
+        if timeout(self.timing.join, joined).await.is_ok() {
+            return;
+        }
+        {
+            let slot = self.slot_for(&machine.model_id);
+            let mut guard = slot.lock().await;
+            if machine.state() != MachineState::Starting {
+                return;
+            }
+            machine.set_state(MachineState::Deleting);
+            let target = guard.target_state_mut(&machine.explicit_target);
+            target.provisioning_count = target.provisioning_count.saturating_sub(1);
+            target.last_provision_error = Some(format!(
+                "spawned worker '{}' timed out before registering",
+                machine.instance_id().unwrap_or_default()
+            ));
+            guard.notify.notify_waiters();
+        }
+        warn!(
+            model_id = %machine.model_id,
+            worker_id = %machine.worker_id,
+            instance_id = %machine.instance_id().unwrap_or_default(),
+            "spawned cloud worker timed out before registering; terminating instance"
+        );
+        self.delete_machine(&machine).await;
+    }
+
+    pub(super) async fn delete_machine(&self, machine: &CloudMachine) {
+        match self.ask_provider_to_delete(machine).await {
+            Ok(()) => {
+                machine.set_state(MachineState::Gone);
+                self.machines.remove(&machine.worker_id);
+                info!(worker_id = %machine.worker_id, "deleted a rented machine");
+            }
+            Err(err) => warn!(
+                worker_id = %machine.worker_id,
+                instance_id = %machine.instance_id().unwrap_or_default(),
+                error = %format!("{err:#}"),
+                "failed deleting a rented machine"
+            ),
+        }
+    }
+
+    async fn ask_provider_to_delete(&self, machine: &CloudMachine) -> Result<()> {
+        let Some(instance_id) = machine.instance_id() else {
+            bail!("the provider has not returned the machine's ID yet");
+        };
+        let provider = build_provider_from_record(&machine.provider)
+            .await
+            .context("failed building the provider's client")?;
+        let handle = InstanceHandle {
+            provider_kind: machine.provider.kind.clone(),
+            instance_id,
+        };
+        provider.terminate(&handle).await?;
+        Ok(())
+    }
+}

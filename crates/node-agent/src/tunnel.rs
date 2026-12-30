@@ -1187,6 +1187,7 @@ mod tests {
                     gang: None,
                     gateway_control_url: format!("http://{ws_addr}"),
                     join_token: "join-1".to_string(),
+                    worker_id: None,
                     cluster_token: None,
                 }),
             };

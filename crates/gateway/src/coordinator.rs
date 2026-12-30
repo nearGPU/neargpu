@@ -1,13 +1,16 @@
+mod machines;
+
 use crate::tunnel::TunnelRegistry;
 use anyhow::{Context, Result, anyhow};
 use dashmap::DashMap;
+pub use machines::MachineTiming;
+use machines::{CloudMachine, MachineState, is_http};
 use neargpu_protocol::{
-    EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderKind, ProviderRecord,
-    ResolvedDeploymentTopology, WorkerBootstrapPayload,
+    EngineKind, PersistedWorkerLease, ProviderKind, ProviderRecord, ResolvedDeploymentTopology,
+    WorkerBootstrapPayload,
 };
 use neargpu_provisioner::{InstanceHandle, SpawnWorkerRequest, build_provider_from_record};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,20 +40,17 @@ fn env_timeout_ms(var_name: &str, default_secs: u64) -> u64 {
     secs.saturating_mul(1000)
 }
 
-#[derive(Default)]
-struct SpawnCorrelation {
-    state: std::sync::Mutex<SpawnCorrelationState>,
-}
-
-#[derive(Default)]
-struct SpawnCorrelationState {
-    spawned_instance_id: Option<String>,
-    registered_worker: Option<Arc<WarmWorker>>,
+/// What a worker runs on.
+enum WorkerHost {
+    /// One of our own machines, or several as a gang, as the IDs of the nodes separated by commas
+    Nodes(String),
+    /// A machine that is rented from a provider
+    Rented(Arc<CloudMachine>),
 }
 
 pub struct WarmWorker {
     pub worker_id: String,
-    provider_instance_id: std::sync::RwLock<String>,
+    host: WorkerHost,
     pub deployment_id: String,
     pub model_id: String,
     pub inference_base_url: String,
@@ -64,22 +64,33 @@ pub struct WarmWorker {
 }
 
 impl WarmWorker {
+    fn on_machine(machine: &Arc<CloudMachine>, address: String) -> Self {
+        Self {
+            worker_id: machine.worker_id.clone(),
+            host: WorkerHost::Rented(Arc::clone(machine)),
+            deployment_id: machine.deployment_id.clone().unwrap_or_default(),
+            model_id: machine.model_id.clone(),
+            inference_base_url: address,
+            engine: machine.engine.clone(),
+            provider_record: machine.provider.clone(),
+            explicit_target: machine.explicit_target.clone(),
+            max_concurrent: machine.max_concurrent,
+            idle_timeout_sec: machine.idle_timeout_sec,
+            in_flight: AtomicUsize::new(0),
+            last_active_ms: AtomicU64::new(now_epoch_ms()),
+        }
+    }
+
     pub fn mark_active(&self) {
         self.last_active_ms.store(now_epoch_ms(), Ordering::SeqCst);
     }
 
     pub fn provider_instance_id(&self) -> String {
-        self.provider_instance_id
-            .read()
-            .expect("provider_instance_id lock")
-            .clone()
-    }
-
-    pub fn set_provider_instance_id(&self, instance_id: String) {
-        *self
-            .provider_instance_id
-            .write()
-            .expect("provider_instance_id lock") = instance_id;
+        match &self.host {
+            WorkerHost::Nodes(node_ids) => node_ids.clone(),
+            // Missing while the provider has not yet answered the create call
+            WorkerHost::Rented(machine) => machine.instance_id().unwrap_or_default(),
+        }
     }
 }
 
@@ -93,16 +104,6 @@ impl Drop for ActiveWorkerLease {
         self.worker.in_flight.fetch_sub(1, Ordering::SeqCst);
         self.worker.mark_active();
     }
-}
-
-struct PendingJoin {
-    target_provider: Option<String>,
-    provider_record: ProviderRecord,
-    max_concurrent: usize,
-    idle_timeout_sec: u64,
-    bootstrap: WorkerBootstrapPayload,
-    cancel_watchdog: Arc<Notify>,
-    spawn_correlation: Arc<SpawnCorrelation>,
 }
 
 struct TargetProvisionState {
@@ -204,7 +205,9 @@ pub struct ScaleToZeroCoordinator {
     upstream_header_timeout_ms: AtomicU64,
     upstream_stream_idle_timeout_ms: AtomicU64,
     slots: DashMap<String, Arc<Mutex<ModelSlot>>>,
-    pending_joins: DashMap<String, PendingJoin>,
+    /// Every rented machine that is not known to be gone, by the ID of its worker
+    machines: DashMap<String, Arc<CloudMachine>>,
+    timing: MachineTiming,
     reconcile_lock: Mutex<()>,
     pub tunnels: Arc<TunnelRegistry>,
 }
@@ -215,6 +218,22 @@ impl ScaleToZeroCoordinator {
         internal_secret: String,
         gateway_control_url: String,
         cluster_token: String,
+    ) -> Arc<Self> {
+        Self::with_timing(
+            control_plane_url,
+            internal_secret,
+            gateway_control_url,
+            cluster_token,
+            MachineTiming::from_env(),
+        )
+    }
+
+    pub fn with_timing(
+        control_plane_url: String,
+        internal_secret: String,
+        gateway_control_url: String,
+        cluster_token: String,
+        timing: MachineTiming,
     ) -> Arc<Self> {
         let coord = Arc::new(Self {
             http: reqwest::Client::new(),
@@ -234,7 +253,8 @@ impl ScaleToZeroCoordinator {
                 300,
             )),
             slots: DashMap::new(),
-            pending_joins: DashMap::new(),
+            machines: DashMap::new(),
+            timing,
             reconcile_lock: Mutex::new(()),
             tunnels: TunnelRegistry::new(),
         });
@@ -294,26 +314,22 @@ impl ScaleToZeroCoordinator {
         join_token: String,
         bootstrap: WorkerBootstrapPayload,
     ) {
-        self.pending_joins.insert(
+        let provider = ProviderRecord {
+            id: "test-prov".to_string(),
+            name: "Test".to_string(),
+            kind: ProviderKind::Runpod,
+            endpoint_url: None,
+            region: "us-east-1".to_string(),
+            credentials: None,
+            s3_endpoint_url: None,
+        };
+        let bootstrap = WorkerBootstrapPayload {
             join_token,
-            PendingJoin {
-                target_provider: None,
-                provider_record: ProviderRecord {
-                    id: "test-prov".to_string(),
-                    name: "Test".to_string(),
-                    kind: ProviderKind::Runpod,
-                    endpoint_url: None,
-                    region: "us-east-1".to_string(),
-                    credentials: None,
-                    s3_endpoint_url: None,
-                },
-                max_concurrent: 4,
-                idle_timeout_sec: 600,
-                bootstrap,
-                cancel_watchdog: Arc::new(Notify::new()),
-                spawn_correlation: Arc::new(SpawnCorrelation::default()),
-            },
-        );
+            ..bootstrap
+        };
+        let worker_id = format!("wrk-{}", Uuid::new_v4());
+        let machine = CloudMachine::new(worker_id.clone(), bootstrap, provider, None, 4, 600);
+        self.machines.insert(worker_id, machine);
     }
 
     fn slot_for(&self, model_id: &str) -> Arc<Mutex<ModelSlot>> {
@@ -339,79 +355,10 @@ impl ScaleToZeroCoordinator {
         !guard.matching_workers(target_provider).is_empty()
     }
 
-    pub fn lookup_bootstrap(&self, join_token: &str) -> Option<WorkerBootstrapPayload> {
-        self.pending_joins
-            .get(join_token)
-            .map(|p| p.bootstrap.clone())
-    }
-
-    async fn persist_worker_lease(&self, worker: &WarmWorker) {
-        if worker.provider_record.kind == ProviderKind::RemoteNode {
-            return;
-        }
-        let body = json!({
-            "workerId": worker.worker_id,
-            "deploymentId": worker.deployment_id,
-            "modelId": worker.model_id,
-            "providerId": worker.provider_record.id,
-            "providerInstanceId": worker.provider_instance_id(),
-            "inferenceBaseUrl": worker.inference_base_url,
-            "engine": worker.engine.as_ref().map(EngineKind::as_str),
-            "idleTimeoutSec": worker.idle_timeout_sec.max(1),
-        });
-        let res = self
-            .http
-            .post(format!("{}/internal/leases", self.control_plane_url))
-            .header("x-internal-secret", &self.internal_secret)
-            .timeout(Duration::from_secs(5))
-            .json(&body)
-            .send()
-            .await;
-
-        match res {
-            Ok(resp) if resp.status().is_success() => {}
-            Ok(resp) => {
-                warn!(
-                    worker_id = %worker.worker_id,
-                    status = %resp.status(),
-                    "control plane rejected worker lease persistence"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    worker_id = %worker.worker_id,
-                    error = %err,
-                    "failed persisting worker lease to control plane"
-                );
-            }
-        }
-    }
-
-    async fn delete_worker_lease(&self, worker_id: &str) {
-        let res = self
-            .http
-            .delete(format!(
-                "{}/internal/leases/{}",
-                self.control_plane_url, worker_id
-            ))
-            .header("x-internal-secret", &self.internal_secret)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
-
-        if let Err(err) = res {
-            warn!(
-                worker_id = %worker_id,
-                error = %err,
-                "failed deleting worker lease from control plane"
-            );
-        }
-    }
-
     /// Reconciles persisted `worker_leases` from the Control Plane on Gateway startup:
     /// - Re-adopts direct HTTP(S) workers whose `/health` endpoint returns 2xx.
     /// - Invokes `ComputeProvider::terminate` and deletes stale lease records for unreachable or orphaned cloud workers.
-    pub async fn reconcile_persisted_leases(&self) -> Result<ReconcileSummary> {
+    pub async fn reconcile_persisted_leases(self: &Arc<Self>) -> Result<ReconcileSummary> {
         let _reconcile_guard = self.reconcile_lock.lock().await;
 
         let parsed: LeasesListResponse = self
@@ -430,10 +377,11 @@ impl ScaleToZeroCoordinator {
         let mut summary = ReconcileSummary::default();
 
         for lease in parsed.leases {
-            let is_direct_http = lease.inference_base_url.starts_with("http://")
-                || lease.inference_base_url.starts_with("https://");
-
-            let is_healthy = if is_direct_http {
+            // This gateway has rented the machine itself, or has found it before
+            if self.machines.contains_key(&lease.worker_id) {
+                continue;
+            }
+            let is_healthy = if is_http(&lease.inference_base_url) {
                 let health_url =
                     format!("{}/health", lease.inference_base_url.trim_end_matches('/'));
                 match self
@@ -496,7 +444,7 @@ impl ScaleToZeroCoordinator {
                     ts.max_replicas = ts.max_replicas.max(max_replicas);
                 }
 
-                let resolved_engine = lease.engine.or_else(|| {
+                let resolved_engine = lease.engine.clone().or_else(|| {
                     targeted_topo
                         .as_ref()
                         .or(default_topo.as_ref())
@@ -504,29 +452,26 @@ impl ScaleToZeroCoordinator {
                         .map(|topo| topo.model.engine.clone())
                 });
 
-                if !guard.workers.iter().any(|w| w.worker_id == lease.worker_id) {
-                    info!(
-                        worker_id = %lease.worker_id,
-                        instance_id = %lease.provider_instance_id,
-                        model_id = %lease.model_id,
-                        "re-adopted reachable warm worker from persisted lease"
-                    );
-                    guard.workers.push(Arc::new(WarmWorker {
-                        worker_id: lease.worker_id,
-                        provider_instance_id: std::sync::RwLock::new(lease.provider_instance_id),
-                        deployment_id: lease.deployment_id.unwrap_or_default(),
-                        model_id: lease.model_id,
-                        inference_base_url: lease.inference_base_url,
-                        engine: resolved_engine,
-                        provider_record,
-                        explicit_target,
-                        max_concurrent,
-                        idle_timeout_sec: idle_override,
-                        in_flight: AtomicUsize::new(0),
-                        last_active_ms: AtomicU64::new(now_epoch_ms()),
-                    }));
-                    summary.readopted += 1;
-                }
+                info!(
+                    worker_id = %lease.worker_id,
+                    instance_id = %lease.provider_instance_id,
+                    model_id = %lease.model_id,
+                    "re-adopted reachable warm worker from persisted lease"
+                );
+                let address = lease.inference_base_url.clone();
+                let machine = CloudMachine::from_lease(
+                    lease,
+                    provider_record,
+                    resolved_engine,
+                    explicit_target,
+                    max_concurrent,
+                    idle_override,
+                );
+                self.machine_found(&machine);
+                guard
+                    .workers
+                    .push(Arc::new(WarmWorker::on_machine(&machine, address)));
+                summary.readopted += 1;
                 continue;
             }
 
@@ -571,63 +516,18 @@ impl ScaleToZeroCoordinator {
             }
 
             if can_delete_lease {
-                self.delete_worker_lease(&lease.worker_id).await;
+                if let Err(err) = self.store_lease(&lease.worker_id, None).await {
+                    warn!(
+                        worker_id = %lease.worker_id,
+                        error = %err,
+                        "failed deleting worker lease from control plane"
+                    );
+                }
                 summary.terminated += 1;
             }
         }
 
         Ok(summary)
-    }
-
-    pub async fn register_node(&self, req: NodeRegistrationRequest) -> Result<bool> {
-        let Some((_, pending)) = self.pending_joins.remove(&req.join_token) else {
-            warn!(worker_id = %req.worker_id, "rejected node registration with unknown join_token");
-            return Ok(false);
-        };
-        pending.cancel_watchdog.notify_one();
-
-        let target_key = pending.target_provider.clone();
-        let worker = {
-            let mut corr = pending
-                .spawn_correlation
-                .state
-                .lock()
-                .expect("spawn_correlation lock");
-            let effective_instance_id = corr
-                .spawned_instance_id
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| req.provider_instance_id.clone());
-            let wrk = Arc::new(WarmWorker {
-                worker_id: req.worker_id,
-                provider_instance_id: std::sync::RwLock::new(effective_instance_id),
-                deployment_id: req.deployment_id,
-                model_id: req.model_id.clone(),
-                inference_base_url: req.inference_base_url,
-                engine: Some(pending.bootstrap.engine),
-                provider_record: pending.provider_record,
-                explicit_target: pending.target_provider,
-                max_concurrent: pending.max_concurrent,
-                idle_timeout_sec: pending.idle_timeout_sec,
-                in_flight: AtomicUsize::new(0),
-                last_active_ms: AtomicU64::new(now_epoch_ms()),
-            });
-            corr.registered_worker = Some(Arc::clone(&wrk));
-            wrk
-        };
-
-        self.persist_worker_lease(&worker).await;
-
-        let slot = self.slot_for(&req.model_id);
-        let mut guard = slot.lock().await;
-        guard.workers.push(worker);
-        {
-            let ts = guard.target_state_mut(&target_key);
-            ts.provisioning_count = ts.provisioning_count.saturating_sub(1);
-            ts.last_provision_error = None;
-        }
-        guard.notify.notify_waiters();
-        Ok(true)
     }
 
     pub async fn heartbeat(&self, model_id: &str, worker_id: &str) {
@@ -1013,7 +913,7 @@ impl ScaleToZeroCoordinator {
                 .and_then(|c| c.s3_secret_access_key.clone())
                 .or_else(|| fb_creds.and_then(|c| c.s3_secret_access_key.clone()));
 
-            let join_token = Uuid::new_v4().to_string();
+            let worker_id = format!("wrk-{}", Uuid::new_v4());
             let bootstrap = WorkerBootstrapPayload {
                 deployment_id: topo.deployment.id.clone(),
                 model_id: topo.model.id.clone(),
@@ -1028,7 +928,8 @@ impl ScaleToZeroCoordinator {
                 lora_adapters: topo.lora_adapters.clone(),
                 gang: None,
                 gateway_control_url: self.gateway_control_url.clone(),
-                join_token: join_token.clone(),
+                join_token: Uuid::new_v4().to_string(),
+                worker_id: Some(worker_id.clone()),
                 cluster_token: Some(self.cluster_token.clone()),
             };
 
@@ -1055,7 +956,7 @@ impl ScaleToZeroCoordinator {
                         }
                         guard.workers.push(Arc::new(WarmWorker {
                             worker_id: worker_id.clone(),
-                            provider_instance_id: std::sync::RwLock::new(node_id),
+                            host: WorkerHost::Nodes(node_id),
                             deployment_id: topo.deployment.id,
                             model_id: topo.model.id.clone(),
                             inference_base_url: format!("tunnel://{worker_id}"),
@@ -1109,23 +1010,20 @@ impl ScaleToZeroCoordinator {
                 }
             };
 
-            let cancel_watchdog = Arc::new(Notify::new());
-            let spawn_correlation = Arc::new(SpawnCorrelation::default());
-            self.pending_joins.insert(
-                join_token.clone(),
-                PendingJoin {
-                    target_provider: target_key.clone(),
-                    provider_record: candidate.clone(),
-                    max_concurrent,
-                    idle_timeout_sec: idle_override,
-                    bootstrap: bootstrap.clone(),
-                    cancel_watchdog: Arc::clone(&cancel_watchdog),
-                    spawn_correlation: Arc::clone(&spawn_correlation),
-                },
+            let machine = CloudMachine::new(
+                worker_id.clone(),
+                bootstrap.clone(),
+                candidate.clone(),
+                target_key.clone(),
+                max_concurrent,
+                idle_override,
             );
+            self.machines
+                .insert(worker_id.clone(), Arc::clone(&machine));
 
             match provider
                 .spawn(&SpawnWorkerRequest {
+                    worker_id,
                     instance_type: topo.deployment.instance_type.clone(),
                     vram_required_mb: topo.model.vram_required_mb,
                     container_image: self.worker_image.clone(),
@@ -1140,75 +1038,13 @@ impl ScaleToZeroCoordinator {
                         instance_id = %handle.instance_id,
                         "spawned cloud GPU replica; awaiting worker registration"
                     );
-                    let early_registered = {
-                        let mut corr = spawn_correlation
-                            .state
-                            .lock()
-                            .expect("spawn_correlation lock");
-                        corr.spawned_instance_id = Some(handle.instance_id.clone());
-                        corr.registered_worker.clone()
-                    };
-                    if let Some(worker) = early_registered {
-                        if !handle.instance_id.trim().is_empty()
-                            && worker.provider_instance_id() != handle.instance_id
-                        {
-                            worker.set_provider_instance_id(handle.instance_id.clone());
-                            self.persist_worker_lease(&worker).await;
-                        }
-                        return Ok(());
-                    }
-
-                    let watchdog_coord = Arc::clone(self);
-                    let watchdog_join_token = join_token;
-                    let watchdog_model_id = topo.model.id.clone();
-                    let watchdog_target_key = target_key;
-                    let watchdog_provider_rec = candidate;
-                    let join_timeout = std::env::var("WORKER_JOIN_TIMEOUT_SEC")
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .map(Duration::from_secs)
-                        .unwrap_or_else(|| Duration::from_secs(180));
-
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _ = cancel_watchdog.notified() => return,
-                            _ = tokio::time::sleep(join_timeout) => {}
-                        }
-                        if watchdog_coord
-                            .pending_joins
-                            .remove(&watchdog_join_token)
-                            .is_some()
-                        {
-                            warn!(
-                                model_id = %watchdog_model_id,
-                                instance_id = %handle.instance_id,
-                                "spawned cloud worker timed out before registering; terminating instance"
-                            );
-                            {
-                                let slot = watchdog_coord.slot_for(&watchdog_model_id);
-                                let mut g = slot.lock().await;
-                                let ts = g.target_state_mut(&watchdog_target_key);
-                                ts.provisioning_count = ts.provisioning_count.saturating_sub(1);
-                                ts.last_provision_error = Some(format!(
-                                    "spawned worker '{}' timed out before registering",
-                                    handle.instance_id
-                                ));
-                                g.notify.notify_waiters();
-                            }
-                            if let Ok(prov) =
-                                build_provider_from_record(&watchdog_provider_rec).await
-                            {
-                                let _ = prov.terminate(&handle).await;
-                            }
-                        }
-                    });
-
+                    self.machine_exists(&machine, handle.instance_id);
                     return Ok(());
                 }
                 Err(err) => {
-                    self.pending_joins.remove(&join_token);
+                    self.machine_not_created(&machine).await;
                     let msg = format!(
-                        "provider '{}' ({:?}) spawn failed: {err}",
+                        "provider '{}' ({:?}) spawn failed: {err:#}",
                         candidate.id, candidate.kind
                     );
                     warn!(model_id = %topo.model.id, "{}", msg);
@@ -1240,10 +1076,17 @@ impl ScaleToZeroCoordinator {
                     for w in guard.workers.drain(..) {
                         let active = w.in_flight.load(Ordering::SeqCst);
                         let idle_ms = now.saturating_sub(w.last_active_ms.load(Ordering::SeqCst));
-                        if active == 0 && idle_ms >= w.idle_timeout_sec * 1000 {
-                            to_terminate.push(w);
-                        } else {
-                            keep.push(w);
+                        let is_idle = active == 0 && idle_ms >= w.idle_timeout_sec * 1000;
+                        match &w.host {
+                            // Without its ID, a machine cannot be deleted
+                            WorkerHost::Rented(machine)
+                                if is_idle && machine.instance_id().is_some() =>
+                            {
+                                machine.set_state(MachineState::Deleting);
+                                to_terminate.push(w);
+                            }
+                            WorkerHost::Nodes(_) if is_idle => to_terminate.push(w),
+                            _ => keep.push(w),
                         }
                     }
                     guard.workers = keep;
@@ -1258,38 +1101,18 @@ impl ScaleToZeroCoordinator {
                         idle_timeout_sec = expired.idle_timeout_sec,
                         "idle TTL reached -> scaling worker down to zero"
                     );
-                    if expired.provider_record.kind == ProviderKind::RemoteNode {
-                        if let Err(err) = self.tunnels.stop_standby_worker(&expired.worker_id).await
-                        {
-                            warn!(
-                                worker_id = %expired.worker_id,
-                                error = %err,
-                                "failed stopping standby tunnel worker"
-                            );
-                        }
-                        continue;
-                    }
-                    match build_provider_from_record(&expired.provider_record).await {
-                        Ok(provider) => {
-                            let handle = InstanceHandle {
-                                provider_kind: expired.provider_record.kind.clone(),
-                                instance_id: expired_instance_id.clone(),
-                            };
-                            match provider.terminate(&handle).await {
-                                Ok(_) => {
-                                    self.delete_worker_lease(&expired.worker_id).await;
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        instance_id = %expired_instance_id,
-                                        error = %err,
-                                        "provider termination call failed during scale-to-zero"
-                                    );
-                                }
+                    match &expired.host {
+                        WorkerHost::Rented(machine) => self.delete_machine(machine).await,
+                        WorkerHost::Nodes(_) => {
+                            if let Err(err) =
+                                self.tunnels.stop_standby_worker(&expired.worker_id).await
+                            {
+                                warn!(
+                                    worker_id = %expired.worker_id,
+                                    error = %err,
+                                    "failed stopping standby tunnel worker"
+                                );
                             }
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "failed building provider client for termination");
                         }
                     }
                 }

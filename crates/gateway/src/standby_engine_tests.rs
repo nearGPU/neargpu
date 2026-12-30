@@ -4,7 +4,7 @@
 use crate::{
     auth_cache::AuthVerifier,
     build_worker_control_router,
-    coordinator::ScaleToZeroCoordinator,
+    coordinator::{MachineTiming, ScaleToZeroCoordinator},
     proxy::{PublicGatewayState, handle_anthropic_messages, handle_chat_completions},
 };
 use axum::{
@@ -30,96 +30,115 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-const PATIENCE: Duration = Duration::from_secs(5);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
 const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
 const CHAT: &str = "/v1/chat/completions";
 const MESSAGES: &str = "/v1/messages";
 
-/// A Gateway that serves one model on standby nodes.
-struct TestGateway {
-    address: SocketAddr,
-    coordinator: Arc<ScaleToZeroCoordinator>,
+/// A deployment of `model-1` on one provider.
+pub(crate) fn deployment_on(provider: ProviderRecord) -> ResolvedDeploymentTopology {
+    ResolvedDeploymentTopology {
+        deployment: DeploymentRecord {
+            id: "dep-1".to_string(),
+            model_id: "model-1".to_string(),
+            provider_id: provider.id.clone(),
+            fallback_provider_ids: vec![],
+            instance_type: "gpu".to_string(),
+            min_replicas: 0,
+            max_replicas: 1,
+            max_concurrent_per_worker: 4,
+            idle_timeout_sec: 300,
+            status: "ready".to_string(),
+        },
+        model: ModelRecord {
+            id: "model-1".to_string(),
+            display_name: "Model 1".to_string(),
+            hf_repo: "org/model-1".to_string(),
+            s3_uri: "s3://weights/model-1".to_string(),
+            format: "safetensors".to_string(),
+            engine: EngineKind::Mlx,
+            vram_required_mb: 1024,
+            engine_config: ModelEngineConfig {
+                context_length: 4096,
+                tool_call_grammar: true,
+                cache_reuse_tokens: 256,
+                speculative_decoding: None,
+                extra_args: vec![],
+            },
+        },
+        provider,
+        fallback_providers: vec![],
+        lora_adapters: vec![],
+    }
+}
+
+/// The part of a Control Plane that every request needs. It accepts any API key for `model-1`.
+pub(crate) fn control_plane_with(topology: ResolvedDeploymentTopology) -> Router {
+    Router::new()
+        .route(
+            "/internal/verify-key",
+            post(|| async {
+                Json(json!({
+                    "valid": true,
+                    "keyId": "key-1",
+                    "allowedModels": ["model-1"],
+                    "providerId": null,
+                }))
+            }),
+        )
+        .route(
+            "/internal/deployments/{model_id}",
+            get(move || async move { Json(topology) }),
+        )
+        .route(
+            "/internal/usage",
+            post(|| async { (StatusCode::CREATED, Json(json!({ "id": "usage-1" }))) }),
+        )
+}
+
+/// Starts a server on this machine and returns its address.
+pub(crate) async fn serve(app: Router) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    address
+}
+
+/// A Gateway that serves `model-1`.
+pub(crate) struct TestGateway {
+    pub(crate) address: SocketAddr,
+    pub(crate) coordinator: Arc<ScaleToZeroCoordinator>,
 }
 
 impl TestGateway {
     /// `endpoint_url` names the nodes that run the model, as in `gang://mac-0,mac-1`.
     async fn start(endpoint_url: &str) -> Self {
-        let topology = ResolvedDeploymentTopology {
-            deployment: DeploymentRecord {
-                id: "dep-1".to_string(),
-                model_id: "model-1".to_string(),
-                provider_id: "macs".to_string(),
-                fallback_provider_ids: vec![],
-                instance_type: "standby".to_string(),
-                min_replicas: 0,
-                max_replicas: 1,
-                max_concurrent_per_worker: 4,
-                idle_timeout_sec: 300,
-                status: "ready".to_string(),
-            },
-            model: ModelRecord {
-                id: "model-1".to_string(),
-                display_name: "Model 1".to_string(),
-                hf_repo: "org/model-1".to_string(),
-                s3_uri: "s3://weights/model-1".to_string(),
-                format: "safetensors".to_string(),
-                engine: EngineKind::Mlx,
-                vram_required_mb: 1024,
-                engine_config: ModelEngineConfig {
-                    context_length: 4096,
-                    tool_call_grammar: true,
-                    cache_reuse_tokens: 256,
-                    speculative_decoding: None,
-                    extra_args: vec![],
-                },
-            },
-            provider: ProviderRecord {
-                id: "macs".to_string(),
-                name: "Macs".to_string(),
-                kind: ProviderKind::RemoteNode,
-                endpoint_url: Some(endpoint_url.to_string()),
-                region: "lan".to_string(),
-                credentials: None,
-                s3_endpoint_url: None,
-            },
-            fallback_providers: vec![],
-            lora_adapters: vec![],
-        };
-        let control_plane = Router::new()
-            .route(
-                "/internal/verify-key",
-                post(|| async {
-                    Json(json!({
-                        "valid": true,
-                        "keyId": "key-1",
-                        "allowedModels": ["model-1"],
-                        "providerId": null,
-                    }))
-                }),
-            )
-            .route(
-                "/internal/deployments/{model_id}",
-                get(move || async move { Json(topology) }),
-            )
-            .route(
-                "/internal/leases",
-                get(|| async { Json(json!({ "leases": [] })) }),
-            )
-            .route(
-                "/internal/usage",
-                post(|| async { (StatusCode::CREATED, Json(json!({ "id": "usage-1" }))) }),
-            );
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let control_plane_url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, control_plane).await });
+        let topology = deployment_on(ProviderRecord {
+            id: "macs".to_string(),
+            name: "Macs".to_string(),
+            kind: ProviderKind::RemoteNode,
+            endpoint_url: Some(endpoint_url.to_string()),
+            region: "lan".to_string(),
+            credentials: None,
+            s3_endpoint_url: None,
+        });
+        let control_plane = control_plane_with(topology).route(
+            "/internal/leases",
+            get(|| async { Json(json!({ "leases": [] })) }),
+        );
+        Self::with_control_plane(control_plane, MachineTiming::from_env()).await
+    }
 
+    pub(crate) async fn with_control_plane(control_plane: Router, timing: MachineTiming) -> Self {
+        let control_plane_url = format!("http://{}", serve(control_plane).await);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let coordinator = ScaleToZeroCoordinator::new(
+        let coordinator = ScaleToZeroCoordinator::with_timing(
             control_plane_url.clone(),
             "secret".to_string(),
             format!("http://{address}"),
             "cluster-token".to_string(),
+            timing,
         );
         let gateway = Router::new()
             .route(CHAT, post(handle_chat_completions))
@@ -142,7 +161,8 @@ impl TestGateway {
         }
     }
 
-    async fn join(&self, node_id: &str) -> Node {
+    /// Opens a tunnel. The Gateway waits for a hello then.
+    pub(crate) async fn connect(&self) -> Node {
         let mut request = format!("ws://{}/internal/tunnel", self.address)
             .into_client_request()
             .unwrap();
@@ -151,7 +171,11 @@ impl TestGateway {
             .insert("x-cluster-token", HeaderValue::from_static("cluster-token"));
         let socket = TcpStream::connect(self.address).await.unwrap();
         let (socket, _) = client_async(request, socket).await.unwrap();
-        let mut node = Node { socket };
+        Node { socket }
+    }
+
+    async fn join(&self, node_id: &str) -> Node {
+        let mut node = self.connect().await;
         node.send(NodeToGatewayFrame::StandbyHello {
             node_id: node_id.to_string(),
             hostname: format!("{node_id}.local"),
@@ -173,7 +197,7 @@ impl TestGateway {
         }
     }
 
-    async fn is_warm(&self) -> bool {
+    pub(crate) async fn is_warm(&self) -> bool {
         self.coordinator.has_warm_worker("model-1").await
     }
 
@@ -183,7 +207,7 @@ impl TestGateway {
         nodes.into_iter().map(|n| (n.node_id, n.busy)).collect()
     }
 
-    fn ask(&self, stream: bool) -> JoinHandle<(u16, String)> {
+    pub(crate) fn ask(&self, stream: bool) -> JoinHandle<(u16, String)> {
         self.ask_at(CHAT, stream)
     }
 
@@ -204,7 +228,7 @@ impl TestGateway {
     }
 }
 
-async fn finished(reply: JoinHandle<(u16, String)>) -> (u16, String) {
+pub(crate) async fn finished(reply: JoinHandle<(u16, String)>) -> (u16, String) {
     timeout(PATIENCE, reply)
         .await
         .expect("the client is still waiting")
@@ -212,7 +236,7 @@ async fn finished(reply: JoinHandle<(u16, String)>) -> (u16, String) {
 }
 
 /// The worker's end of a tunnel. The test decides what it answers.
-struct Node {
+pub(crate) struct Node {
     socket: WebSocketStream<TcpStream>,
 }
 
@@ -223,7 +247,7 @@ struct Spawn {
 }
 
 impl Node {
-    async fn send(&mut self, frame: NodeToGatewayFrame) {
+    pub(crate) async fn send(&mut self, frame: NodeToGatewayFrame) {
         let text = serde_json::to_string(&frame).unwrap();
         self.socket.send(Message::Text(text.into())).await.unwrap();
     }
@@ -305,7 +329,7 @@ impl Node {
     }
 
     /// Answers the next request with a complete reply that is not streamed.
-    async fn answer_request(&mut self) {
+    pub(crate) async fn answer_request(&mut self) {
         let stream_id = self.expect_request().await;
         self.begin_reply(&stream_id, 200, "application/json", "{}")
             .await;

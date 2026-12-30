@@ -1,11 +1,13 @@
 use crate::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest, Termination, api_client,
-    read_termination,
+    CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest,
+    Termination, api_client, read_termination,
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use neargpu_protocol::ProviderKind;
 use serde_json::json;
+use std::time::Duration;
+use tracing::warn;
 
 /// Dedicated RunPod GPU Pod REST v2 Provider (`https://api.runpod.io/v2`).
 /// Provisions secure GPU container pods with `WORKER_BOOTSTRAP_JSON` and `WORKER_USE_TUNNEL=1`
@@ -23,6 +25,24 @@ impl RunPodProvider {
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
         }
+    }
+
+    /// Creates a pod, or finds the one that an earlier call with the same key has created.
+    async fn create_pod(
+        &self,
+        key: &str,
+        body: &serde_json::Value,
+    ) -> reqwest::Result<serde_json::Value> {
+        self.http
+            .post(format!("{}/pods", self.base_url))
+            .bearer_auth(&self.api_key)
+            .header("Idempotency-Key", key)
+            .json(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
     }
 }
 
@@ -59,19 +79,28 @@ impl ComputeProvider for RunPodProvider {
             }
         });
 
-        let resp: serde_json::Value = self
-            .http
-            .post(format!("{}/pods", self.base_url))
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .context("RunPod POST /pods failed")?
-            .error_for_status()?
-            .json()
-            .await?;
+        let mut attempt = 1;
+        let pod = loop {
+            let err = match self.create_pod(&req.worker_id, &body).await {
+                Ok(pod) => break pod,
+                Err(err) => err,
+            };
+            // Only a status from 400 to 499 says that there is no pod
+            let refused = err.status().is_some_and(|status| status.is_client_error());
+            if refused || attempt == CREATE_ATTEMPTS {
+                return Err(err).context("RunPod POST /pods failed");
+            }
+            warn!(
+                worker_id = %req.worker_id,
+                attempt,
+                error = %err,
+                "RunPod gave no clear answer to a create call; repeating it"
+            );
+            tokio::time::sleep(Duration::from_secs(attempt.into())).await;
+            attempt += 1;
+        };
 
-        let id = resp
+        let id = pod
             .get("id")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("RunPod response missing pod id"))?

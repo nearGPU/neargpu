@@ -16,8 +16,15 @@ use std::time::Duration;
 /// How long a provider may take to answer a call completely.
 pub(crate) const CALL_LIMIT: Duration = Duration::from_secs(30);
 
+/// How often a create call is sent at most. After a timeout, a broken connection or a server error,
+/// nobody knows whether there is a machine now. RunPod and EC2 then get the same call again, and
+/// return the machine if there is one.
+pub(crate) const CREATE_ATTEMPTS: u32 = 3;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpawnWorkerRequest {
+    /// Different for each machine. RunPod and EC2 recognize a repeated create call by it.
+    pub worker_id: String,
     pub instance_type: String,
     pub vram_required_mb: u32,
     pub container_image: String,
@@ -49,7 +56,8 @@ pub enum Termination {
     NotKnown,
 }
 
-/// Every call fails when the provider has not answered it within `CALL_LIMIT`.
+/// Every call fails when the provider has not answered it within `CALL_LIMIT`. Only `spawn` can take
+/// longer, where it repeats the call.
 #[async_trait]
 pub trait ComputeProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
@@ -166,9 +174,31 @@ mod tests {
             gang: None,
             gateway_control_url: "https://gw.example.com".to_string(),
             join_token: "join-uuid-1234".to_string(),
+            worker_id: Some("wrk-1".to_string()),
             cluster_token: Some("cluster-tok-xyz".to_string()),
         }
     }
+
+    fn sample_request() -> SpawnWorkerRequest {
+        SpawnWorkerRequest {
+            worker_id: "wrk-1".to_string(),
+            instance_type: "gpu".to_string(),
+            vram_required_mb: 24576,
+            container_image: "worker".to_string(),
+            bootstrap: sample_bootstrap(),
+        }
+    }
+
+    /// The providers that recognize a repeated create call, each with its answer when there is a machine.
+    const RECOGNIZE_REPEATS: [(ProviderKind, &str, &str); 2] = [
+        (ProviderKind::Runpod, "201 Created", r#"{"id":"machine-1"}"#),
+        (
+            ProviderKind::AwsEc2,
+            "200 OK",
+            "<RunInstancesResponse><instancesSet><item><instanceId>machine-1</instanceId></item>\
+             </instancesSet></RunInstancesResponse>",
+        ),
+    ];
 
     /// Every kind of provider that rents out machines.
     const CLOUDS: [ProviderKind; 5] = [
@@ -213,29 +243,65 @@ mod tests {
                 let (provider, machine) = cloud_at(&kind, &api.url).await;
                 let failed = tokio::spawn(async move {
                     match call {
-                        "spawn" => {
-                            let request = SpawnWorkerRequest {
-                                instance_type: "gpu".to_string(),
-                                vram_required_mb: 24576,
-                                container_image: "worker".to_string(),
-                                bootstrap: sample_bootstrap(),
-                            };
-                            provider.spawn(&request).await.is_err()
-                        }
+                        "spawn" => provider.spawn(&sample_request()).await.is_err(),
                         "status" => provider.status(&machine).await.is_err(),
                         _ => provider.terminate(&machine).await.is_err(),
                     }
                 });
-                api.next_request().await;
-
-                // From now on the driver does nothing but wait, so the clock can jump ahead
-                tokio::time::pause();
-                tokio::time::sleep(Duration::from_secs(25)).await;
-                assert!(!failed.is_finished(), "{kind:?}: {call} ended too early");
-                tokio::time::sleep(Duration::from_secs(6)).await;
-                assert!(failed.is_finished(), "{kind:?}: {call} is still waiting");
-                tokio::time::resume();
+                // Nobody knows then whether there is a machine, so these two get the call again
+                let repeats = call == "spawn" && RECOGNIZE_REPEATS.iter().any(|(k, ..)| *k == kind);
+                let attempts = if repeats { 3 } else { 1 };
+                for attempt in 1..=attempts {
+                    let name = format!("{kind:?}: {call}, attempt {attempt} of {attempts}");
+                    api.next_request().await;
+                    // From now on the driver does nothing but wait, so the clock can jump ahead
+                    tokio::time::pause();
+                    tokio::time::sleep(Duration::from_secs(25)).await;
+                    assert!(!failed.is_finished(), "{name} ended too early");
+                    assert_eq!(api.other_requests(), 0, "{name} ended too early");
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    assert_eq!(failed.is_finished(), attempt == attempts, "{name}");
+                    tokio::time::resume();
+                }
                 assert!(failed.await.unwrap(), "{kind:?}: {call} succeeded");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_call_whose_answer_got_lost_is_repeated_and_finds_the_same_machine() {
+        for (kind, status, body) in RECOGNIZE_REPEATS {
+            let answers = [("502 Bad Gateway", ""), (status, body)];
+            let mut api = ApiStandIn::answering_in_turn(&answers).await;
+            let (provider, machine) = cloud_at(&kind, &api.url).await;
+            let created = provider.spawn(&sample_request()).await.unwrap();
+            assert_eq!(created.instance_id, machine.instance_id, "{kind:?}");
+
+            let mut bodies = Vec::new();
+            for _ in answers {
+                let request = api.next_request().await;
+                let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                let key = match kind {
+                    ProviderKind::AwsEc2 => body.split('&').any(|p| p == "ClientToken=wrk-1"),
+                    _ => head
+                        .lines()
+                        .any(|l| l.eq_ignore_ascii_case("idempotency-key: wrk-1")),
+                };
+                assert!(key, "{kind:?}: {request}");
+                bodies.push(body.to_string());
+            }
+            assert_eq!(bodies[0], bodies[1], "{kind:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_call_that_the_provider_refuses_is_not_repeated() {
+        for (kind, ..) in RECOGNIZE_REPEATS {
+            for status in ["400 Bad Request", "401 Unauthorized", "409 Conflict"] {
+                let mut api = ApiStandIn::answering(status, "").await;
+                let (provider, _) = cloud_at(&kind, &api.url).await;
+                assert!(provider.spawn(&sample_request()).await.is_err());
+                assert_eq!(api.other_requests(), 1, "{kind:?}: {status}");
             }
         }
     }
@@ -305,6 +371,7 @@ mod tests {
             "akash-key".to_string(),
         );
         let req = SpawnWorkerRequest {
+            worker_id: "wrk-1".to_string(),
             instance_type: "h100".to_string(),
             vram_required_mb: 24576,
             container_image: "ghcr.io/org/worker-cuda:latest".to_string(),
@@ -423,6 +490,7 @@ mod tests {
 
         let handle = provider
             .spawn(&SpawnWorkerRequest {
+                worker_id: "wrk-1".to_string(),
                 instance_type: "NVIDIA RTX A6000".to_string(),
                 vram_required_mb: 24576,
                 container_image: "ghcr.io/org/worker-cuda:latest".to_string(),

@@ -1,4 +1,6 @@
 mod auth_cache;
+#[cfg(test)]
+mod cloud_machine_tests;
 mod coordinator;
 mod proxy;
 #[cfg(test)]
@@ -322,7 +324,23 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use crate::coordinator::compute_prefix_hash;
-    use neargpu_protocol::{EngineKind, ModelEngineConfig, WorkerBootstrapPayload};
+    use neargpu_protocol::{
+        EngineKind, ModelEngineConfig, PersistedWorkerLease, WorkerBootstrapPayload,
+    };
+
+    /// Returns the only lease of a stand-in Control Plane. The Gateway writes it as soon as the provider
+    /// has answered, which can be a moment after the worker has joined.
+    async fn only_lease(
+        leases: &tokio::sync::Mutex<Vec<PersistedWorkerLease>>,
+    ) -> PersistedWorkerLease {
+        for _ in 0..100 {
+            if let [lease] = leases.lock().await.as_slice() {
+                return lease.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} leases", leases.lock().await.len());
+    }
 
     #[tokio::test]
     async fn remote_worker_control_routes_enforce_cluster_token_and_consume_join_token() {
@@ -356,6 +374,7 @@ mod tests {
                 lora_adapters: vec![],
                 gateway_control_url: "https://gw.example.com".to_string(),
                 join_token: join_token.clone(),
+                worker_id: None,
                 cluster_token: Some("cluster-secret-token-42".to_string()),
                 gang: None,
             },
@@ -397,7 +416,22 @@ mod tests {
             .unwrap();
         assert_eq!(wrong_tok_res.status(), reqwest::StatusCode::UNAUTHORIZED);
 
-        // 3. Valid x-cluster-token + valid join_token -> 200 OK
+        // 3. The address of another worker's tunnel -> 401 Unauthorized (and does NOT consume join_token)
+        let mut foreign_tunnel = reg_payload.clone();
+        foreign_tunnel.inference_base_url = "tunnel://wrk-2".to_string();
+        let foreign_tunnel_res = client
+            .post(format!("http://{addr}/internal/nodes/register"))
+            .header("x-cluster-token", "cluster-secret-token-42")
+            .json(&foreign_tunnel)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            foreign_tunnel_res.status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+
+        // 4. Valid x-cluster-token + valid join_token -> 200 OK
         let valid_res = client
             .post(format!("http://{addr}/internal/nodes/register"))
             .header("x-cluster-token", "cluster-secret-token-42")
@@ -408,7 +442,7 @@ mod tests {
         assert_eq!(valid_res.status(), reqwest::StatusCode::OK);
         assert!(coord.has_warm_worker("qwen-coder").await);
 
-        // 4. Replaying consumed one-time join_token -> 401 Unauthorized
+        // 5. Replaying consumed one-time join_token -> 401 Unauthorized
         let replay_res = client
             .post(format!("http://{addr}/internal/nodes/register"))
             .header("x-cluster-token", "cluster-secret-token-42")
@@ -1014,9 +1048,10 @@ mod tests {
         {
             let lease_a = coord.acquire_worker("qwen-scale", 11).await.unwrap();
             assert_eq!(lease_a.worker.provider_record.id, "runpod-burst");
-            assert_eq!(broken_calls.load(Ordering::SeqCst), 1);
+            // A server error leaves open whether there is a pod, so the driver has asked again twice
+            assert_eq!(broken_calls.load(Ordering::SeqCst), 3);
             assert_eq!(spawned_pods.load(Ordering::SeqCst), 1);
-            assert_eq!(persisted_leases.lock().await.len(), 1);
+            only_lease(&persisted_leases).await;
         }
         // Wait for 1s idle timeout -> cloud pod is terminated and its persisted lease deleted
         for _ in 0..40 {
@@ -1144,8 +1179,8 @@ mod tests {
         let lease_2 = coord.acquire_worker("qwen-scale", 200).await.unwrap();
         assert_eq!(lease_2.worker.worker_id, lease_1.worker.worker_id);
 
-        // Wait for background overflow replica #2 to finish registering
-        for _ in 0..40 {
+        // Wait for background overflow replica #2 to finish registering, after the broken cloud's three calls
+        for _ in 0..240 {
             if coord.fleet_snapshot().await.len() == 2 {
                 break;
             }
@@ -1153,7 +1188,7 @@ mod tests {
         }
         assert_eq!(coord.fleet_snapshot().await.len(), 2);
         assert_eq!(spawned_pods.load(Ordering::SeqCst), 2); // pod_overflow_2 spawned!
-        assert_eq!(persisted_leases.lock().await.len(), 1); // only cloud pod persisted to worker_leases
+        only_lease(&persisted_leases).await; // only cloud pod persisted to worker_leases
 
         // Request #3 lands directly on the unsaturated cloud overflow replica #2!
         let lease_3 = coord.acquire_worker("qwen-scale", 300).await.unwrap();
@@ -1247,6 +1282,7 @@ mod tests {
                 provider_id: "runpod-reconcile".to_string(),
                 provider_instance_id: "pod_healthy_1".to_string(),
                 inference_base_url: format!("http://{live_wrk_addr}"),
+                join_token_hash: None,
                 engine: None,
                 idle_timeout_sec: 300,
                 provider: Some(runpod_record.clone()),
@@ -1258,6 +1294,7 @@ mod tests {
                 provider_id: "runpod-reconcile".to_string(),
                 provider_instance_id: "pod_orphan_77".to_string(),
                 inference_base_url: format!("http://127.0.0.1:{dead_port}"),
+                join_token_hash: None,
                 engine: None,
                 idle_timeout_sec: 300,
                 provider: Some(runpod_record.clone()),
@@ -1269,6 +1306,7 @@ mod tests {
                 provider_id: "runpod-reconcile".to_string(),
                 provider_instance_id: "pod_tunnel_88".to_string(),
                 inference_base_url: "tunnel://wrk-stale-tunnel-3".to_string(),
+                join_token_hash: None,
                 engine: None,
                 idle_timeout_sec: 300,
                 provider: Some(runpod_record.clone()),
@@ -3201,11 +3239,8 @@ mod tests {
         let fleet1 = coord.fleet_snapshot().await;
         assert_eq!(fleet1.len(), 1);
         assert_eq!(fleet1[0].provider_instance_id, "pod_real_v2_999");
-        {
-            let leases = persisted_leases.lock().await;
-            assert_eq!(leases.len(), 1);
-            assert_eq!(leases[0].provider_instance_id, "pod_real_v2_999");
-        }
+        let lease = only_lease(&persisted_leases).await;
+        assert_eq!(lease.provider_instance_id, "pod_real_v2_999");
 
         // Wait for 1s idle reaper -> terminates `pod_real_v2_999` (never `local-synthetic-container-uuid`)!
         for _ in 0..40 {
@@ -3250,11 +3285,8 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        {
-            let leases = persisted_leases.lock().await;
-            assert_eq!(leases.len(), 1);
-            assert_eq!(leases[0].provider_instance_id, "pod_real_race_777");
-        }
+        let lease = only_lease(&persisted_leases).await;
+        assert_eq!(lease.provider_instance_id, "pod_real_race_777");
 
         for _ in 0..40 {
             if !coord.has_warm_worker("qwen-cloud-race").await

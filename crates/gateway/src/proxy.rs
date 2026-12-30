@@ -1345,6 +1345,7 @@ mod tests {
                 gang: None,
                 gateway_control_url: "http://127.0.0.1:8081".to_string(),
                 join_token: "join-1".to_string(),
+                worker_id: None,
                 cluster_token: None,
             },
         );
@@ -1545,6 +1546,7 @@ mod tests {
                 gang: None,
                 gateway_control_url: "http://127.0.0.1:8081".to_string(),
                 join_token: "join-timeout".to_string(),
+                worker_id: None,
                 cluster_token: None,
             },
         );
@@ -1795,6 +1797,7 @@ mod tests {
                 gang: None,
                 gateway_control_url: "http://127.0.0.1:8081".to_string(),
                 join_token: "join-tel".to_string(),
+                worker_id: None,
                 cluster_token: None,
             },
         );

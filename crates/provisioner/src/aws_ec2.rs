@@ -1,10 +1,12 @@
 use crate::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest, Termination,
+    CALL_LIMIT, CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState,
+    SpawnWorkerRequest, Termination,
     aws_client::{AwsEndpointOptions, build_ec2_client_with_credentials},
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use aws_sdk_ec2::{
+    config::{retry::RetryConfig, timeout::TimeoutConfig},
     error::ProvideErrorMetadata,
     types::{InstanceType, ResourceType, ShutdownBehavior, Tag, TagSpecification},
 };
@@ -131,9 +133,19 @@ impl ComputeProvider for AwsEc2Provider {
             )
             .build();
 
+        // The SDK repeats the call by itself, so here the limit is for each attempt
+        let attempts = aws_sdk_ec2::config::Builder::new()
+            .retry_config(RetryConfig::standard().with_max_attempts(CREATE_ATTEMPTS))
+            .timeout_config(
+                TimeoutConfig::builder()
+                    .operation_attempt_timeout(CALL_LIMIT)
+                    .disable_operation_timeout()
+                    .build(),
+            );
         let resp = self
             .client
             .run_instances()
+            .client_token(&req.worker_id)
             .image_id(&self.ami_id)
             .instance_type(InstanceType::from(req.instance_type.as_str()))
             .min_count(1)
@@ -141,6 +153,8 @@ impl ComputeProvider for AwsEc2Provider {
             .user_data(user_data_b64)
             .instance_initiated_shutdown_behavior(ShutdownBehavior::Terminate)
             .tag_specifications(tag_spec)
+            .customize()
+            .config_override(attempts)
             .send()
             .await
             .context("ec2:RunInstances failed")?;
@@ -286,6 +300,7 @@ case "$WORKER_BOOTSTRAP_JSON" in *join-uuid-1234*) ;; *) echo "no bootstrap" >> 
                 .await
                 .unwrap();
         let request = SpawnWorkerRequest {
+            worker_id: "wrk-1".to_string(),
             instance_type: "g6e.xlarge".to_string(),
             vram_required_mb: 24576,
             container_image: "example.com/worker:1".to_string(),

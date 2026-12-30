@@ -738,6 +738,12 @@ impl TunnelRegistry {
         Err(anyhow!(failure))
     }
 
+    /// Lets requests reach a worker through its own connection to the gateway.
+    pub fn open_worker_tunnel(&self, worker_id: &str, session: &Arc<TunnelSession>) {
+        self.worker_sessions
+            .insert(worker_id.to_string(), Arc::clone(session));
+    }
+
     /// Whether a worker on standby nodes is still in use. It ends when one of its engines stops.
     pub fn has_standby_worker(&self, worker_id: &str) -> bool {
         self.standby_members_by_worker.contains_key(worker_id)
@@ -972,25 +978,13 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
                 .insert(node_id, Arc::clone(&record));
             registered_standby_record = Some(record);
         }
-        NodeToGatewayFrame::EphemeralHello { mut registration } => {
-            let worker_id = registration.worker_id.clone();
-            registration.inference_base_url = format!("tunnel://{worker_id}");
-            coord
-                .tunnels
-                .worker_sessions
-                .insert(worker_id.clone(), Arc::clone(&session));
-
-            match coord.register_node(registration).await {
-                Ok(true) => {
-                    info!(worker_id = %worker_id, "ephemeral tunnel worker registered READY");
-                    registered_ephemeral_worker_id = Some(worker_id);
-                }
-                _ => {
-                    coord.tunnels.worker_sessions.remove(&worker_id);
-                    let _ = ws_sink.send(Message::Close(None)).await;
-                    return;
-                }
-            }
+        NodeToGatewayFrame::EphemeralHello { registration } => {
+            let Some(worker_id) = coord.register_tunnel(&registration, &session).await else {
+                let _ = ws_sink.send(Message::Close(None)).await;
+                return;
+            };
+            info!(worker_id = %worker_id, "ephemeral tunnel worker registered READY");
+            registered_ephemeral_worker_id = Some(worker_id);
         }
         _ => {
             warn!("unexpected initial frame on /internal/tunnel");

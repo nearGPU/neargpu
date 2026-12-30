@@ -281,7 +281,10 @@ async fn main() -> Result<()> {
         serde_json::from_str(&bootstrap_raw).context("invalid WORKER_BOOTSTRAP_JSON")?;
     let provider_instance_id = std::env::var("PROVIDER_INSTANCE_ID")
         .unwrap_or_else(|_| format!("local-{}", Uuid::new_v4()));
-    let worker_id = format!("wrk-{}", Uuid::new_v4());
+    let worker_id = bootstrap
+        .worker_id
+        .clone()
+        .unwrap_or_else(|| format!("wrk-{}", Uuid::new_v4()));
 
     let cache_dir = PathBuf::from(
         std::env::var("WORKER_CACHE_DIR").unwrap_or_else(|_| ".data/worker-cache".to_string()),
@@ -427,6 +430,7 @@ mod tests {
             gang: None,
             gateway_control_url: "https://gw.example.com".to_string(),
             join_token: "tok-1".to_string(),
+            worker_id: None,
             cluster_token: Some("cluster-1".to_string()),
         };
 
