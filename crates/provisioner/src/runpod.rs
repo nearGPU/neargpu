@@ -2,7 +2,7 @@ use crate::{
     CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest,
     Termination, api_client, read_termination,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use neargpu_protocol::ProviderKind;
 use serde_json::json;
@@ -88,7 +88,7 @@ impl ComputeProvider for RunPodProvider {
             // Only a status from 400 to 499 says that there is no pod
             let refused = err.status().is_some_and(|status| status.is_client_error());
             if refused || attempt == CREATE_ATTEMPTS {
-                return Err(err).context("RunPod POST /pods failed");
+                return Err(err.into());
             }
             warn!(
                 worker_id = %req.worker_id,

@@ -468,6 +468,8 @@ A machine is `starting` until its worker has joined, `ready` as long as the work
 
 A machine with an `error` could not be deleted yet. The Gateway tries again on its own, at first after 5 seconds and later every 5 minutes. If the error can't go away by itself, for example because the API key was revoked, delete the machine at the provider yourself. The first value of the line is its ID there. Then delete its record with [`DELETE /internal/leases/:workerId`](./api-reference.md#internal-control-plane-endpoints-x-internal-secret) and restart the Gateway, which would otherwise go on trying.
 
+When a provider doesn't start a machine, the reply to the client names the provider. The Gateway's log can say more, such as the reason that AWS gives.
+
 Because public sign-up is closed on a hosted Control Plane, issue a scoped benchmark key once (`bun run ngpu keys create --name bench --models qwen3-coder-30b`) and pass `--api-key` and `--api-key-id` when running `@neargpu/bench` (`local-polyglot`, `swebench`, or `session-replay` across `1,2,4` concurrent streams):
 
 ```bash

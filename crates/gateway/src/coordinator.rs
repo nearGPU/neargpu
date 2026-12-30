@@ -855,7 +855,7 @@ impl ScaleToZeroCoordinator {
             if !self.knows_earlier_machines() {
                 if let Err(err) = self.ensure_earlier_machines_known().await {
                     attempt_errors.push(format!(
-                        "no cloud machine can start before the machines of an earlier run are known: {err:#}"
+                        "no cloud machine can start before the machines of an earlier run are known: {err}"
                     ));
                     break;
                 }
@@ -914,12 +914,17 @@ impl ScaleToZeroCoordinator {
                 }
                 Err(err) => {
                     self.machine_not_created(&machine).await;
-                    let msg = format!(
-                        "provider '{}' ({:?}) spawn failed: {err:#}",
-                        candidate.id, candidate.kind
+                    warn!(
+                        model_id = %topo.model.id,
+                        provider_id = %candidate.id,
+                        error = %format!("{err:#}"),
+                        "the provider has not created a machine"
                     );
-                    warn!(model_id = %topo.model.id, "{}", msg);
-                    attempt_errors.push(msg);
+                    // Clients get to see this, so it leaves out what the provider says about the account
+                    attempt_errors.push(format!(
+                        "provider '{}' ({:?}) spawn failed: {err}",
+                        candidate.id, candidate.kind
+                    ));
                     continue;
                 }
             }

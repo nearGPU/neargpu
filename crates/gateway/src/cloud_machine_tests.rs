@@ -685,6 +685,7 @@ async fn no_machine_is_rented_before_the_earlier_ones_are_known() {
     let (status, body) = finished(cloud.gateway.ask(false)).await;
     assert_eq!(status, 503, "{body}");
     assert!(body.contains("machines of an earlier run"), "{body}");
+    assert!(!body.contains("http://"), "{body}");
     assert_eq!(cloud.stranger().await.closed().await, Some(NOT_YET));
 
     // But the next request does, and gets the worker that has been running all the time
@@ -693,6 +694,43 @@ async fn no_machine_is_rented_before_the_earlier_ones_are_known() {
     assert_eq!(status, 200, "{body}");
     cloud.set(|outside| assert!(outside.machines.is_empty()));
     assert_eq!(cloud.stranger().await.closed().await, Some(REFUSED));
+}
+
+#[tokio::test]
+async fn a_client_learns_with_which_status_a_provider_has_refused_to_create_a_machine() {
+    let outside = Outside {
+        provider_refuses: true,
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let (status, body) = finished(cloud.gateway.ask(false)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("400 Bad Request"), "{body}");
+}
+
+#[tokio::test]
+async fn a_client_does_not_learn_what_a_provider_says_about_the_account() {
+    let answer = "<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>User: \
+        arn:aws:iam::123456789012:user/gateway is not authorized to perform: ec2:RunInstances\
+        </Message></Error></Errors><RequestID>request-1</RequestID></Response>";
+    let ec2 = serve(Router::new().fallback(async move || (StatusCode::FORBIDDEN, answer))).await;
+    let record = ProviderRecord {
+        id: "cloud".to_string(),
+        name: "Cloud".to_string(),
+        kind: ProviderKind::AwsEc2,
+        endpoint_url: Some(format!("http://{ec2}")),
+        region: "us-east-1".to_string(),
+        credentials: None,
+        s3_endpoint_url: None,
+    };
+    let outside = Arc::default();
+    let control_plane = control_plane_with(deployment_on(record.clone()));
+    let control_plane = control_plane.merge(lease_routes(&outside, record));
+    let gateway = TestGateway::with_control_plane(control_plane, quick()).await;
+    let (status, body) = finished(gateway.ask(false)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("ec2:RunInstances failed"), "{body}");
+    assert!(!body.contains("123456789012"), "{body}");
 }
 
 #[tokio::test]
