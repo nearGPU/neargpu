@@ -94,6 +94,25 @@ export async function defaultSpawnCommand(req: SpawnCommandRequest): Promise<num
   }
 }
 
+/**
+ * Node's `fetch` marks every request with `Sec-Fetch-Mode`, as browsers do. The Control Plane then
+ * takes a login for one from a web page, and refuses it unless an `Origin` says which. Bun marks
+ * nothing, so there a login also works at another address than the Control Plane's own.
+ */
+function loginHeaders(controlPlaneUrl: string): Record<string, string> {
+  const json = { "Content-Type": "application/json" };
+  return process.versions.bun ? json : { ...json, Origin: new URL(controlPlaneUrl).origin };
+}
+
+/** What the Control Plane says about a refused login, and what to do about a wrong address. */
+function refusal(body: Record<string, unknown>): string {
+  const hint =
+    body.code === "INVALID_ORIGIN"
+      ? ". Log in with the address that the Control Plane has as BETTER_AUTH_URL"
+      : "";
+  return `${JSON.stringify(body)}${hint}`;
+}
+
 function createDefaultDeps(): CliDeps {
   return {
     fetchImpl: globalThis.fetch,
@@ -597,25 +616,25 @@ export async function runNgpuCli(
       if (forceSignUp) {
         authRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/sign-up/email`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: loginHeaders(cfg.controlPlaneUrl),
           body: JSON.stringify({ name: displayName, email, password }),
         });
       } else {
         authRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/sign-in/email`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: loginHeaders(cfg.controlPlaneUrl),
           body: JSON.stringify({ email, password }),
         });
         if (!authRes.ok && opts.name) {
           const signUpRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/sign-up/email`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: loginHeaders(cfg.controlPlaneUrl),
             body: JSON.stringify({ name: displayName, email, password }),
           });
           if (!signUpRes.ok) {
             // The password may be mistyped or the account may be missing: only both answers tell.
-            const signInBody = JSON.stringify(await readJsonSafe(authRes));
-            const signUpBody = JSON.stringify(await readJsonSafe(signUpRes));
+            const signInBody = refusal(await readJsonSafe(authRes));
+            const signUpBody = refusal(await readJsonSafe(signUpRes));
             throw new Error(
               `Authentication failed (${authRes.status}): ${signInBody}. Signing up failed too (${signUpRes.status}): ${signUpBody}`,
             );
@@ -626,7 +645,7 @@ export async function runNgpuCli(
 
       const authBody = await readJsonSafe(authRes);
       if (!authRes.ok) {
-        throw new Error(`Authentication failed (${authRes.status}): ${JSON.stringify(authBody)}`);
+        throw new Error(`Authentication failed (${authRes.status}): ${refusal(authBody)}`);
       }
 
       const bearerToken =

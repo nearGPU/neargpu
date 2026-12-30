@@ -308,6 +308,75 @@ describe("@neargpu/cli (`ngpu`)", () => {
     }
   });
 
+  // npm installs the CLI for Node, whose `fetch` sends other headers than Bun's. The Control Plane
+  // runs as a program of its own, because Better Auth checks no origins inside `bun test`.
+  test.skipIf(Bun.which("node") === null)(
+    "logs in when Node runs the published bundle",
+    async () => {
+      const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-node-"));
+      const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+      const { port } = free;
+      await free.stop(true);
+      const env = { PATH: process.env.PATH, HOME: tmp, NGPU_CONFIG_PATH: join(tmp, "config.json") };
+      const controlPlane = Bun.spawn([process.execPath, "src/server.ts"], {
+        cwd: join(import.meta.dir, "../../../apps/control-plane"),
+        env: {
+          ...env,
+          CONTROL_PLANE_PORT: String(port),
+          DATABASE_URL: "memory://",
+          SEED_LOCAL_DEFAULTS: "0",
+          BETTER_AUTH_SECRET: "cli-test-secret-with-minimum-32-characters!!",
+          INTERNAL_CONTROL_SECRET: "cli-internal-secret",
+        },
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      try {
+        let output = "";
+        for await (const chunk of controlPlane.stdout) {
+          output += new TextDecoder().decode(chunk);
+          if (output.includes("listening on")) break;
+        }
+        const built = await Bun.build({
+          entrypoints: [join(import.meta.dir, "bin.ts")],
+          target: "node",
+          outdir: tmp,
+        });
+        const login = async (host: string, ...flags: string[]) => {
+          const ngpu = Bun.spawn({
+            cmd: [
+              "node",
+              built.outputs[0]!.path,
+              "login",
+              `--control-plane-url=http://${host}:${port}`,
+              "--email=owner@example.com",
+              "--password=StrongOperatorPassword123!",
+              ...flags,
+            ],
+            env,
+            stdout: "ignore",
+            stderr: "pipe",
+          });
+          return { err: await new Response(ngpu.stderr).text(), exitCode: await ngpu.exited };
+        };
+
+        expect(await login("127.0.0.1", "--sign-up")).toEqual({ exitCode: 0, err: "" });
+        expect(await login("127.0.0.1")).toEqual({ exitCode: 0, err: "" });
+        expect((await loadConfig(env.NGPU_CONFIG_PATH, {})).token).toBeString();
+
+        // The Control Plane knows itself as 127.0.0.1
+        const elsewhere = await login("localhost");
+        expect(elsewhere.exitCode).toBe(1);
+        expect(elsewhere.err).toContain("BETTER_AUTH_URL");
+      } finally {
+        controlPlane.kill();
+        await controlPlane.exited;
+        await rm(tmp, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
   test("manages providers, models push (seed-s3), fallback deployments, keys, node join, fleet, and usage", async () => {
     const tmp = await mkdtemp(join(tmpdir(), "ngpu-cli-ops-"));
     const configPath = join(tmp, "config.json");
