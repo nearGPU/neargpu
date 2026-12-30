@@ -493,7 +493,8 @@ async fn the_cleanup_at_startup_spares_the_machines_of_this_run() {
     coordinator.reconcile_persisted_leases().await.unwrap();
     assert!(cloud.outside.lock().unwrap().deletions.is_empty());
 
-    cloud.join(&machine).await.answer_request().await;
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
     assert_eq!(finished(reply).await.0, 200);
 }
 
@@ -882,7 +883,8 @@ async fn a_new_machine_takes_over_from_a_worker_that_does_not_return() {
 
     let second = cloud.machine(2).await;
     assert!(lost.elapsed() >= timing.reconnect);
-    cloud.join(&second).await.answer_request().await;
+    let mut other = cloud.join(&second).await;
+    other.answer_request().await;
     assert_eq!(finished(reply).await.0, 200);
     cloud.lease_gone(&machine).await;
     assert_eq!(cloud.deletions(1).await, [recorded("pod-1")]);
@@ -918,7 +920,8 @@ async fn an_older_error_does_not_fail_a_request_that_has_waited_for_a_lost_worke
     cloud.shown("reconnecting").await;
     let reply = cloud.gateway.ask(false);
     let third = cloud.machine(3).await;
-    cloud.join(&third).await.answer_request().await;
+    let mut other = cloud.join(&third).await;
+    other.answer_request().await;
     assert_eq!(finished(reply).await.0, 200);
 }
 
@@ -984,7 +987,8 @@ async fn a_worker_that_a_request_waits_for_is_not_idle() {
     // The Gateway looks for idle workers every second
     record.last_active_ms.store(0, Ordering::SeqCst);
     sleep(Duration::from_millis(1500)).await;
-    cloud.join(&machine).await.answer_request().await;
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
     assert_eq!(finished(reply).await.0, 200);
     assert_eq!(record.in_flight.load(Ordering::SeqCst), 0);
 }
@@ -1162,7 +1166,8 @@ async fn a_machine_is_deleted_at_once_when_its_worker_reports_its_end() {
 
     let reply = cloud.gateway.ask(false);
     let second = cloud.machine(2).await;
-    cloud.join(&second).await.answer_request().await;
+    let mut other = cloud.join(&second).await;
+    other.answer_request().await;
     assert_eq!(finished(reply).await.0, 200);
 }
 

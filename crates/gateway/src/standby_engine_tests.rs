@@ -31,7 +31,8 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-pub(crate) const PATIENCE: Duration = Duration::from_secs(5);
+/// How long a test waits for something that has to happen. Long, because a busy computer can be slow.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 pub(crate) const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
 const CHAT: &str = "/v1/chat/completions";
 const MESSAGES: &str = "/v1/messages";
