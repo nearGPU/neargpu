@@ -7,7 +7,14 @@ use futures_util::{SinkExt, StreamExt};
 use neargpu_protocol::{
     EngineKind, GatewayToNodeFrame, ModelEngineConfig, NodeToGatewayFrame, WorkerBootstrapPayload,
 };
-use std::{net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{
+    future::poll_fn,
+    net::{SocketAddr, ToSocketAddrs},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    sync::Mutex,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -78,6 +85,26 @@ http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Engine).serve_forever()
 ' "$2"
 "#;
 
+/// Held while a test opens a socket or starts a worker. macOS opens a socket first and hides it from
+/// other programs after that. A worker that another test starts in between inherits it, and it stays
+/// open when the test closes it. Nobody then notices that a Gateway has gone away.
+static SOCKET_OR_WORKER: Mutex<()> = Mutex::new(());
+
+fn listen(address: impl ToSocketAddrs) -> TcpListener {
+    let _alone = SOCKET_OR_WORKER.lock().unwrap();
+    let listener = std::net::TcpListener::bind(address).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    TcpListener::from_std(listener).unwrap()
+}
+
+async fn accept(listener: &TcpListener) -> TcpStream {
+    let accepted = poll_fn(|context| {
+        let _alone = SOCKET_OR_WORKER.lock().unwrap();
+        listener.poll_accept(context)
+    });
+    accepted.await.unwrap().0
+}
+
 /// A storage with one small model. It counts how often the weights are requested, and holds them
 /// back until it is told to send them.
 struct Storage {
@@ -88,7 +115,7 @@ struct Storage {
 
 impl Storage {
     async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = listen("127.0.0.1:0");
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let (count, requested) = watch::channel(0);
         let (send_weights, may_send) = watch::channel(false);
@@ -200,6 +227,7 @@ impl Workplace {
     }
 
     fn run(&self, worker: &mut Command) -> Child {
+        let _alone = SOCKET_OR_WORKER.lock().unwrap();
         worker
             .env("WORKER_CACHE_DIR", self.dir.join("cache"))
             .env("LLAMA_SERVER_BIN", self.dir.join("engine.sh"))
@@ -290,8 +318,8 @@ struct Tunnel(WebSocketStream<TcpStream>);
 impl Tunnel {
     /// Waits for a worker to connect, and returns the first thing that it says.
     async fn accept(gateway: &TcpListener) -> (Self, NodeToGatewayFrame) {
-        let socket = timeout(PATIENCE, gateway.accept()).await;
-        let (socket, _) = socket.expect("no worker has connected").unwrap();
+        let socket = timeout(PATIENCE, accept(gateway)).await;
+        let socket = socket.expect("no worker has connected");
         let mut tunnel = Self(accept_async(socket).await.unwrap());
         let hello = tunnel.answer().await;
         (tunnel, hello)
@@ -448,7 +476,7 @@ async fn a_cloud_worker_stops_while_its_engine_loads() {
 async fn a_standby_worker_stops_while_its_engine_loads() {
     let storage = Storage::start().await;
     let workplace = Workplace::with_cached_weights("standby");
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     let worker = workplace.run_standby(&gateway);
     let mut node = Tunnel::of_standby_node(&gateway).await;
     node.spawn_engine("start", &storage).await;
@@ -460,7 +488,7 @@ async fn a_standby_worker_stops_while_its_engine_loads() {
 async fn a_standby_worker_gives_up_a_start_when_the_gateway_does() {
     let storage = Storage::start().await;
     let workplace = Workplace::with_cached_weights("gives-up");
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     let _worker = workplace.run_standby(&gateway);
     let mut node = Tunnel::of_standby_node(&gateway).await;
 
@@ -489,7 +517,7 @@ async fn a_standby_worker_gives_up_a_start_when_the_gateway_does() {
 async fn a_download_goes_on_when_its_start_is_given_up() {
     let mut storage = Storage::start().await;
     let workplace = Workplace::new("download");
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     let _worker = workplace.run_standby(&gateway);
     let mut node = Tunnel::of_standby_node(&gateway).await;
 
@@ -519,7 +547,7 @@ async fn a_download_goes_on_when_its_start_is_given_up() {
 async fn a_standby_worker_reports_an_engine_that_crashes_and_starts_another() {
     let storage = Storage::start().await;
     let workplace = Workplace::with_ready_engine("crash");
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     let _worker = workplace.run_standby(&gateway);
     let mut node = Tunnel::of_standby_node(&gateway).await;
 
@@ -560,7 +588,7 @@ async fn a_standby_worker_reports_an_engine_that_crashes_and_starts_another() {
 async fn a_cloud_worker_comes_back_with_its_model_loaded() {
     let storage = Storage::start().await;
     let workplace = Workplace::with_ready_engine("comes-back");
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     let address = gateway.local_addr().unwrap();
     let worker = workplace.run_in_the_cloud(address, &storage, 600);
     let tunnel = Tunnel::of_cloud_worker(&gateway).await;
@@ -569,7 +597,7 @@ async fn a_cloud_worker_comes_back_with_its_model_loaded() {
     // The Gateway restarts, and the worker tries in vain while it is away
     drop((tunnel, gateway));
     sleep(Duration::from_millis(1500)).await;
-    let gateway = TcpListener::bind(address).await.unwrap();
+    let gateway = listen(address);
     let mut tunnel = Tunnel::of_cloud_worker(&gateway).await;
     tunnel.request("hello").await;
     tunnel.expect_some_text().await;
@@ -583,7 +611,7 @@ async fn a_cloud_worker_comes_back_with_its_model_loaded() {
 async fn a_cloud_worker_ends_when_the_gateway_refuses_it() {
     let storage = Storage::start().await;
     let workplace = Workplace::with_ready_engine("refused");
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     let worker = workplace.run_in_the_cloud(gateway.local_addr().unwrap(), &storage, 600);
     let mut tunnel = Tunnel::of_cloud_worker(&gateway).await;
     let engine = workplace.next_engine().await;
@@ -595,14 +623,14 @@ async fn a_cloud_worker_ends_when_the_gateway_refuses_it() {
 async fn a_cloud_worker_ends_when_the_gateway_stays_away() {
     let storage = Storage::start().await;
     let workplace = Workplace::with_ready_engine("stays-away");
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     let worker = workplace.run_in_the_cloud(gateway.local_addr().unwrap(), &storage, 2);
     let tunnel = Tunnel::of_cloud_worker(&gateway).await;
     let engine = workplace.next_engine().await;
 
     let lost = Instant::now();
     drop(tunnel);
-    let another_try = timeout(PATIENCE, gateway.accept()).await;
+    let another_try = timeout(PATIENCE, accept(&gateway)).await;
     drop((
         another_try.expect("the worker has not tried again"),
         gateway,
@@ -614,7 +642,7 @@ async fn a_cloud_worker_ends_when_the_gateway_stays_away() {
 #[tokio::test]
 async fn a_cloud_worker_reports_an_engine_that_crashes_and_ends() {
     let storage = Storage::start().await;
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     for request in CRASHES {
         let workplace = Workplace::with_ready_engine(&request.replace(' ', "-"));
         let worker = workplace.run_in_the_cloud(gateway.local_addr().unwrap(), &storage, 600);
@@ -634,7 +662,7 @@ async fn a_cloud_worker_reports_an_engine_that_crashes_and_ends() {
 async fn a_cloud_worker_reports_that_it_was_asked_to_stop() {
     let storage = Storage::start().await;
     let workplace = Workplace::with_ready_engine("asked-to-stop");
-    let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = listen("127.0.0.1:0");
     let worker = workplace.run_in_the_cloud(gateway.local_addr().unwrap(), &storage, 600);
     let mut tunnel = Tunnel::of_cloud_worker(&gateway).await;
     let engine = workplace.next_engine().await;
