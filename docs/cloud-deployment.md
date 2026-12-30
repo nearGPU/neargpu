@@ -204,6 +204,8 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 
    Every cloud provider driver (`crates/provisioner`) boots workers with `WORKER_USE_TUNNEL=1` and `WORKER_BOOTSTRAP_JSON`, so **cloud GPU instances need zero inbound firewall ports** — workers dial outbound over HTTPS/WSS (`x-cluster-token`) to `GATEWAY_PUBLIC_CONTROL_URL`, pull sharded weights directly from your read-only R2/S3 credentials, and record their authoritative `provider_instance_id` in PostgreSQL `worker_leases` so Gateway restarts re-adopt active workers or terminate orphans without leaked GPU billing.
 
+   On RunPod and EC2, a machine also ends by itself once its worker has ended. On Akash, OpenStack and Prime Intellect, only the Gateway deletes machines. If it stays off while machines run there, delete them at the provider yourself.
+
    #### Provider A — Remote Apple Silicon Standby Pools & Thunderbolt Gangs (`--kind remote-node`)
 
    Pools existing Apple Silicon Macs over outbound WebSocket (`/internal/tunnel`) at `$0/hr` marginal compute cost:
@@ -234,6 +236,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
    - **Authentication:** Pass `--api-key "<RUNPOD_API_KEY>"` (encrypted in PostgreSQL) or set `RUNPOD_API_KEY` on the Gateway as a fallback.
    - **GPU sizing (`--instance-type` on `ngpu deployments create`):** Maps directly to RunPod's `gpu.id` string — for example `"NVIDIA L40S"`, `"NVIDIA RTX A6000"`, `"NVIDIA GeForce RTX 4090"`, or `"NVIDIA H100 80GB HBM3"`.
    - **Container & disk:** Boots `WORKER_CONTAINER_IMAGE` with `gpu.count = 1`, automatically sizes container disk to `max(40 GB, ceil(vramRequiredMb / 1024 * 2))`, and exposes zero inbound ports.
+   - **End of a pod:** RunPod deletes the pod by itself once the worker has ended. If the worker failed, RunPod first restarts it up to three times.
 
    ```bash
    bun run ngpu providers add \
@@ -256,6 +259,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
    - **Login and IAM permissions:** The Gateway logs in to EC2 with the provider's `--aws-access-key-id` / `--aws-secret-access-key`. Without them it uses the AWS credentials of its own environment, such as the task role on ECS. This IAM user or role requires `ec2:RunInstances`, `ec2:DescribeInstances`, `ec2:TerminateInstances`, and `ec2:CreateTags`. Instances are tagged automatically with `inference:managed=true`, `inference:deployment-id`, and `inference:model-id`.
    - **Storage keys are only for storage:** `--s3-access-key-id` / `--s3-secret-access-key` never sign a call to EC2, so an AWS role works next to R2 keys. Earlier versions used the storage keys for EC2 as well when a provider had no AWS keys. If yours relied on that, register it again under a new ID, with the same keys as AWS keys too, and create its deployments with that ID.
    - **Gateway AMI setting (`AWS_GPU_WORKER_AMI`):** Set `AWS_GPU_WORKER_AMI=<ami-id>` on the Gateway for your target `--region`. On boot, `cloud-init` runs `neargpu-node-agent` directly if preinstalled on `PATH` (set `WORKER_USE_TUNNEL=1` in `/etc/environment` when the Gateway is outside the VPC), or falls back automatically to `docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 -e WORKER_BOOTSTRAP_JSON "<WORKER_CONTAINER_IMAGE>"` (works out of the box on AWS Deep Learning Base GPU Ubuntu AMIs with Docker + NVIDIA Container Toolkit).
+   - **End of an instance:** The boot script shuts the instance down once the worker has ended or could not be started, and AWS then terminates it. This needs no call from the Gateway.
    - **VPC & Security Group:** `AwsEc2Provider` launches into the region's default VPC. With `WORKER_USE_TUNNEL=1`, the default security group requires **zero inbound rules** — only outbound HTTPS (`443`) to your Gateway, container registry, and R2/S3 bucket.
    - **GPU sizing (`--instance-type`):** Standard EC2 GPU instance types such as `g6.xlarge` (L4 24 GB), `g6e.xlarge` / `g6e.2xlarge` (L40S 48 GB), `g5.2xlarge` (A10G 24 GB), or `p5.48xlarge` (8x H100).
 

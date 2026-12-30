@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use aws_sdk_ec2::{
     error::ProvideErrorMetadata,
-    types::{InstanceType, ResourceType, Tag, TagSpecification},
+    types::{InstanceType, ResourceType, ShutdownBehavior, Tag, TagSpecification},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use neargpu_protocol::{ProviderKind, ProviderRuntimeCredentials, WorkerBootstrapPayload};
@@ -17,6 +17,9 @@ const BOOTSTRAP_MARKER_PREFIX: &str = "# WORKER_BOOTSTRAP_B64=";
 /// Renders an executable `#!/usr/bin/env bash` cloud-init script for Linux EC2 GPU instances
 /// that also embeds a deterministic `# WORKER_BOOTSTRAP_B64=` marker line so offline
 /// `neargpu-local-reconciler` can decode the payload without running Docker-in-Docker.
+///
+/// The script shuts the instance down when it ends, whether the worker has ended or never started.
+/// `spawn` starts instances so that AWS then deletes them, which works without the gateway.
 pub fn render_cloud_init_script(
     container_image: &str,
     bootstrap: &WorkerBootstrapPayload,
@@ -28,12 +31,13 @@ pub fn render_cloud_init_script(
         "#!/usr/bin/env bash\n\
 set -euo pipefail\n\
 {BOOTSTRAP_MARKER_PREFIX}{payload_b64}\n\
+trap 'shutdown -h now' EXIT\n\
 WORKER_BOOTSTRAP_JSON=\"$(printf '%s' '{payload_b64}' | base64 -d)\"\n\
 export WORKER_BOOTSTRAP_JSON\n\
 if command -v neargpu-node-agent >/dev/null 2>&1; then\n\
-  exec neargpu-node-agent\n\
+  neargpu-node-agent\n\
 else\n\
-  exec docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 -e WORKER_BOOTSTRAP_JSON \"{container_image}\"\n\
+  docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 -e WORKER_BOOTSTRAP_JSON \"{container_image}\"\n\
 fi\n"
     ))
 }
@@ -135,6 +139,7 @@ impl ComputeProvider for AwsEc2Provider {
             .min_count(1)
             .max_count(1)
             .user_data(user_data_b64)
+            .instance_initiated_shutdown_behavior(ShutdownBehavior::Terminate)
             .tag_specifications(tag_spec)
             .send()
             .await
@@ -202,5 +207,96 @@ impl ComputeProvider for AwsEc2Provider {
         answer.context("ec2:TerminateInstances failed")?;
         info!(instance_id = %handle.instance_id, "terminated EC2 GPU worker instance");
         Ok(Termination::Accepted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{test_server::ApiStandIn, tests::sample_bootstrap};
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    /// Runs the boot script on a machine that has these programs, each with the shell code it runs.
+    /// Returns the calls to them in their order, each followed by a note if it came without the
+    /// bootstrap.
+    fn boot(machine: &str, programs: &[(&str, &str)]) -> Vec<String> {
+        let dir =
+            std::env::temp_dir().join(format!("neargpu-boot-{}-{machine}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // This one is there in every case, so that the script never looks for the real one
+        for (name, code) in programs.iter().chain([&("shutdown", "")]) {
+            let program = dir.join(name);
+            let text = format!(
+                r#"#!/bin/sh
+echo "{name} $*" >> "$CALLS"
+case "$WORKER_BOOTSTRAP_JSON" in *join-uuid-1234*) ;; *) echo "no bootstrap" >> "$CALLS" ;; esac
+{code}
+"#
+            );
+            fs::write(&program, text).unwrap();
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let script = render_cloud_init_script("example.com/worker:1", &sample_bootstrap()).unwrap();
+        fs::write(dir.join("user-data"), script).unwrap();
+        Command::new("/bin/bash")
+            .arg(dir.join("user-data"))
+            // The system's own `shutdown` is in neither of its two folders here
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("CALLS", dir.join("calls"))
+            .output()
+            .unwrap();
+        let calls = fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        fs::remove_dir_all(&dir).unwrap();
+        calls.lines().map(str::to_string).collect()
+    }
+
+    const WORKER_IN_DOCKER: &str = "docker run --rm --gpus all -e WORKER_USE_TUNNEL=1 \
+                                    -e WORKER_BOOTSTRAP_JSON example.com/worker:1";
+
+    #[test]
+    fn the_boot_script_shuts_the_instance_down_once_the_worker_has_ended() {
+        for (machine, worker) in [("ends", "exit 0"), ("fails", "exit 125")] {
+            let calls = boot(machine, &[("docker", worker)]);
+            assert_eq!(calls, [WORKER_IN_DOCKER, "shutdown -h now"], "{machine}");
+        }
+    }
+
+    #[test]
+    fn the_boot_script_shuts_the_instance_down_when_no_worker_can_start() {
+        assert_eq!(boot("without-docker", &[]), ["shutdown -h now"]);
+    }
+
+    #[test]
+    fn an_installed_worker_is_preferred_and_ends_the_instance_too() {
+        let calls = boot("installed", &[("neargpu-node-agent", ""), ("docker", "")]);
+        assert_eq!(calls, ["neargpu-node-agent ", "shutdown -h now"]);
+    }
+
+    #[tokio::test]
+    async fn aws_deletes_an_instance_that_shuts_itself_down() {
+        let mut api = ApiStandIn::answering("400 Bad Request", "").await;
+        let creds = ProviderRuntimeCredentials {
+            aws_access_key_id: Some("key".to_string()),
+            aws_secret_access_key: Some("secret".to_string()),
+            ..Default::default()
+        };
+        let region = "us-east-1".to_string();
+        let provider =
+            AwsEc2Provider::new_with_credentials(Some(api.url.clone()), region, Some(&creds))
+                .await
+                .unwrap();
+        let request = SpawnWorkerRequest {
+            instance_type: "g6e.xlarge".to_string(),
+            vram_required_mb: 24576,
+            container_image: "example.com/worker:1".to_string(),
+            bootstrap: sample_bootstrap(),
+        };
+        let _ = provider.spawn(&request).await;
+        let sent = api.next_request().await;
+        assert!(sent.contains("Action=RunInstances"), "{sent}");
+        assert!(
+            sent.contains("InstanceInitiatedShutdownBehavior=terminate"),
+            "{sent}"
+        );
     }
 }

@@ -46,6 +46,13 @@ impl ComputeProvider for RunPodProvider {
                 "count": 1
             },
             "disk": disk_gb,
+            // The worker exits with 0 once nobody needs it, and RunPod then deletes the pod. After
+            // a failure, such as a download that broke off, it gets three more tries first.
+            "restarts": {
+                "policy": "ON_FAILURE",
+                "max": 3,
+                "terminateOnExit": true
+            },
             "env": {
                 "WORKER_BOOTSTRAP_JSON": bootstrap_str,
                 "WORKER_USE_TUNNEL": "1"

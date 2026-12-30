@@ -144,7 +144,7 @@ mod tests {
         net::TcpListener,
     };
 
-    fn sample_bootstrap() -> WorkerBootstrapPayload {
+    pub(crate) fn sample_bootstrap() -> WorkerBootstrapPayload {
         WorkerBootstrapPayload {
             deployment_id: "dep-1".to_string(),
             model_id: "qwen-coder".to_string(),
@@ -367,6 +367,10 @@ mod tests {
             assert_eq!(parsed_body["gpu"]["count"], 1);
             assert_eq!(parsed_body["disk"], 48);
             assert_eq!(parsed_body["env"]["WORKER_USE_TUNNEL"], "1");
+            assert_eq!(
+                parsed_body["restarts"],
+                serde_json::json!({ "policy": "ON_FAILURE", "max": 3, "terminateOnExit": true })
+            );
             assert!(
                 parsed_body["env"]["WORKER_BOOTSTRAP_JSON"]
                     .as_str()
