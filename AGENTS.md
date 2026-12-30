@@ -59,6 +59,7 @@ These change what other people or other machines can reach, cost money, or are s
 
 - Binding the Gateway or Control Plane to a network address, publishing it with portless or Tailscale, or turning on a sharing service such as Remote Login.
 - Registering a cloud provider or creating a deployment that can start paid GPUs.
+- Starting the release workflow without a dry run, or approving its deployment. A version on crates.io can't be taken back.
 - Uploading weights to a real S3 or R2 bucket.
 - Revoking keys or deleting accounts, models, or anything under `.data/`.
 - Downloading multi-gigabyte model files.

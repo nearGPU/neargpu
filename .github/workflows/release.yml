@@ -1,0 +1,378 @@
+name: Release
+run-name: Release v${{ inputs.version }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+# Publishes one version: the crates on crates.io, the command line packages on npm, and
+# the macOS programs in a GitHub release. docs/releasing.md says how to prepare a
+# version, what to set up once, and what is left to do by hand.
+#
+#               ┌─ check ───┐               ┌─ publish-crates ─┐
+#   version ────┼─ crates ──┼── approval ───┼─ publish-npm ────┼─── github-release
+#               ├─ npm ─────┤               └─ attest ─────────┘
+#               └─ archive ─┘
+#
+# A dry run, which is the default, ends before the approval. No job has a stored token:
+# crates.io and npm trust this file in this repository, in the environment `release`.
+# The jobs that publish run nothing from the dependencies, and no job uses a cache.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to release, without the v, such as 0.3.0
+        type: string
+        required: true
+      dry_run:
+        description: Build and test everything, but publish nothing
+        type: boolean
+        default: true
+
+permissions: {}
+
+# A second run waits. None is stopped halfway.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  VERSION: ${{ inputs.version }}
+  ARCHIVE: neargpu-v${{ inputs.version }}-aarch64-apple-darwin.tar.gz
+  # Each job builds once and from nothing: leave out what only a second build or a debugger
+  # would use.
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # the checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Refuse anything but a version such as 0.3.0
+        # npm wants a tag of its own for a prerelease, and would refuse it only after the
+        # crates are out.
+        run: |
+          if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The version has to look like 0.3.0"
+            exit 1
+          fi
+      - name: Compare it with every place that names the version
+        run: |
+          rustup toolchain install --no-self-update
+          cargo metadata --format-version 1 --no-deps --locked > "$RUNNER_TEMP/workspace.json"
+          {
+            jq -r '.packages[]
+              | "The crate \(.name) is at \(.version)",
+                (.dependencies[] | select(.path)
+                  | "The pin on \(.name) in Cargo.toml is at \(.req | ltrimstr("="))")' \
+              "$RUNNER_TEMP/workspace.json"
+            jq -r '"\(input_filename) is at \(.version)"' \
+              packages/cli/package.json packages/neargpu/package.json
+          } | sort -u | awk -v version="$VERSION" '
+            $NF == version { print; next }
+            { print "::error::" $0 ", not at " version; wrong = 1 }
+            END { exit wrong }'
+      - name: Look for the text of the release
+        run: |
+          if [ ! -s "docs/releases/v$VERSION.md" ]; then
+            echo "::error::docs/releases/v$VERSION.md is missing"
+            exit 1
+          fi
+      - name: Refuse another branch, and a version that has a tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::A release starts from main, not from $GITHUB_REF_NAME"
+            exit 1
+          fi
+          tag=$(git ls-remote --tags origin "refs/tags/v$VERSION")
+          if [ -n "$tag" ]; then
+            echo "::error::The tag v$VERSION exists already"
+            exit 1
+          fi
+
+  check:
+    name: Run the checks
+    needs: version
+    runs-on: macos-26
+    # The compiler needs more memory for the AWS EC2 library than the 7 GB of this runner, so
+    # it gets slow here. The same holds for the job `archive`.
+    timeout-minutes: 90
+    permissions:
+      contents: read # the checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Bun from mise.toml
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.9.7
+          cache: false
+      - name: Install Socket Firewall
+        run: .github/install-sfw.sh
+      - name: Install cargo-deny
+        env:
+          DENY_VERSION: 0.20.2
+          DENY_SHA256: fe67d82a10d8597a3549364cb733a3f9cc1bfff9031b7ae46384a9f2a72090c3
+        run: |
+          mkdir "$RUNNER_TEMP/deny"
+          cd "$RUNNER_TEMP/deny"
+          curl -fsSL --retry 5 --retry-delay 15 --retry-all-errors -o deny.tar.gz \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/cargo-deny-$DENY_VERSION-aarch64-apple-darwin.tar.gz"
+          echo "$DENY_SHA256  deny.tar.gz" | shasum -a 256 -c -
+          tar -xzf deny.tar.gz --strip-components 1
+          echo "$RUNNER_TEMP/deny" >> "$GITHUB_PATH"
+      - name: Install the toolchain and the dependencies
+        run: |
+          rustup toolchain install --no-self-update
+          sfw bun install --frozen-lockfile
+          sfw cargo fetch --locked
+      - run: bun run check
+
+  crates:
+    name: Build the crates from their packages
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read # the checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Socket Firewall
+        run: .github/install-sfw.sh
+      - name: Package and build them
+        run: |
+          rustup toolchain install --no-self-update
+          sfw cargo package --workspace --exclude neargpu-local-reconciler --locked
+
+  npm:
+    name: Pack the npm packages
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # the checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Bun from mise.toml
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.9.7
+          cache: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.1
+          package-manager-cache: false
+      - name: Pack them
+        run: |
+          mkdir "$RUNNER_TEMP/npm"
+          for package in cli neargpu; do
+            (cd "packages/$package" && npm pack --pack-destination "$RUNNER_TEMP/npm")
+          done
+      - name: Run the command from each package
+        run: |
+          cd "$RUNNER_TEMP/npm"
+          for package in neargpu-cli neargpu; do
+            npm exec --yes --package "./$package-$VERSION.tgz" -- ngpu --help |
+              grep 'Scale-to-Zero GPU Inference Operator CLI'
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm
+          path: ${{ runner.temp }}/npm/*.tgz
+          if-no-files-found: error
+
+  archive:
+    name: Build the macOS archive
+    needs: version
+    runs-on: macos-26
+    timeout-minutes: 90
+    permissions:
+      contents: read # the checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Bun from mise.toml
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.9.7
+          cache: false
+      - name: Install Socket Firewall
+        run: .github/install-sfw.sh
+      - name: Build the programs
+        run: |
+          rustup toolchain install --no-self-update
+          sfw cargo build --release --locked --bin neargpu-gateway --bin neargpu-node-agent
+          bun build packages/cli/src/bin.ts --compile --outfile target/release/ngpu
+      - name: Pack them
+        run: |
+          mkdir "$RUNNER_TEMP/archive"
+          tar -czf "$RUNNER_TEMP/archive/$ARCHIVE" \
+            -C target/release ngpu neargpu-node-agent neargpu-gateway \
+            -C "$PWD" LICENSE README.md
+      - name: Unpack the archive and run each program
+        timeout-minutes: 5
+        run: |
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP/archive/$ARCHIVE" -C "$RUNNER_TEMP/unpacked"
+          cd "$RUNNER_TEMP/unpacked"
+          ./ngpu --help | grep 'Scale-to-Zero GPU Inference Operator CLI'
+          # Without their settings these two say what is missing, and stop.
+          { ./neargpu-node-agent seed-s3 2>&1 || true; } | grep 'usage: neargpu-node-agent seed-s3'
+          { ./neargpu-gateway 2>&1 || true; } | grep 'GATEWAY_CLUSTER_TOKEN is missing'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive
+          path: ${{ runner.temp }}/archive/${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  # The three jobs below wait for the approval at the same time, so one approval starts
+  # them all. If one fails, "Re-run failed jobs" repeats that one alone.
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: [check, crates, npm, archive]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read # the checkout
+      id-token: write # proves to crates.io which workflow this is
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Find the crates that crates.io does not have yet
+        # A run that stopped halfway has published some of them, and cargo refuses those.
+        id: missing
+        run: |
+          rustup toolchain install --no-self-update
+          cargo metadata --format-version 1 --no-deps --locked > "$RUNNER_TEMP/workspace.json"
+          packages=()
+          for crate in $(jq -r '.packages[] | select(.publish != []) | .name' "$RUNNER_TEMP/workspace.json"); do
+            status=$(curl -sS --max-time 30 --retry 5 --retry-all-errors -o /dev/null -w '%{http_code}' \
+              -A "$GITHUB_REPOSITORY release workflow" \
+              "https://crates.io/api/v1/crates/$crate/$VERSION")
+            case "$status" in
+              200) echo "$crate $VERSION is on crates.io already" ;;
+              404) packages+=(--package "$crate") ;;
+              *)
+                echo "::error::crates.io answered $status for $crate $VERSION"
+                exit 1
+                ;;
+            esac
+          done
+          echo "packages=${packages[*]}" >> "$GITHUB_OUTPUT"
+      - name: Ask crates.io for a token that lasts 30 minutes
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish them
+        if: steps.missing.outputs.packages != ''
+        env:
+          PACKAGES: ${{ steps.missing.outputs.packages }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        # The job `crates` has built them. Without --no-verify, cargo would build them again
+        # and run the build scripts of every dependency next to the token.
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo publish "${packages[@]}" --locked --no-verify
+
+  publish-npm:
+    name: Stage on npm
+    needs: [check, crates, npm, archive]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      id-token: write # proves to npm which workflow this is, and signs the provenance
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [neargpu-cli, neargpu]
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.22.1 # brings npm 11.19.1; `npm stage` needs 11.15
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm
+      - name: Stage the package
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: npm stage publish "./$PACKAGE-$VERSION.tgz"
+
+  attest:
+    name: Attest the macOS archive
+    needs: [check, crates, npm, archive]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      attestations: write # stores the attestation
+      id-token: write # signs it
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ env.ARCHIVE }}
+
+  github-release:
+    name: Create the tag and the GitHub release
+    # Not in the environment: a rule that allows a tag only on a released commit refuses it
+    # while a deployment to `release` is still running.
+    needs: [publish-crates, publish-npm, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the tag and the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive
+          path: ${{ runner.temp }}/archive
+      - name: Create them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" "$RUNNER_TEMP/archive/$ARCHIVE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "v$VERSION" \
+            --notes-file "docs/releases/v$VERSION.md"
+      - name: Say what is left to do by hand
+        run: |
+          sum=$(shasum -a 256 "$RUNNER_TEMP/archive/$ARCHIVE" | cut -d ' ' -f 1)
+          cat >> "$GITHUB_STEP_SUMMARY" <<END
+          ## v$VERSION: two steps are left
+
+          1. Approve \`@neargpu/cli\` and \`neargpu\` on npmjs.com, under Staged Packages in the account settings.
+          2. Change these three lines of \`Formula/ngpu.rb\` in \`nearGPU/homebrew-tap\`:
+
+          \`\`\`ruby
+          version "$VERSION"
+          url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v$VERSION/$ARCHIVE"
+          sha256 "$sum"
+          \`\`\`
+          END
