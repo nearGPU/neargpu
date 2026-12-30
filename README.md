@@ -86,5 +86,3 @@ NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode
 | `bun run check:rust`               | Run `cargo fmt --check`, `cargo clippy` with warnings as errors, `cargo test`, and `cargo deny check`                            |
 | `bun run check`                    | Run every local check: type check, format check, lint, `bun test`, then `check:rust`                                             |
 | `cargo test --workspace --offline` | Run all Rust workspace unit & integration tests offline                                                                          |
-
-`mise.toml` pins Bun 1.4.5 and `rust-toolchain.toml` pins Rust 1.100.1 with clippy and rustfmt (rustup installs it on the first `cargo` command in the repository). The formatting-only commits are listed in `.git-blame-ignore-revs`; `git config blame.ignoreRevsFile .git-blame-ignore-revs` hides them from `git blame`.
