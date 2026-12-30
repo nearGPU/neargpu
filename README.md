@@ -75,7 +75,7 @@ NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode
 | `bun run emulator:down`            | Stop the `aws/aws-emulator` Docker Compose stack                                                                                 |
 | `bun run control-plane:start`      | Start the standalone Bun Control Plane on `:3001` (seeds local dev catalog & key)                                                |
 | `bun run control-plane:dev`        | Start the Control Plane in watch mode                                                                                            |
-| `bun run gateway:start`            | Run the Rust scale-to-zero Gateway (`crates/gateway`)                                                                            |
+| `bun run gateway:start`            | Run the Rust scale-to-zero Gateway (`crates/gateway`). It needs `GATEWAY_CLUSTER_TOKEN`                                          |
 | `bun run reconciler:start`         | Run the local EC2 → Metal reconciler (`crates/local-reconciler`)                                                                 |
 | `bun run e2e:offline`              | Execute the automated offline scale-to-zero & standby-tunnel failover E2E suite (`scripts/e2e-offline.ts`)                       |
 | `bun run bench`                    | Run `@neargpu/bench` (`--suite local-polyglot`, `--suite swebench`, or `--suite session-replay`)                                 |

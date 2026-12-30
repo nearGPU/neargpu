@@ -537,7 +537,7 @@ Everything above listens on localhost. These are the ways to let another machine
 
 These steps apply to every option:
 
-1. **Keep `GATEWAY_CLUSTER_TOKEN` set.** The `/internal/*` worker routes are served on the public listener as well.
+1. **Use a random `GATEWAY_CLUSTER_TOKEN`,** as in `.data/stack/env`, and not the one from the quickstart, which anyone can read here. The `/internal/*` worker routes are served on the public listener as well, and this token is all that protects them.
 2. **Turn seeding off and revoke the dev key.** With seeding on, the Control Plane creates `operator@local.inference` with the password written in `apps/control-plane/src/server.ts` and seeds `ngpu_sk_local_dev_harness_key_0001` on first boot. Dev-key seeding checks the key hash before inserting, so revoking that key persists across restarts without creating duplicate rows, and setting `export SEED_LOCAL_DEFAULTS=0` in `.data/stack/env` disables local account and catalog seeding altogether and closes sign-up:
 
    ```bash

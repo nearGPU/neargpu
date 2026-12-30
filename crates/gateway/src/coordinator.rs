@@ -198,7 +198,7 @@ pub struct ScaleToZeroCoordinator {
     control_plane_url: String,
     internal_secret: String,
     gateway_control_url: String,
-    cluster_token: Option<String>,
+    cluster_token: String,
     worker_image: String,
     cold_start_timeout_ms: AtomicU64,
     upstream_header_timeout_ms: AtomicU64,
@@ -214,15 +214,14 @@ impl ScaleToZeroCoordinator {
         control_plane_url: String,
         internal_secret: String,
         gateway_control_url: String,
-        cluster_token: Option<String>,
+        cluster_token: String,
     ) -> Arc<Self> {
-        let normalized_cluster_token = cluster_token.filter(|t| !t.trim().is_empty());
         let coord = Arc::new(Self {
             http: reqwest::Client::new(),
             control_plane_url: control_plane_url.trim_end_matches('/').to_string(),
             internal_secret,
             gateway_control_url,
-            cluster_token: normalized_cluster_token,
+            cluster_token,
             worker_image: std::env::var("WORKER_CONTAINER_IMAGE")
                 .unwrap_or_else(|_| "ghcr.io/neargpu/node-agent:latest".to_string()),
             cold_start_timeout_ms: AtomicU64::new(env_timeout_ms("COLD_START_TIMEOUT_SEC", 300)),
@@ -259,10 +258,7 @@ impl ScaleToZeroCoordinator {
     }
 
     pub fn verify_cluster_token(&self, provided: Option<&str>) -> bool {
-        match self.cluster_token.as_deref() {
-            Some(expected) => provided == Some(expected),
-            None => true,
-        }
+        provided == Some(self.cluster_token.as_str())
     }
 
     pub fn cold_start_timeout(&self) -> Duration {
@@ -1033,7 +1029,7 @@ impl ScaleToZeroCoordinator {
                 gang: None,
                 gateway_control_url: self.gateway_control_url.clone(),
                 join_token: join_token.clone(),
-                cluster_token: self.cluster_token.clone(),
+                cluster_token: Some(self.cluster_token.clone()),
             };
 
             if candidate.kind == ProviderKind::RemoteNode {

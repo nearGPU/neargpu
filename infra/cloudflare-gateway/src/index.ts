@@ -137,6 +137,17 @@ export class InferenceGatewayContainer {
       );
     }
 
+    // The Gateway would stop at its start, and its reason would only be in the container's log.
+    if (!this.env.GATEWAY_CLUSTER_TOKEN?.trim()) {
+      return Response.json(
+        {
+          error:
+            "GATEWAY_CLUSTER_TOKEN is missing, and the Gateway doesn't start without it. Set it to a random value with `wrangler secret put GATEWAY_CLUSTER_TOKEN`.",
+        },
+        { status: 500 },
+      );
+    }
+
     const origin = new URL(request.url).origin;
     await this.ensureContainerReady(container, origin);
 

@@ -5,7 +5,7 @@ mod proxy;
 mod standby_engine_tests;
 mod tunnel;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use auth_cache::AuthVerifier;
 use axum::{
     Json, Router,
@@ -27,6 +27,16 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
+
+/// The token that every worker has to send, from the value of `GATEWAY_CLUSTER_TOKEN`.
+fn required_cluster_token(value: Option<&str>) -> Result<String> {
+    match value.map(str::trim) {
+        Some(token) if !token.is_empty() => Ok(token.to_string()),
+        _ => bail!(
+            "GATEWAY_CLUSTER_TOKEN is missing. Set it to a random value, for example from `openssl rand -hex 32`, and give the workers the same one. Without it, anyone who can reach this Gateway could join as a worker and read prompts. See docs/local-development.md."
+        ),
+    }
+}
 
 fn extract_cluster_token(headers: &HeaderMap) -> Option<&str> {
     headers
@@ -241,7 +251,8 @@ async fn main() -> Result<()> {
         std::env::var("CONTROL_PLANE_URL").unwrap_or_else(|_| "http://127.0.0.1:3001".to_string());
     let internal_secret = std::env::var("INTERNAL_CONTROL_SECRET")
         .unwrap_or_else(|_| "dev-internal-gateway-secret".to_string());
-    let cluster_token = std::env::var("GATEWAY_CLUSTER_TOKEN").ok();
+    let cluster_token =
+        required_cluster_token(std::env::var("GATEWAY_CLUSTER_TOKEN").ok().as_deref())?;
 
     let gateway_control_url = std::env::var("GATEWAY_PUBLIC_CONTROL_URL")
         .ok()
@@ -319,7 +330,7 @@ mod tests {
             "http://127.0.0.1:3001".to_string(),
             "internal-sec".to_string(),
             "https://gw.example.com".to_string(),
-            Some("cluster-secret-token-42".to_string()),
+            "cluster-secret-token-42".to_string(),
         );
 
         let join_token = "join-once-999".to_string();
@@ -572,7 +583,7 @@ mod tests {
             cp_url.clone(),
             "sec".to_string(),
             format!("http://{gw_addr}"),
-            Some("cluster-tok-ws".to_string()),
+            "cluster-tok-ws".to_string(),
         );
         let pub_state = PublicGatewayState {
             auth: Arc::new(AuthVerifier::new(cp_url, "sec".to_string())),
@@ -992,7 +1003,7 @@ mod tests {
             format!("http://{cp_addr}"),
             "internal-sec".to_string(),
             format!("http://{gw_addr}"),
-            Some("cluster-tok-scale".to_string()),
+            "cluster-tok-scale".to_string(),
         );
         let gw_app = build_worker_control_router(Arc::clone(&coord));
         let gw_srv = tokio::spawn(async move {
@@ -1340,7 +1351,7 @@ mod tests {
             format!("http://{cp_addr}"),
             "internal-sec".to_string(),
             "http://127.0.0.1:8081".to_string(),
-            None,
+            "cluster-token".to_string(),
         );
 
         // Wait deterministically for startup reconciliation (idempotent via reconcile_lock)
@@ -1632,7 +1643,7 @@ mod tests {
             cp_url.clone(),
             "sec".to_string(),
             format!("http://{gw_addr}"),
-            Some("cluster-tok-target".to_string()),
+            "cluster-tok-target".to_string(),
         );
         let pub_state = PublicGatewayState {
             auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
@@ -2160,7 +2171,7 @@ mod tests {
             cp_url.clone(),
             "sec".to_string(),
             gw_url.clone(),
-            Some("cluster-tok-gang".to_string()),
+            "cluster-tok-gang".to_string(),
         );
         let pub_state = PublicGatewayState {
             auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
@@ -2532,7 +2543,7 @@ mod tests {
             "http://127.0.0.1:3001".to_string(),
             "internal-sec".to_string(),
             "http://127.0.0.1:8080".to_string(),
-            Some("cluster-overflow-secret".to_string()),
+            "cluster-overflow-secret".to_string(),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2702,7 +2713,7 @@ mod tests {
             cp_url.clone(),
             "sec".to_string(),
             format!("http://{gw_addr}"),
-            Some("cluster-cancel-tok".to_string()),
+            "cluster-cancel-tok".to_string(),
         );
         let pub_state = PublicGatewayState {
             auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
@@ -3149,7 +3160,7 @@ mod tests {
             cp_url.clone(),
             "sec".to_string(),
             format!("http://{gw_addr}"),
-            Some("cluster-cloud-id-tok".to_string()),
+            "cluster-cloud-id-tok".to_string(),
         );
         let pub_state = PublicGatewayState {
             auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),

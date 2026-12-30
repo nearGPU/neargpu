@@ -1320,7 +1320,7 @@ mod tests {
             cp_url.clone(),
             "sec".to_string(),
             "http://127.0.0.1:8081".to_string(),
-            None,
+            "cluster-token".to_string(),
         );
         coord.seed_pending_join_for_test(
             "join-1".to_string(),
@@ -1519,7 +1519,7 @@ mod tests {
             cp_url.clone(),
             "sec".to_string(),
             "http://127.0.0.1:8081".to_string(),
-            None,
+            "cluster-token".to_string(),
         );
         coord.set_upstream_timeouts_for_test(Duration::from_secs(2), Duration::from_millis(200));
         coord.seed_pending_join_for_test(
@@ -1770,7 +1770,7 @@ mod tests {
             cp_url.clone(),
             "sec".to_string(),
             "http://127.0.0.1:8081".to_string(),
-            None,
+            "cluster-token".to_string(),
         );
         coord.seed_pending_join_for_test(
             "join-tel".to_string(),

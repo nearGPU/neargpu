@@ -119,7 +119,7 @@ impl TestGateway {
             control_plane_url.clone(),
             "secret".to_string(),
             format!("http://{address}"),
-            Some("cluster-token".to_string()),
+            "cluster-token".to_string(),
         );
         let gateway = Router::new()
             .route(CHAT, post(handle_chat_completions))

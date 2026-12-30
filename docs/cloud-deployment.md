@@ -29,6 +29,8 @@ openssl rand -base64 32  # -> GATEWAY_CLUSTER_TOKEN (authenticates remote GPU wo
 
 The Control Plane doesn't work without `BETTER_AUTH_SECRET` and `INTERNAL_CONTROL_SECRET`: the container stops at its start, and on Vercel and Cloudflare Workers every request gets an error. Both name what is missing. A blank value or one from the source code counts as missing. Without `PROVIDER_CREDENTIALS_KEY`, `BETTER_AUTH_SECRET` encrypts the credentials.
 
+The Gateway doesn't start without `GATEWAY_CLUSTER_TOKEN`, and says so. On Cloudflare, every request gets the error instead.
+
 <!-- prettier-ignore -->
 > [!IMPORTANT]
 > Earlier versions used values from the source code in place of missing secrets. If your Control Plane ran without an `INTERNAL_CONTROL_SECRET` of its own, anyone who could reach it could read the credentials of your providers. Set the secret on the Control Plane and the Gateway, and replace those credentials: revoke them at the cloud provider, register each provider with new ones under a new ID (`ngpu providers add`), and create its deployments with that ID.

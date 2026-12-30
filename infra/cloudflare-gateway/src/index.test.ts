@@ -117,4 +117,29 @@ describe("Cloudflare Containers Durable-Object Gateway Wrapper", () => {
     expect(forwardedRequests[0]!.headers.get("x-cluster-token")).toBe("cluster-token-secret-123");
     expect(forwardedRequests[1]!.headers.get("authorization")).toBe("Bearer ngpu_sk_live_test_999");
   });
+
+  test("names a missing cluster token instead of starting a container that would stop at once", async () => {
+    for (const token of [undefined, "", "  "]) {
+      let started = 0;
+      const fakeContainer: CloudflareContainerControl = {
+        running: false,
+        start() {
+          started += 1;
+        },
+        getTcpPort: () => ({ fetch: async () => Response.json({ status: "ok" }) }),
+      };
+      const env = {
+        CONTROL_PLANE_URL: "https://cp.example.com",
+        INTERNAL_CONTROL_SECRET: "internal-shared-secret",
+        GATEWAY_CLUSTER_TOKEN: token,
+      } as GatewayWorkerEnv;
+      const container = new InferenceGatewayContainer({ container: fakeContainer }, env);
+
+      const res = await container.fetch(new Request("https://gw.example.com/v1/models"));
+
+      expect(res.status).toBe(500);
+      expect(await res.text()).toContain("GATEWAY_CLUSTER_TOKEN");
+      expect(started).toBe(0);
+    }
+  });
 });
