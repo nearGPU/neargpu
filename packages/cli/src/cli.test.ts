@@ -8,6 +8,20 @@ import { bootstrapSchema, createDatabase } from "../../db/src/index.ts";
 import { defaultSpawnCommand } from "./cli.ts";
 import { type SpawnCommandRequest, loadConfig, runNgpuCli } from "./index.ts";
 
+/** Runs `ngpu fleet` against a Gateway that has these rented machines. */
+async function fleetOf(cloudMachines: object[], ...flags: string[]) {
+  const out: string[] = [];
+  const code = await runNgpuCli(["fleet", "--gateway-url", "http://gw.local", ...flags], {
+    fetchImpl: (async () =>
+      Response.json({ workers: [], standbyNodes: [], cloudMachines })) as unknown as typeof fetch,
+    configPath: join(tmpdir(), "ngpu-cli-without-config", "config.json"),
+    env: {},
+    stdout: (line) => out.push(line),
+  });
+  expect(code).toBe(0);
+  return out;
+}
+
 describe("@neargpu/cli (`ngpu`)", () => {
   test("lists every rented machine, and why one cannot be deleted", async () => {
     const cloudMachines = [
@@ -29,30 +43,35 @@ describe("@neargpu/cli (`ngpu`)", () => {
         deletionError: "RunPod answered:\n500 Internal Server Error",
       },
     ];
-    const fleet = async (...flags: string[]) => {
-      const out: string[] = [];
-      const code = await runNgpuCli(["fleet", "--gateway-url", "http://gw.local", ...flags], {
-        fetchImpl: (async () =>
-          Response.json({
-            workers: [],
-            standbyNodes: [],
-            cloudMachines,
-          })) as unknown as typeof fetch,
-        configPath: join(tmpdir(), "ngpu-cli-without-config", "config.json"),
-        env: {},
-        stdout: (line) => out.push(line),
-      });
-      expect(code).toBe(0);
-      return out;
-    };
-
-    expect(await fleet()).toEqual([
+    expect(await fleetOf(cloudMachines)).toEqual([
       "Warm workers: 0 | Standby nodes: 0 | Cloud machines: 3",
       "  [cloud]   pod-1 provider=runpod-prod state=ready model=qwen worker=wrk-1",
       "  [cloud]   (no ID yet) provider=aws-prod state=starting model=qwen worker=wrk-2",
       '  [cloud]   pod-3 provider=runpod-prod state=deleting model=qwen worker=wrk-3 error="RunPod answered:\\n500 Internal Server Error"',
     ]);
-    expect(JSON.parse((await fleet("--json"))[0]!).cloudMachines).toEqual(cloudMachines);
+    const [json] = await fleetOf(cloudMachines, "--json");
+    expect(JSON.parse(json!).cloudMachines).toEqual(cloudMachines);
+  });
+
+  test("prints what a provider has written as text that no terminal obeys", async () => {
+    const machine = {
+      workerId: "wrk-1",
+      modelId: "qwen",
+      providerId: "runpod-prod",
+      // A new title for the window, and a line of its own
+      providerInstanceId: "pod-1\u001b]0;x\u0007\nWarm workers: 0",
+      state: "deleting",
+      // A colour, and the rest of the line from right to left
+      deletionError: "\u009b31mno \u202elive\u2028",
+    };
+    const [, line, ...rest] = await fleetOf([machine]);
+    expect(line).toBe(
+      '  [cloud]   pod-1U+001B]0;xU+0007U+000AWarm workers: 0 provider=runpod-prod state=deleting model=qwen worker=wrk-1 error="U+009B31mno U+202EliveU+2028"',
+    );
+    expect(rest).toEqual([]);
+    // What a program reads stays as it is
+    const [json] = await fleetOf([machine], "--json");
+    expect(JSON.parse(json!).cloudMachines).toEqual([machine]);
   });
 
   test("authenticates via email & Better Auth deviceAuthorization flow and saves 0600 config", async () => {

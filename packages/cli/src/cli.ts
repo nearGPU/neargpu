@@ -223,6 +223,14 @@ function buildS3SpawnEnv(
   };
 }
 
+/** Shows each character that a terminal obeys instead of printing by its number, such as `U+001B`. */
+function printable(line: string): string {
+  return line.replace(
+    /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu,
+    (char) => `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`,
+  );
+}
+
 async function readJsonSafe(res: Response): Promise<Record<string, unknown>> {
   const text = await res.text();
   if (!text) return {};
@@ -1736,11 +1744,13 @@ export async function runNgpuCli(
           );
         }
         for (const m of cloudMachines) {
-          // Quoted, because the text comes from the provider
           const error =
             typeof m.deletionError === "string" ? ` error=${JSON.stringify(m.deletionError)}` : "";
+          // The ID and the error come from the provider
           deps.stdout(
-            `  [cloud]   ${String(m.providerInstanceId ?? "(no ID yet)")} provider=${String(m.providerId)} state=${String(m.state)} model=${String(m.modelId)} worker=${String(m.workerId)}${error}`,
+            printable(
+              `  [cloud]   ${String(m.providerInstanceId ?? "(no ID yet)")} provider=${String(m.providerId)} state=${String(m.state)} model=${String(m.modelId)} worker=${String(m.workerId)}${error}`,
+            ),
           );
         }
       }
