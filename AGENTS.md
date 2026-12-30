@@ -77,4 +77,4 @@ bun run bench --suite session-replay       # 1,2,4-stream multi-turn cache & tok
 llama-server --list-devices                # GPU memory the worker can use
 ```
 
-A deployment works when a streamed `/v1/chat/completions` request returns tokens and the Gateway log shows a `completed ... inference request` line for it. Report what you ran and what came back; if you could not test something, say so.
+A deployment works when a streamed `/v1/chat/completions` request returns tokens and `bun run ngpu usage --model <model-id> --limit 1` then shows the token counts of that request. Without `--limit`, `usage` adds up only the newest 50 requests. Do not look for a streamed request in the Gateway log: it has a `completed non-streaming inference request` line only for replies that are not streamed. Report what you ran and what came back; if you could not test something, say so.
