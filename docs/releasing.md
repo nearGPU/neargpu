@@ -31,7 +31,7 @@ Five Rust crates, two npm CLI packages, and an Apple Silicon Homebrew tap formul
    - the `=X.Y.Z` pins on `neargpu-protocol` and `neargpu-provisioner` under `[workspace.dependencies]` in `Cargo.toml`
    - `version` in `packages/cli/package.json` and `packages/neargpu/package.json`
 
-   Then run `cargo check --workspace` so `Cargo.lock` picks up the new version, and commit the change.
+   Then run `cargo check --workspace` and `sfw bun install` so `Cargo.lock` and `bun.lock` pick up the new version, and commit the change.
 
 2. **Run the gate:** `bun run check`.
 
