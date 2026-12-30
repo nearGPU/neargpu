@@ -44,7 +44,10 @@ const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tells a cloud worker that nobody needs it any more, so that it ends instead of coming back.
-const REFUSED: CloseCode = close_code::POLICY;
+pub const REFUSED: CloseCode = close_code::POLICY;
+
+/// Tells a cloud worker to come back later, because the gateway doesn't know yet whether it needs it.
+pub const NOT_YET: CloseCode = close_code::AGAIN;
 
 /// How long a gang start goes on listening after its first failure. One rank that fails can break the
 /// others within milliseconds, and the error lists all of them in the order they came.
@@ -1025,9 +1028,12 @@ async fn run_gateway_ws_session(socket: WebSocket, coord: Arc<ScaleToZeroCoordin
             registered_standby_record = Some(record);
         }
         NodeToGatewayFrame::EphemeralHello { registration } => {
-            let Some(worker_id) = coord.register_tunnel(&registration, &session).await else {
-                close_socket(ws_sink, ws_stream, REFUSED).await;
-                return;
+            let worker_id = match coord.register_tunnel(&registration, &session).await {
+                Ok(worker_id) => worker_id,
+                Err(code) => {
+                    close_socket(ws_sink, ws_stream, code).await;
+                    return;
+                }
             };
             info!(worker_id = %worker_id, "ephemeral tunnel worker registered READY");
             registered_ephemeral_worker_id = Some(worker_id);

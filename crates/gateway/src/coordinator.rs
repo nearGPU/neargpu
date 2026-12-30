@@ -1,27 +1,27 @@
+mod leases;
 mod machines;
 
 use crate::tunnel::TunnelRegistry;
 use anyhow::{Context, Result, anyhow};
 use dashmap::DashMap;
+use machines::CloudMachine;
 pub use machines::MachineTiming;
-use machines::{CloudMachine, MachineState, is_http};
 use neargpu_protocol::{
-    EngineKind, PersistedWorkerLease, ProviderKind, ProviderRecord, ResolvedDeploymentTopology,
-    WorkerBootstrapPayload,
+    EngineKind, ProviderKind, ProviderRecord, ResolvedDeploymentTopology, WorkerBootstrapPayload,
 };
 use neargpu_provisioner::{SpawnWorkerRequest, build_provider_from_record};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, Notify};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 fn now_epoch_ms() -> u64 {
@@ -38,6 +38,14 @@ fn env_timeout_ms(var_name: &str, default_secs: u64) -> u64 {
         .filter(|&v| v > 0)
         .unwrap_or(default_secs);
     secs.saturating_mul(1000)
+}
+
+/// The idle timeout that holds for all workers if there is one, or else what the deployment says.
+fn idle_timeout_or(configured_sec: u64) -> u64 {
+    std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(configured_sec)
 }
 
 /// What a worker runs on.
@@ -151,6 +159,14 @@ impl ModelSlot {
         self.targets.entry(target_provider.clone()).or_default()
     }
 
+    /// Ends the start of a replica, with a worker or with an error, and tells the waiting requests.
+    fn end_provisioning(&mut self, target_provider: &Option<String>, error: Option<String>) {
+        let target = self.target_state_mut(target_provider);
+        target.provisioning_count = target.provisioning_count.saturating_sub(1);
+        target.last_provision_error = error;
+        self.notify.notify_waiters();
+    }
+
     fn matching_workers(&self, target_provider: Option<&str>) -> Vec<Arc<WarmWorker>> {
         match target_provider {
             Some(prov) => self
@@ -171,18 +187,6 @@ impl ModelSlot {
                 .collect(),
         }
     }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ReconcileSummary {
-    pub readopted: usize,
-    pub terminated: usize,
-}
-
-#[derive(Deserialize)]
-struct LeasesListResponse {
-    #[serde(default)]
-    leases: Vec<PersistedWorkerLease>,
 }
 
 #[derive(Serialize)]
@@ -214,6 +218,8 @@ pub struct ScaleToZeroCoordinator {
     /// Every rented machine that is not known to be gone, by the ID of its worker
     machines: DashMap<String, Arc<CloudMachine>>,
     timing: MachineTiming,
+    /// Whether this gateway has read the leases of an earlier run
+    knows_earlier_machines: AtomicBool,
     reconcile_lock: Mutex<()>,
     pub tunnels: Arc<TunnelRegistry>,
 }
@@ -261,25 +267,12 @@ impl ScaleToZeroCoordinator {
             slots: DashMap::new(),
             machines: DashMap::new(),
             timing,
+            knows_earlier_machines: AtomicBool::new(false),
             reconcile_lock: Mutex::new(()),
             tunnels: TunnelRegistry::new(),
         });
-
-        let startup_ref = Arc::clone(&coord);
-        tokio::spawn(async move {
-            if let Err(err) = startup_ref.reconcile_persisted_leases().await {
-                debug!(
-                    error = %err,
-                    "initial worker_leases startup reconciliation skipped or failed"
-                );
-            }
-        });
-
-        let reaper_ref = Arc::clone(&coord);
-        tokio::spawn(async move {
-            reaper_ref.run_idle_reaper_loop().await;
-        });
-
+        tokio::spawn(Arc::clone(&coord).find_earlier_machines());
+        tokio::spawn(Arc::clone(&coord).run_idle_reaper_loop());
         coord
     }
 
@@ -359,161 +352,6 @@ impl ScaleToZeroCoordinator {
         let slot = self.slot_for(model_id);
         let guard = slot.lock().await;
         !guard.matching_workers(target_provider).is_empty()
-    }
-
-    /// Reconciles persisted `worker_leases` from the Control Plane on Gateway startup:
-    /// - Re-adopts direct HTTP(S) workers whose `/health` endpoint returns 2xx.
-    /// - Deletes all other machines.
-    pub async fn reconcile_persisted_leases(self: &Arc<Self>) -> Result<ReconcileSummary> {
-        let _reconcile_guard = self.reconcile_lock.lock().await;
-
-        let parsed: LeasesListResponse = self
-            .http
-            .get(format!("{}/internal/leases", self.control_plane_url))
-            .header("x-internal-secret", &self.internal_secret)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-            .context("failed fetching persisted worker_leases from Control Plane")?
-            .error_for_status()
-            .context("Control Plane returned error on GET /internal/leases")?
-            .json()
-            .await?;
-
-        let mut summary = ReconcileSummary::default();
-
-        for lease in parsed.leases {
-            // This gateway has rented the machine itself, or has found it before
-            if self.machines.contains_key(&lease.worker_id) {
-                continue;
-            }
-            let is_healthy = if is_http(&lease.inference_base_url) {
-                let health_url =
-                    format!("{}/health", lease.inference_base_url.trim_end_matches('/'));
-                match self
-                    .http
-                    .get(&health_url)
-                    .timeout(Duration::from_secs(3))
-                    .send()
-                    .await
-                {
-                    Ok(resp) => resp.status().is_success(),
-                    Err(_) => false,
-                }
-            } else {
-                false
-            };
-
-            if is_healthy && let Some(provider_record) = lease.provider.clone() {
-                let default_topo = self.fetch_deployment_topology(&lease.model_id, None).await;
-                let targeted_topo = self
-                    .fetch_deployment_topology(&lease.model_id, Some(&lease.provider_id))
-                    .await;
-
-                let default_primary_id = default_topo.as_ref().ok().map(|t| t.provider.id.clone());
-                let (max_replicas, max_concurrent) =
-                    match targeted_topo.as_ref().or(default_topo.as_ref()) {
-                        Ok(topo) => (
-                            topo.deployment.max_replicas.max(1) as usize,
-                            topo.deployment.max_concurrent_per_worker.max(1) as usize,
-                        ),
-                        Err(_) => (1, 4),
-                    };
-
-                let is_default_eligible = default_topo
-                    .as_ref()
-                    .map(|t| {
-                        t.provider.id == lease.provider_id
-                            || t.fallback_providers
-                                .iter()
-                                .any(|fp| fp.id == lease.provider_id)
-                    })
-                    .unwrap_or(true);
-                let explicit_target = if is_default_eligible {
-                    None
-                } else {
-                    Some(lease.provider_id.clone())
-                };
-
-                let idle_override = std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(lease.idle_timeout_sec);
-
-                let slot = self.slot_for(&lease.model_id);
-                let mut guard = slot.lock().await;
-                if let Some(def_id) = default_primary_id {
-                    guard.default_primary_provider_id = Some(def_id);
-                }
-                {
-                    let ts = guard.target_state_mut(&explicit_target);
-                    ts.max_replicas = ts.max_replicas.max(max_replicas);
-                }
-
-                let resolved_engine = lease.engine.clone().or_else(|| {
-                    targeted_topo
-                        .as_ref()
-                        .or(default_topo.as_ref())
-                        .ok()
-                        .map(|topo| topo.model.engine.clone())
-                });
-
-                info!(
-                    worker_id = %lease.worker_id,
-                    instance_id = %lease.provider_instance_id,
-                    model_id = %lease.model_id,
-                    "re-adopted reachable warm worker from persisted lease"
-                );
-                let address = lease.inference_base_url.clone();
-                let machine = CloudMachine::from_lease(
-                    lease,
-                    provider_record,
-                    MachineState::Ready,
-                    resolved_engine,
-                    explicit_target,
-                    max_concurrent,
-                    idle_override,
-                );
-                self.machine_found(&machine);
-                guard
-                    .workers
-                    .push(Arc::new(WarmWorker::on_machine(&machine, address)));
-                summary.readopted += 1;
-                continue;
-            }
-
-            info!(
-                worker_id = %lease.worker_id,
-                instance_id = %lease.provider_instance_id,
-                model_id = %lease.model_id,
-                "deleting the machine of an unreachable or orphaned cloud worker lease"
-            );
-            summary.terminated += 1;
-            if let Some(provider) = lease.provider.clone() {
-                let engine = lease.engine.clone();
-                let idle_timeout_sec = lease.idle_timeout_sec;
-                let machine = CloudMachine::from_lease(
-                    lease,
-                    provider,
-                    MachineState::Deleting,
-                    engine,
-                    None,
-                    1,
-                    idle_timeout_sec,
-                );
-                self.machine_found(&machine);
-                let slot = self.slot_for(&machine.model_id);
-                self.give_up(&mut *slot.lock().await, &machine);
-            } else if let Err(err) = self.store_lease(&lease.worker_id, None).await {
-                warn!(
-                    worker_id = %lease.worker_id,
-                    error = %err,
-                    "failed deleting worker lease from control plane"
-                );
-            }
-        }
-
-        Ok(summary)
     }
 
     pub async fn heartbeat(&self, model_id: &str, worker_id: &str) {
@@ -748,7 +586,8 @@ impl ScaleToZeroCoordinator {
                 "{}/internal/deployments/{}",
                 self.control_plane_url, model_id
             ))
-            .header("x-internal-secret", &self.internal_secret);
+            .header("x-internal-secret", &self.internal_secret)
+            .timeout(Duration::from_secs(30));
 
         if let Some(prov) = target_provider {
             req = req.query(&[("providerId", prov)]);
@@ -786,10 +625,7 @@ impl ScaleToZeroCoordinator {
         let target_key = target_provider.map(str::to_string);
         let max_replicas = topo.deployment.max_replicas.max(1) as usize;
         let max_concurrent = topo.deployment.max_concurrent_per_worker.max(1) as usize;
-        let idle_override = std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(topo.deployment.idle_timeout_sec);
+        let idle_override = idle_timeout_or(topo.deployment.idle_timeout_sec);
 
         {
             let slot = self.slot_for(&topo.model.id);
@@ -800,11 +636,8 @@ impl ScaleToZeroCoordinator {
                 // If an explicit `model@primaryProvider` request already woke the default primary worker
                 // before `default_primary_provider_id` was known, reuse it without spawning a duplicate.
                 if !had_default_primary && !guard.matching_workers(None).is_empty() {
-                    let ts = guard.target_state_mut(&None);
-                    ts.max_replicas = max_replicas;
-                    ts.provisioning_count = ts.provisioning_count.saturating_sub(1);
-                    ts.last_provision_error = None;
-                    guard.notify.notify_waiters();
+                    guard.target_state_mut(&None).max_replicas = max_replicas;
+                    guard.end_provisioning(&None, None);
                     return Ok(());
                 }
             }
@@ -980,6 +813,22 @@ impl ScaleToZeroCoordinator {
                         attempt_errors.push(msg);
                         continue;
                     }
+                }
+            }
+
+            if !self.knows_earlier_machines() {
+                if let Err(err) = self.ensure_earlier_machines_known().await {
+                    attempt_errors.push(format!(
+                        "no cloud machine can start before the machines of an earlier run are known: {err:#}"
+                    ));
+                    break;
+                }
+                // One of them may be just what the request needs
+                let slot = self.slot_for(&topo.model.id);
+                let mut guard = slot.lock().await;
+                if !guard.matching_workers(target_provider).is_empty() {
+                    guard.end_provisioning(&target_key, None);
+                    return Ok(());
                 }
             }
 

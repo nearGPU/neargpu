@@ -4,8 +4,9 @@
 //! provider has returned the machine's ID until it has deleted the machine.
 
 use super::{ModelSlot, ScaleToZeroCoordinator, WarmWorker, env_timeout_ms};
-use crate::tunnel::TunnelSession;
+use crate::tunnel::{NOT_YET, REFUSED, TunnelSession};
 use anyhow::{Context, Result, ensure};
+use axum::extract::ws::CloseCode;
 use neargpu_protocol::{
     EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderRecord,
     WorkerBootstrapPayload,
@@ -20,7 +21,7 @@ use tokio::{
 use tracing::{info, warn};
 
 /// The longest pause before the Control Plane gets a lease again that it did not take.
-const LONGEST_LEASE_PAUSE: Duration = Duration::from_secs(60);
+pub(super) const LONGEST_LEASE_PAUSE: Duration = Duration::from_secs(60);
 
 /// The longest pause before a provider is asked again to delete a machine.
 const LONGEST_DELETION_PAUSE: Duration = Duration::from_secs(5 * 60);
@@ -36,6 +37,8 @@ pub struct MachineTiming {
     pub deletion_pause: Duration,
     /// For a provider to know every machine that it has created. EC2 can take a few minutes.
     pub settling: Duration,
+    /// Before the gateway looks again at the leases that it could not make use of
+    pub second_look: Duration,
 }
 
 impl MachineTiming {
@@ -45,12 +48,13 @@ impl MachineTiming {
             lease_pause: Duration::from_secs(1),
             deletion_pause: Duration::from_secs(5),
             settling: Duration::from_secs(5 * 60),
+            second_look: Duration::from_secs(60),
         }
     }
 }
 
 /// The pause after this many failures in a row: `first`, and then twice as long each time.
-fn pause_after(failures: u32, first: Duration, longest: Duration) -> Duration {
+pub(super) fn pause_after(failures: u32, first: Duration, longest: Duration) -> Duration {
     let doubled = 2u32.saturating_pow(failures.saturating_sub(1));
     first.saturating_mul(doubled).min(longest)
 }
@@ -156,20 +160,18 @@ impl CloudMachine {
         lease: PersistedWorkerLease,
         provider: ProviderRecord,
         state: MachineState,
-        engine: Option<EngineKind>,
         explicit_target: Option<String>,
         max_concurrent: usize,
-        idle_timeout_sec: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             worker_id: lease.worker_id,
             deployment_id: lease.deployment_id,
             model_id: lease.model_id,
-            engine,
+            engine: lease.engine,
             provider,
             explicit_target,
             max_concurrent,
-            idle_timeout_sec,
+            idle_timeout_sec: lease.idle_timeout_sec,
             join_token_hash: lease.join_token_hash,
             bootstrap: None,
             progress: watch::Sender::new(Progress {
@@ -246,17 +248,24 @@ impl ScaleToZeroCoordinator {
     }
 
     /// Takes in a worker that is only reachable through its own connection to the gateway. Returns the
-    /// ID under which it is known here.
+    /// ID under which it is known here, or the code with which its connection has to end.
     pub async fn register_tunnel(
         &self,
         req: &NodeRegistrationRequest,
         session: &Arc<TunnelSession>,
-    ) -> Option<String> {
+    ) -> Result<String, CloseCode> {
+        // Before the token is looked up, because the leases can arrive at any moment
+        let refusal = if self.knows_earlier_machines() {
+            REFUSED
+        } else {
+            NOT_YET
+        };
         self.take_in(req, |worker_id| {
             self.tunnels.open_worker_tunnel(worker_id, session);
             format!("tunnel://{worker_id}")
         })
         .await
+        .ok_or(refusal)
     }
 
     /// Lets a worker answer requests if it has the join token of a machine that waits for it. The rest
@@ -284,10 +293,7 @@ impl ScaleToZeroCoordinator {
         guard
             .workers
             .push(Arc::new(WarmWorker::on_machine(&machine, address)));
-        let target = guard.target_state_mut(&machine.explicit_target);
-        target.provisioning_count = target.provisioning_count.saturating_sub(1);
-        target.last_provision_error = None;
-        guard.notify.notify_waiters();
+        guard.end_provisioning(&machine.explicit_target, None);
         Some(machine.worker_id.clone())
     }
 
@@ -408,17 +414,13 @@ impl ScaleToZeroCoordinator {
         if machine.state() != MachineState::Starting {
             return;
         }
-        let target = guard.target_state_mut(&machine.explicit_target);
-        target.provisioning_count = target.provisioning_count.saturating_sub(1);
-        target.last_provision_error = Some(format!(
-            "spawned worker '{}' timed out before registering",
-            machine.instance_id().unwrap_or_default()
-        ));
-        guard.notify.notify_waiters();
+        let instance_id = machine.instance_id().unwrap_or_default();
+        let problem = format!("spawned worker '{instance_id}' timed out before registering");
+        guard.end_provisioning(&machine.explicit_target, Some(problem));
         warn!(
             model_id = %machine.model_id,
             worker_id = %machine.worker_id,
-            instance_id = %machine.instance_id().unwrap_or_default(),
+            instance_id = %instance_id,
             "spawned cloud worker timed out before registering; deleting its machine"
         );
         self.give_up(&mut guard, &machine);

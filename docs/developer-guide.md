@@ -218,7 +218,11 @@ bun run ngpu deployments create \
 
 <!-- prettier-ignore -->
 > [!NOTE]
-> Provider credentials posted to `/api/v1/providers` are encrypted at rest in PostgreSQL using WebCrypto AES-256-GCM (`PROVIDER_CREDENTIALS_KEY`), and active cloud instances are recorded in `worker_leases` so a gateway restart re-adopts healthy GPUs and terminates orphans automatically.
+> Provider credentials posted to `/api/v1/providers` are encrypted at rest in PostgreSQL using WebCrypto AES-256-GCM (`PROVIDER_CREDENTIALS_KEY`).
+>
+> Every rented machine has a record in `worker_leases`, from its creation until its provider has confirmed its deletion. A restarted gateway reads these records first. It goes on with the workers that it can still reach and deletes all other machines. It rents no machine before the Control Plane has returned the records: a request that needs one makes the gateway ask again at once, and fails if there is still no answer.
+>
+> If the Control Plane can't decrypt the credentials of a machine's provider, for example after a change of `PROVIDER_CREDENTIALS_KEY`, the gateway can't delete that machine. It logs an error with the machine's ID and tries again every minute. Set the old key again until the machine is gone. Or delete the machine at the provider yourself, and then its record with [`DELETE /internal/leases/:workerId`](./api-reference.md#internal-control-plane-endpoints-x-internal-secret).
 
 Inspect `bun run ngpu fleet` and `bun run ngpu usage --model qwen-fast-unload` (add `--provider` or `--engine` to slice by backend) during a traffic burst: the gateway wakes `mac-studio-01` first at `$0/hr`, bursts additional replicas onto `runpod-burst` only while concurrent requests exceed `2`, and reaps every cloud pod back to zero once idle.
 

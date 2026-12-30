@@ -29,6 +29,8 @@ use tokio::time::{Instant, sleep};
 
 /// The WebSocket status code that tells a worker to end.
 const REFUSED: u16 = 1008;
+/// The one that tells a worker to try again later.
+const NOT_YET: u16 = 1013;
 
 /// What the provider and the Control Plane have got to see, and how they are to answer.
 #[derive(Default)]
@@ -50,6 +52,34 @@ struct Outside {
     leases: BTreeMap<String, Value>,
     /// How many more leases the Control Plane refuses
     refuse_leases: usize,
+    /// How many times the Control Plane was asked for the leases
+    lists: usize,
+    /// The Control Plane cannot say which leases it has
+    leases_unreadable: bool,
+    /// The Control Plane cannot decrypt the credentials of the provider
+    credentials_unreadable: bool,
+}
+
+/// A lease that an earlier run of the Gateway has left behind.
+fn leftover(worker_id: &str, address: &str) -> Value {
+    json!({
+        "workerId": worker_id,
+        "deploymentId": "dep-1",
+        "modelId": "model-1",
+        "providerId": "cloud",
+        "providerInstanceId": format!("pod-of-{worker_id}"),
+        "inferenceBaseUrl": address,
+        "engine": "mlx",
+        "idleTimeoutSec": 300,
+    })
+}
+
+fn with_leases<const N: usize>(leases: [Value; N]) -> Outside {
+    let by_worker = |lease: Value| (lease["workerId"].as_str().unwrap().to_string(), lease);
+    Outside {
+        leases: leases.map(by_worker).into(),
+        ..Outside::default()
+    }
 }
 
 /// A call to delete a machine that still had its lease.
@@ -67,6 +97,7 @@ fn quick() -> MachineTiming {
     MachineTiming {
         lease_pause: Duration::from_millis(50),
         deletion_pause: Duration::from_millis(50),
+        second_look: Duration::from_millis(50),
         ..MachineTiming::from_env()
     }
 }
@@ -139,6 +170,21 @@ impl Cloud {
         .await;
     }
 
+    async fn no_leases(&self) {
+        self.find("the end of all leases", |outside| {
+            outside.leases.is_empty().then_some(())
+        })
+        .await;
+    }
+
+    /// Waits until the Gateway has asked so many times for the leases.
+    async fn listed(&self, count: usize) {
+        self.find(&format!("{count} lists of leases"), |outside| {
+            (outside.lists >= count).then_some(())
+        })
+        .await;
+    }
+
     /// Waits until the provider was asked so many times to delete a machine, and returns every time.
     async fn deletions(&self, count: usize) -> Vec<(String, bool)> {
         self.find(&format!("{count} deletions"), |outside| {
@@ -176,6 +222,19 @@ impl Cloud {
             model_id: machine.model_id.clone(),
             inference_base_url: "tunnel://".to_string(),
             join_token: machine.join_token.clone(),
+        })
+        .await
+    }
+
+    /// Connects a worker that has no machine here.
+    async fn stranger(&self) -> Node {
+        self.join_as(NodeRegistrationRequest {
+            worker_id: "wrk-stranger".to_string(),
+            provider_instance_id: "local-1".to_string(),
+            deployment_id: "dep-1".to_string(),
+            model_id: "model-1".to_string(),
+            inference_base_url: "tunnel://".to_string(),
+            join_token: "a-token-from-elsewhere".to_string(),
         })
         .await
     }
@@ -242,12 +301,17 @@ fn lease_routes(outside: &Arc<Mutex<Outside>>, provider: ProviderRecord) -> Rout
         .route(
             "/internal/leases",
             get(async move || {
-                let mut leases: Vec<Value> =
-                    listed.lock().unwrap().leases.values().cloned().collect();
-                for lease in &mut leases {
-                    lease["provider"] = json!(provider);
+                let mut outside = listed.lock().unwrap();
+                outside.lists += 1;
+                if outside.leases_unreadable {
+                    return (StatusCode::SERVICE_UNAVAILABLE, Json(Value::Null));
                 }
-                Json(json!({ "leases": leases }))
+                let mut leases: Vec<Value> = outside.leases.values().cloned().collect();
+                for lease in &mut leases {
+                    lease["provider"] =
+                        json!((!outside.credentials_unreadable).then_some(&provider));
+                }
+                (StatusCode::OK, Json(json!({ "leases": leases })))
             })
             .post(async move |Json(lease): Json<Value>| {
                 let mut outside = written.lock().unwrap();
@@ -515,28 +579,92 @@ async fn a_machine_is_deleted_when_its_worker_has_gone() {
 
 #[tokio::test]
 async fn a_leftover_machine_is_deleted_until_the_provider_confirms_it() {
-    let leftover = json!({
-        "workerId": "wrk-before",
-        "deploymentId": "dep-1",
-        "modelId": "model-1",
-        "providerId": "cloud",
-        "providerInstanceId": "pod-before",
-        "inferenceBaseUrl": "",
-        "engine": "mlx",
-        "idleTimeoutSec": 300,
-    });
+    // Its worker had not joined when the Gateway stopped, and the request it was for has failed since
     let outside = Outside {
-        leases: BTreeMap::from([("wrk-before".to_string(), leftover)]),
         deletion_answer: Some(StatusCode::INTERNAL_SERVER_ERROR),
-        ..Outside::default()
+        ..with_leases([leftover("wrk-1", "")])
     };
     let cloud = Cloud::start_with(outside, quick()).await;
-    assert_eq!(cloud.deletions(2).await[1], recorded("pod-before"));
+    assert_eq!(cloud.deletions(2).await[1], recorded("pod-of-wrk-1"));
 
     cloud.set(|outside| outside.deletion_answer = None);
-    cloud
-        .find("the end of the lease", |outside| {
-            outside.leases.is_empty().then_some(())
-        })
-        .await;
+    cloud.no_leases().await;
+}
+
+#[tokio::test]
+async fn no_machine_is_rented_before_the_earlier_ones_are_known() {
+    let survivor = Router::new()
+        .route("/health", get(async || StatusCode::OK))
+        .route("/v1/chat/completions", post(async || Json(json!({}))));
+    let address = format!("http://{}", serve(survivor).await);
+    let outside = Outside {
+        leases_unreadable: true,
+        ..with_leases([leftover("wrk-1", &address)])
+    };
+    // The Gateway would not ask for the leases again before the end of this test
+    let timing = MachineTiming {
+        lease_pause: Duration::from_secs(3600),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(outside, timing).await;
+    let (status, body) = finished(cloud.gateway.ask(false)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("machines of an earlier run"), "{body}");
+    assert_eq!(cloud.stranger().await.closed().await, Some(NOT_YET));
+
+    // But the next request does, and gets the worker that has been running all the time
+    cloud.set(|outside| outside.leases_unreadable = false);
+    let (status, body) = finished(cloud.gateway.ask(false)).await;
+    assert_eq!(status, 200, "{body}");
+    cloud.set(|outside| assert!(outside.machines.is_empty()));
+    assert_eq!(cloud.stranger().await.closed().await, Some(REFUSED));
+}
+
+#[tokio::test]
+async fn the_gateway_asks_for_the_leases_until_it_gets_them() {
+    let outside = Outside {
+        leases_unreadable: true,
+        ..with_leases([leftover("wrk-1", "")])
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    cloud.listed(3).await;
+    cloud.set(|outside| outside.leases_unreadable = false);
+    cloud.no_leases().await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-of-wrk-1")]);
+}
+
+#[tokio::test]
+async fn a_lease_stays_as_long_as_its_provider_cannot_be_resolved() {
+    let outside = Outside {
+        credentials_unreadable: true,
+        ..with_leases([leftover("wrk-1", "")])
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    cloud.listed(3).await;
+    cloud.set(|outside| {
+        assert_eq!(outside.leases.len(), 1);
+        assert!(outside.deletions.is_empty());
+        outside.credentials_unreadable = false;
+    });
+    cloud.no_leases().await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-of-wrk-1")]);
+}
+
+#[tokio::test]
+async fn a_lease_that_makes_no_sense_holds_up_only_itself() {
+    let mut strange = leftover("wrk-1", "");
+    strange["engine"] = json!("an engine that only a newer Gateway knows");
+    let cloud = Cloud::start_with(with_leases([strange, leftover("wrk-2", "")]), quick()).await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-of-wrk-2")]);
+    cloud.listed(3).await;
+    cloud.set(|outside| assert!(outside.leases.contains_key("wrk-1")));
+}
+
+#[tokio::test]
+async fn the_machine_of_a_deleted_deployment_is_deleted() {
+    let mut lease = leftover("wrk-1", "");
+    lease["deploymentId"] = Value::Null;
+    let cloud = Cloud::start_with(with_leases([lease]), quick()).await;
+    cloud.no_leases().await;
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-of-wrk-1")]);
 }

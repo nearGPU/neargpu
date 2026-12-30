@@ -1,0 +1,210 @@
+//! Picks up the machines that an earlier run of the gateway has rented.
+//!
+//! The gateway knows them only from their leases. It rents no machine before it has read those, because
+//! that could be a second one next to one that it is about to find.
+
+use super::{
+    ScaleToZeroCoordinator, WarmWorker, idle_timeout_or,
+    machines::{CloudMachine, LONGEST_LEASE_PAUSE, MachineState, is_http, pause_after},
+};
+use anyhow::{Context, Result};
+use futures_util::future::join_all;
+use neargpu_protocol::{PersistedWorkerLease, ProviderRecord};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::time::sleep;
+use tracing::{error, info, warn};
+
+#[derive(Deserialize)]
+struct LeaseList {
+    /// Not decoded yet, so that a lease that makes no sense holds up only itself
+    leases: Vec<Value>,
+}
+
+impl ScaleToZeroCoordinator {
+    pub(super) fn knows_earlier_machines(&self) -> bool {
+        self.knows_earlier_machines.load(Ordering::SeqCst)
+    }
+
+    /// Asks for the leases until the Control Plane returns them, and as long as there is one that the
+    /// gateway cannot make use of.
+    pub(super) async fn find_earlier_machines(self: Arc<Self>) {
+        let mut failures = 0;
+        loop {
+            let pause = match self.reconcile_persisted_leases().await {
+                Ok(0) => return,
+                Ok(_) => {
+                    failures = 0;
+                    self.timing.second_look
+                }
+                Err(err) => {
+                    failures += 1;
+                    let pause = pause_after(failures, self.timing.lease_pause, LONGEST_LEASE_PAUSE);
+                    warn!(
+                        error = %format!("{err:#}"),
+                        retry_in = ?pause,
+                        "the control plane has not returned the worker leases; no cloud machine starts before that"
+                    );
+                    pause
+                }
+            };
+            sleep(pause).await;
+        }
+    }
+
+    /// Asks for the leases now, unless the gateway has read them already.
+    pub(super) async fn ensure_earlier_machines_known(self: &Arc<Self>) -> Result<()> {
+        let _reading = self.reconcile_lock.lock().await;
+        if !self.knows_earlier_machines() {
+            self.read_leases().await?;
+        }
+        Ok(())
+    }
+
+    /// Reads the leases and decides about every machine that the gateway has not known before. Returns
+    /// how many leases it could not make use of.
+    pub async fn reconcile_persisted_leases(self: &Arc<Self>) -> Result<usize> {
+        let _reading = self.reconcile_lock.lock().await;
+        self.read_leases().await
+    }
+
+    async fn read_leases(self: &Arc<Self>) -> Result<usize> {
+        let list: LeaseList = self
+            .http
+            .get(format!("{}/internal/leases", self.control_plane_url))
+            .header("x-internal-secret", &self.internal_secret)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("failed fetching persisted worker_leases from Control Plane")?
+            .error_for_status()
+            .context("Control Plane returned error on GET /internal/leases")?
+            .json()
+            .await
+            .context("failed decoding the list of worker_leases")?;
+        let leases = list.leases.into_iter().map(|lease| self.use_lease(lease));
+        let used = join_all(leases).await;
+        self.knows_earlier_machines.store(true, Ordering::SeqCst);
+        Ok(used.into_iter().filter(|used| !used).count())
+    }
+
+    /// Returns `false` if the gateway can neither use nor delete the machine.
+    async fn use_lease(self: &Arc<Self>, mut lease: Value) -> bool {
+        let field = |name: &str| lease[name].as_str().unwrap_or_default().to_string();
+        let worker_id = field("workerId");
+        // This gateway has rented the machine itself, or has found it before
+        if self.machines.contains_key(&worker_id) {
+            return true;
+        }
+        let (provider_id, instance_id) = (field("providerId"), field("providerInstanceId"));
+        // Decoded by itself, because an error could quote its credentials
+        let provider = lease.get_mut("provider").map(Value::take);
+        let provider = serde_json::from_value::<ProviderRecord>(provider.unwrap_or_default());
+        let lease = serde_json::from_value::<PersistedWorkerLease>(lease);
+        let problem = match (lease, provider) {
+            (Ok(lease), Ok(provider)) => {
+                self.use_machine(lease, provider).await;
+                return true;
+            }
+            (Err(err), _) => format!("its lease makes no sense: {err}"),
+            (Ok(_), Err(_)) => {
+                "the control plane has no readable record of its provider".to_string()
+            }
+        };
+        error!(
+            worker_id = %worker_id,
+            provider_id = %provider_id,
+            instance_id = %instance_id,
+            "cannot use or delete a rented machine that may still run: {problem}"
+        );
+        false
+    }
+
+    /// Goes on with a machine if its worker still answers, and deletes it otherwise.
+    async fn use_machine(self: &Arc<Self>, lease: PersistedWorkerLease, provider: ProviderRecord) {
+        if is_http(&lease.inference_base_url) && self.is_healthy(&lease.inference_base_url).await {
+            self.readopt(lease, provider).await;
+            return;
+        }
+        info!(
+            worker_id = %lease.worker_id,
+            instance_id = %lease.provider_instance_id,
+            model_id = %lease.model_id,
+            "deleting a machine that an earlier run of the gateway has left behind"
+        );
+        let machine = CloudMachine::from_lease(lease, provider, MachineState::Deleting, None, 1);
+        self.machine_found(&machine);
+        let slot = self.slot_for(&machine.model_id);
+        self.give_up(&mut *slot.lock().await, &machine);
+    }
+
+    async fn is_healthy(&self, address: &str) -> bool {
+        let health = format!("{}/health", address.trim_end_matches('/'));
+        let answer = self
+            .http
+            .get(health)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await;
+        answer.is_ok_and(|answer| answer.status().is_success())
+    }
+
+    async fn readopt(self: &Arc<Self>, mut lease: PersistedWorkerLease, provider: ProviderRecord) {
+        let by_default = self.fetch_deployment_topology(&lease.model_id, None).await;
+        let targeted = self
+            .fetch_deployment_topology(&lease.model_id, Some(&lease.provider_id))
+            .await;
+
+        let is_default_eligible = by_default.as_ref().map_or(true, |topology| {
+            topology.provider.id == lease.provider_id
+                || topology
+                    .fallback_providers
+                    .iter()
+                    .any(|fallback| fallback.id == lease.provider_id)
+        });
+        let explicit_target = (!is_default_eligible).then(|| lease.provider_id.clone());
+
+        let topology = targeted.as_ref().or(by_default.as_ref()).ok();
+        let (max_replicas, max_concurrent) = topology.map_or((1, 4), |topology| {
+            (
+                topology.deployment.max_replicas.max(1) as usize,
+                topology.deployment.max_concurrent_per_worker.max(1) as usize,
+            )
+        });
+        lease.engine = lease
+            .engine
+            .or_else(|| topology.map(|topology| topology.model.engine.clone()));
+        lease.idle_timeout_sec = idle_timeout_or(lease.idle_timeout_sec);
+
+        info!(
+            worker_id = %lease.worker_id,
+            instance_id = %lease.provider_instance_id,
+            model_id = %lease.model_id,
+            "re-adopted reachable warm worker from persisted lease"
+        );
+        let slot = self.slot_for(&lease.model_id);
+        let mut guard = slot.lock().await;
+        if let Ok(topology) = by_default {
+            guard.default_primary_provider_id = Some(topology.provider.id);
+        }
+        let target = guard.target_state_mut(&explicit_target);
+        target.max_replicas = target.max_replicas.max(max_replicas);
+
+        let address = lease.inference_base_url.clone();
+        let machine = CloudMachine::from_lease(
+            lease,
+            provider,
+            MachineState::Ready,
+            explicit_target,
+            max_concurrent,
+        );
+        self.machine_found(&machine);
+        guard
+            .workers
+            .push(Arc::new(WarmWorker::on_machine(&machine, address)));
+    }
+}
