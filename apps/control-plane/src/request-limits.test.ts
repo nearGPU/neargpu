@@ -290,14 +290,17 @@ describe("Control Plane request limits", () => {
   });
 
   test("rejects a fallback instance type without a name, and creates no deployment", async () => {
-    await withSignedInApp(async ({ app, postJson }) => {
+    await withSignedInApp(async ({ app, bearerToken, postJson }) => {
       const unnamed = deploymentBody("dep-unnamed", { fallbackInstanceTypes: ["g6.xlarge", ""] });
       const res = await postJson("/api/v1/deployments", unnamed);
       expect(res.status).toBe(400);
       const { error } = (await res.json()) as { error: FlattenedError };
       expect(Object.keys(error.fieldErrors)).toEqual(["fallbackInstanceTypes"]);
 
-      const listed = await (await app.request(`${BASE_URL}/api/v1/deployments`)).text();
+      const list = await app.request(`${BASE_URL}/api/v1/deployments`, {
+        headers: { Authorization: `Bearer ${bearerToken}` },
+      });
+      const listed = await list.text();
       expect(listed).toContain("dep-qwen-coder-local");
       expect(listed).not.toContain("dep-unnamed");
     });

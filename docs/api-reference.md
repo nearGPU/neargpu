@@ -10,7 +10,7 @@ The Control Plane manages operator authentication, scoped `ngpu_sk_...` API keys
 
 ### Authentication Modes
 
-- **Operator / Catalog Mutation Routes (`POST /api/v1/*`):** Require an authenticated Better Auth session via `Authorization: Bearer <SESSION_TOKEN>` or session cookie.
+- **Catalog Routes (`/api/v1/*`):** Every request needs the login of an operator, which is a Better Auth session in `Authorization: Bearer <SESSION_TOKEN>` or in the session cookie. Without one the answer is `401 Unauthorized`, whatever the method, and also when there is no such route. An `ngpu_sk_...` API key is not a login. `GET /api/v1/models` and `GET /api/v1/deployments` accept `x-internal-secret: <INTERNAL_CONTROL_SECRET>` as well, because the Gateway reads these two lists.
 - **Internal Gateway Routes (`/internal/*`):** Require `x-internal-secret: <INTERNAL_CONTROL_SECRET>` (returns `403 Forbidden` on mismatch).
 
 ---
@@ -44,7 +44,7 @@ curl -i -X POST http://127.0.0.1:3001/api/auth/sign-up/email \
   }'
 ```
 
-Use the `token` field from the JSON response (or the `set-auth-token` response header) as `Authorization: Bearer <SESSION_TOKEN>` for catalog mutations.
+Use the `token` field from the JSON response (or the `set-auth-token` response header) as `Authorization: Bearer <SESSION_TOKEN>` for the routes under `/api/v1`.
 
 Only the first account can sign up. After that the answer is `403` with the code `SIGN_UP_CLOSED`, because every account is an operator with full access to the catalog and the models. Set `ALLOW_SIGN_UP=1` while a teammate signs up. A local server that seeds its defaults keeps sign-up open.
 
@@ -111,7 +111,8 @@ curl -X DELETE http://127.0.0.1:3001/api/v1/keys/b15d907a-1a42-4c0c-9a91-82b5a2f
 Lists registered compute providers with `encryptedCredentials` redacted (`hasCredentials: boolean`).
 
 ```bash
-curl http://127.0.0.1:3001/api/v1/providers
+curl http://127.0.0.1:3001/api/v1/providers \
+  -H "Authorization: Bearer <SESSION_TOKEN>"
 ```
 
 ```json
@@ -177,7 +178,7 @@ Registers a GPU compute provider and encrypts runtime provider + S3/R2 credentia
 
 ### `GET /api/v1/models`, `POST /api/v1/models`, `PATCH /api/v1/models/:id` & `DELETE /api/v1/models/:id`
 
-Lists (`GET`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), updates in place (`PATCH /api/v1/models/:id`), or deletes (`DELETE /api/v1/models/:id`, cascading associated deployments while preserving `usage_events`) an Open-Weights model backed by S3/R2 sharded weights.
+Lists (`GET`), registers (`POST`), updates in place (`PATCH /api/v1/models/:id`), or deletes (`DELETE /api/v1/models/:id`, cascading associated deployments while preserving `usage_events`) an Open-Weights model backed by S3/R2 sharded weights.
 
 - `format`: `"gguf"` (default) or `"safetensors"`
 - `engine`: `"llama-server"` (default), `"mistral-rs"`, `"mlx"` (runs MLX checkpoint directories on `mlx-lm`'s server, or on `MLX_DISTRIBUTED_BIN` when set, and single-file weights on an OOM-guarded `llama-server`), or `"splash"` (opt-in Apple Silicon `splash serve` backend)
@@ -219,7 +220,7 @@ Lists (`GET`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN
 
 ### `GET /api/v1/adapters`, `POST /api/v1/adapters` & `DELETE /api/v1/adapters/:id`
 
-Lists (`GET`, optional `?baseModelId=<id>`), registers (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), or deletes (`DELETE`) S3/R2-backed `.gguf` LoRA adapters.
+Lists (`GET`, optional `?baseModelId=<id>`), registers (`POST`), or deletes (`DELETE`) S3/R2-backed `.gguf` LoRA adapters.
 
 **`POST /api/v1/adapters` Request:**
 
@@ -239,7 +240,7 @@ Lists (`GET`, optional `?baseModelId=<id>`), registers (`POST`, requires `Author
 
 ### `GET /api/v1/deployments`, `POST /api/v1/deployments` & `DELETE /api/v1/deployments/:id`
 
-Lists (`GET`), creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), or deletes (`DELETE /api/v1/deployments/:id`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds`, `fallbackInstanceTypes` and `loraAdapters` bindings). Multiple deployments can be registered for the same `modelId` across different `providerId` backends so callers can target a specific GPU provider on demand.
+Lists (`GET`), creates (`POST`), or deletes (`DELETE /api/v1/deployments/:id`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds`, `fallbackInstanceTypes` and `loraAdapters` bindings). Multiple deployments can be registered for the same `modelId` across different `providerId` backends so callers can target a specific GPU provider on demand.
 
 **`POST /api/v1/deployments` Request:**
 
@@ -278,8 +279,8 @@ So one list can name the types of two clouds, such as `"NVIDIA RTX A5000"` for R
 Tracks ephemeral `imatrix-quantize` (`llama-imatrix` + `llama-quantize`) and `finetune` (`llama-finetune`) adaptation jobs and their benchmark promotion outcomes.
 
 - `GET /api/v1/jobs`: Supports optional `?status=<pending|running|completed|failed|promoted|rejected>&baseModelId=<id>&limit=<1..500>`.
-- `POST /api/v1/jobs` (`Authorization: Bearer <SESSION_TOKEN>`): Creates a job record (resolving `baseS3Uri` automatically when `baseModelId` references a cataloged model; requires `targetQuant` for `"imatrix-quantize"`).
-- `PATCH /api/v1/jobs/:id` (`Authorization: Bearer <SESSION_TOKEN>`): Updates `status`, `baselineScorePct`, `candidateScorePct`, or `errorMessage`.
+- `POST /api/v1/jobs`: Creates a job record (resolving `baseS3Uri` automatically when `baseModelId` references a cataloged model; requires `targetQuant` for `"imatrix-quantize"`).
+- `PATCH /api/v1/jobs/:id`: Updates `status`, `baselineScorePct`, `candidateScorePct`, or `errorMessage`.
 
 **`POST /api/v1/jobs` Request:**
 
@@ -314,7 +315,8 @@ Returns inference telemetry events ordered newest-first (`promptTokens`, `comple
 - `limit`: Integer between `1` and `1000` (default `50`).
 
 ```bash
-curl "http://127.0.0.1:3001/api/v1/usage?apiKeyId=b15d907a-1a42-4c0c-9a91-82b5a2fd8a10&engine=splash&limit=100"
+curl "http://127.0.0.1:3001/api/v1/usage?apiKeyId=b15d907a-1a42-4c0c-9a91-82b5a2fd8a10&engine=splash&limit=100" \
+  -H "Authorization: Bearer <SESSION_TOKEN>"
 ```
 
 ---
@@ -513,7 +515,7 @@ The defaults of the secrets are in the source code, so they only apply to a stan
 | `BETTER_AUTH_SECRET`       | a value from the source                                     | Secret used by Better Auth to sign sessions and tokens (`32+` chars in prod).                                                                           |
 | `BETTER_AUTH_URL`          | `http://127.0.0.1:3001` (or request origin)                 | Canonical public URL of the Control Plane.                                                                                                              |
 | `PROVIDER_CREDENTIALS_KEY` | Falls back to `BETTER_AUTH_SECRET`                          | Secret used to derive the WebCrypto AES-256-GCM key encrypting provider/S3 credentials.                                                                 |
-| `INTERNAL_CONTROL_SECRET`  | `dev-internal-gateway-secret`                               | Shared secret verifying Gateway → Control Plane `/internal/*` requests.                                                                                 |
+| `INTERNAL_CONTROL_SECRET`  | `dev-internal-gateway-secret`                               | Shared secret of the Gateway, for `/internal/*` and for the lists of models and deployments.                                                            |
 | `ALLOW_SIGN_UP`            | unset                                                       | Set to `"1"` to let anyone sign up. Otherwise only the first account can, except on a server that seeds the local defaults.                             |
 | `AUTO_BOOTSTRAP_SCHEMA`    | unset                                                       | Set to `"1"` on Vercel Fluid Compute or Cloudflare Workers to run idempotent DDL migrations on startup. Needed for the first request after each update. |
 | `SEED_LOCAL_DEFAULTS`      | enabled (`"0"` in container)                                | Set to `"0"` to skip seeding the local catalog, operator account, and bootstrap dev key (preserves existing key revocation state across restarts).      |

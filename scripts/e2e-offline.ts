@@ -1199,11 +1199,7 @@ async function main() {
       `Expected 6 usage events for qwen-hybrid with llama-server engine and tok/s telemetry, got ${JSON.stringify(hybridUsage)}`,
     );
 
-    const keyUsageData = (await (
-      await fetch(
-        `${CONTROL_PLANE_URL}/api/v1/usage?apiKeyId=${encodeURIComponent(apiKeyId)}&limit=50`,
-      )
-    ).json()) as {
+    const keyUsageData = await execNgpuJson<{
       usage: Array<{
         providerId: string | null;
         engine: string | null;
@@ -1214,7 +1210,7 @@ async function main() {
         ttftMs: number;
         coldStartMs: number;
       }>;
-    };
+    }>(["usage", "--key-id", apiKeyId, "--limit", "50"]);
     assert(
       keyUsageData.usage.length >= 5,
       `Expected >=5 usage events for primary key, got ${keyUsageData.usage.length}`,
@@ -2515,9 +2511,7 @@ process.on("SIGTERM", async () => {
       `Expected e2e-imatrix-job in promoted jobs list, got ${JSON.stringify(promotedJobs)}`,
     );
 
-    const usageData = (await (
-      await fetch(`${CONTROL_PLANE_URL}/api/v1/usage?limit=200`)
-    ).json()) as { usage: unknown[] };
+    const usageData = await execNgpuJson<{ usage: unknown[] }>(["usage", "--limit", "200"]);
 
     console.log(
       `\n✅ ALL 15 OFFLINE END-TO-END, STANDBY TUNNEL, THUNDERBOLT GANG CLUSTERING, SPLASH SUPERVISION, STREAM CANCELLATION, EXPLICIT PROVIDER TARGETING, FAILOVER, SPECULATIVE & ADAPTATION STAGES PASSED! (${usageData.usage.length} total usage events recorded, all workers & persisted leases scaled cleanly back to 0)`,

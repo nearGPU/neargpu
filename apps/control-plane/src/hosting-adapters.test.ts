@@ -102,10 +102,12 @@ describe("Cloud Hosting Entrypoints (Vercel Fluid Compute & Cloudflare Workers)"
       const res = await vercelApp.fetch(new Request("https://inference-cp.vercel.app/health"));
       expect(res.status).toBe(200);
 
-      const modelsRes = await vercelApp.fetch(
-        new Request("https://inference-cp.vercel.app/api/v1/models"),
+      const listModels = (headers: Record<string, string>) =>
+        vercelApp.fetch(new Request("https://inference-cp.vercel.app/api/v1/models", { headers }));
+      expect((await listModels({ "x-internal-secret": "vercel-internal-secret" })).status).toBe(
+        200,
       );
-      expect(modelsRes.status).toBe(200);
+      expect((await listModels({})).status).toBe(401);
     } finally {
       for (const [name, value] of saved) {
         if (value === undefined) delete process.env[name];

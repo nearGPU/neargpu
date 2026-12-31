@@ -132,7 +132,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     credentialsEncryptionSecret: credentialsSecret,
   } = deps;
 
-  const app = new Hono();
+  const app = new Hono<{ Variables: { userId: string } }>();
 
   // Answers 413 to an oversized body before any route reads it, Better Auth's
   // handler included. A body without Content-Length is counted while streamed.
@@ -149,13 +149,24 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   // Mount Better Auth handler (supports Bun, Vercel Fluid Compute, Cloudflare Workers, AWS)
   app.on(["GET", "POST"], "/api/auth/*", (c) => auth.handler(c.req.raw));
 
-  // Issue a scoped `ngpu_sk_...` API key for coding harnesses (requires authenticated Better Auth session)
-  app.post("/api/v1/keys", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
+  // Everything under /api/v1 needs an operator's login, whatever the method, and even if there is no such route.
+  // So a new route is closed without a check of its own.
+  app.use("/api/v1/*", async (c, next) => {
+    // The Gateway has no account. It reads two lists for its own `GET /v1/models`.
+    const isGateway =
+      c.req.method === "GET" &&
+      (c.req.path === "/api/v1/models" || c.req.path === "/api/v1/deployments") &&
+      c.req.header("x-internal-secret") === internalSecret;
+    if (!isGateway) {
+      const session = await auth.api.getSession({ headers: c.req.raw.headers });
+      if (!session?.user) return c.json({ error: "Unauthorized" }, 401);
+      c.set("userId", session.user.id);
     }
+    await next();
+  });
 
+  // Issue a scoped `ngpu_sk_...` API key for coding harnesses
+  app.post("/api/v1/keys", async (c) => {
     const bodySchema = z.object({
       name: z.string().min(1).default("harness-key"),
       allowedModels: z.array(z.string()).max(MAX_KEY_ALLOWED_MODELS).optional(),
@@ -171,7 +182,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     const { organizationId } = parsed.data;
     if (
       organizationId !== undefined &&
-      !(await isOrganizationMember(db, session.user.id, organizationId))
+      !(await isOrganizationMember(db, c.get("userId"), organizationId))
     ) {
       return c.json({ error: `Unknown organization '${organizationId}'` }, 400);
     }
@@ -188,7 +199,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     }
 
     const created = await issueInferenceApiKey(db, {
-      userId: session.user.id,
+      userId: c.get("userId"),
       name: parsed.data.name,
       allowedModels: parsed.data.allowedModels,
       organizationId,
@@ -198,28 +209,20 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.get("/api/v1/keys", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-    const keys = await listInferenceApiKeys(db, session.user.id);
+    const keys = await listInferenceApiKeys(db, c.get("userId"));
     return c.json({ keys });
   });
 
   app.delete("/api/v1/keys/:id", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
     const keyId = c.req.param("id");
-    const revoked = await revokeInferenceApiKey(db, session.user.id, keyId);
+    const revoked = await revokeInferenceApiKey(db, c.get("userId"), keyId);
     if (!revoked) {
       return c.json({ error: "API key not found" }, 404);
     }
     return c.json({ id: keyId, revoked: true });
   });
 
-  // Public/authenticated catalog endpoints (redacts encryptedCredentials at rest)
+  // The keys of a provider stay in the database, also for an operator
   app.get("/api/v1/providers", async (c) => {
     const rows = await db.select().from(computeProviders);
     const redacted = rows.map(({ encryptedCredentials, ...rest }) => ({
@@ -230,11 +233,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.post("/api/v1/providers", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-
     const schema = z
       .object({
         id: z.string().min(1),
@@ -286,7 +284,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     const { organizationId } = parsed.data;
     if (
       organizationId !== undefined &&
-      !(await isOrganizationMember(db, session.user.id, organizationId))
+      !(await isOrganizationMember(db, c.get("userId"), organizationId))
     ) {
       return c.json({ error: `Unknown organization '${organizationId}'` }, 400);
     }
@@ -352,10 +350,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     });
 
   app.post("/api/v1/models", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
     const schema = z.object({
       id: z.string().min(1),
       displayName: z.string().min(1),
@@ -390,11 +384,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.patch("/api/v1/models/:id", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-
     const patchSchema = z.object({
       displayName: z.string().min(1).optional(),
       hfRepo: z.string().min(1).optional(),
@@ -459,10 +448,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.delete("/api/v1/models/:id", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
     const modelId = c.req.param("id");
     const [existing] = await db
       .select({ id: models.id })
@@ -489,10 +474,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.post("/api/v1/adapters", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
     const schema = z.object({
       id: z.string().min(1),
       name: z.string().min(1),
@@ -516,10 +497,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.delete("/api/v1/adapters/:id", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
     const adapterId = c.req.param("id");
     const existing = await db
       .select()
@@ -539,11 +516,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.post("/api/v1/deployments", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-
     const schema = z.object({
       id: z.string().min(1),
       modelId: z.string().min(1),
@@ -614,10 +586,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.delete("/api/v1/deployments/:id", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
     const deploymentId = c.req.param("id");
     const [existing] = await db
       .select({ id: deployments.id })
@@ -665,11 +633,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.post("/api/v1/jobs", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-
     const schema = z
       .object({
         id: z.string().min(1).optional(),
@@ -743,11 +706,6 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.patch("/api/v1/jobs/:id", async (c) => {
-    const session = await auth.api.getSession({ headers: c.req.raw.headers });
-    if (!session?.user) {
-      return c.json({ error: "Unauthorized" }, 401);
-    }
-
     const jobId = c.req.param("id");
     const schema = z.object({
       status: z

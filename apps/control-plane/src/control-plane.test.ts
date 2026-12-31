@@ -80,6 +80,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       };
       const bearerToken = signUpRes.headers.get("set-auth-token") ?? signUpBody.token;
       expect(bearerToken).toBeTruthy();
+      const withLogin = { headers: { Authorization: `Bearer ${bearerToken}` } };
 
       // 3. Issue scoped `ngpu_sk_...` API key using Better Auth session Bearer token
       const createKeyRes = await app.request("http://localhost:3001/api/v1/keys", {
@@ -161,8 +162,8 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(rawDbRow?.encryptedCredentials?.startsWith("v1:")).toBe(true);
       expect(rawDbRow?.encryptedCredentials?.includes("rpa_super_secret_cloud_key")).toBe(false);
 
-      // Verify public GET /api/v1/providers redacts ciphertext & raw secrets
-      const listProvRes = await app.request("http://localhost:3001/api/v1/providers");
+      // Verify GET /api/v1/providers redacts ciphertext & raw secrets, also for an operator
+      const listProvRes = await app.request("http://localhost:3001/api/v1/providers", withLogin);
       expect(listProvRes.status).toBe(200);
       const listProvText = await listProvRes.text();
       expect(listProvText.includes("rpa_super_secret_cloud_key")).toBe(false);
@@ -280,6 +281,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
 
       const filteredByKeyRes = await app.request(
         `http://localhost:3001/api/v1/usage?apiKeyId=${encodeURIComponent(keyDataWithId.id!)}&limit=10`,
+        withLogin,
       );
       expect(filteredByKeyRes.status).toBe(200);
       const filteredByKey = (await filteredByKeyRes.json()) as {
@@ -301,6 +303,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
 
       const filteredByModelRes = await app.request(
         "http://localhost:3001/api/v1/usage?modelId=qwen3-coder-30b&limit=1",
+        withLogin,
       );
       expect(filteredByModelRes.status).toBe(200);
       const filteredByModel = (await filteredByModelRes.json()) as {
@@ -327,6 +330,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
 
       const filteredByEngineAndProvRes = await app.request(
         "http://localhost:3001/api/v1/usage?engine=splash&providerId=mac-studio",
+        withLogin,
       );
       expect(filteredByEngineAndProvRes.status).toBe(200);
       const filteredByEngineAndProv = (await filteredByEngineAndProvRes.json()) as {
@@ -337,12 +341,16 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
 
       const emptyEngineFilterRes = await app.request(
         "http://localhost:3001/api/v1/usage?engine=mlx",
+        withLogin,
       );
       expect(emptyEngineFilterRes.status).toBe(200);
       const emptyEngineFilter = (await emptyEngineFilterRes.json()) as { usage: unknown[] };
       expect(emptyEngineFilter.usage).toHaveLength(0);
 
-      const badLimitRes = await app.request("http://localhost:3001/api/v1/usage?limit=0");
+      const badLimitRes = await app.request(
+        "http://localhost:3001/api/v1/usage?limit=0",
+        withLogin,
+      );
       expect(badLimitRes.status).toBe(400);
 
       // 8. Remote-node primary provider + ordered fallbackProviders + worker_leases CRUD
@@ -433,7 +441,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
         fallbackInstanceTypes: ["NVIDIA RTX A6000", "g6e.2xlarge"],
       });
       const { deployments: listedDeployments } = (await (
-        await app.request("http://localhost:3001/api/v1/deployments")
+        await app.request("http://localhost:3001/api/v1/deployments", withLogin)
       ).json()) as { deployments: Array<{ id: string; fallbackInstanceTypes: string[] }> };
       const listedTypes = new Map(listedDeployments.map((d) => [d.id, d.fallbackInstanceTypes]));
       expect(listedTypes.get("dep-qwen3-hybrid")).toEqual(["NVIDIA RTX A6000", "g6e.2xlarge"]);
@@ -722,7 +730,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(patchJobRes.status).toBe(200);
 
       const promotedJobsRes = (await (
-        await app.request("http://localhost:3001/api/v1/jobs?status=promoted")
+        await app.request("http://localhost:3001/api/v1/jobs?status=promoted", withLogin)
       ).json()) as {
         jobs: Array<{
           id: string;
@@ -1188,7 +1196,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(deletedTopoRes.status).toBe(404);
 
       const preservedUsageRes = (await (
-        await app.request("http://localhost:3001/api/v1/usage?modelId=qwen3-coder-30b")
+        await app.request("http://localhost:3001/api/v1/usage?modelId=qwen3-coder-30b", withLogin)
       ).json()) as { usage: Array<{ modelId: string; promptTokens: number }> };
       expect(preservedUsageRes.usage.length).toBe(1);
       expect(preservedUsageRes.usage[0]?.promptTokens).toBe(1024);

@@ -4,9 +4,11 @@ import { createControlPlaneApp } from "./app.ts";
 import { createAuth } from "./auth.ts";
 import { MissingSecretsError, hostedSecrets } from "./secrets.ts";
 
-let initializedAppPromise: Promise<Hono> | null = null;
+type ControlPlaneApp = ReturnType<typeof createControlPlaneApp>;
 
-async function initFluidComputeApp(): Promise<Hono> {
+let initializedAppPromise: Promise<ControlPlaneApp> | null = null;
+
+async function initFluidComputeApp(): Promise<ControlPlaneApp> {
   const secrets = hostedSecrets(typeof process !== "undefined" ? process.env : {});
   const databaseUrl =
     (typeof process !== "undefined" ? process.env.DATABASE_URL : undefined) ?? "memory://";
