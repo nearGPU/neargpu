@@ -4,6 +4,7 @@ pub mod aws_ec2;
 pub mod openstack;
 pub mod prime_intellect;
 pub mod runpod;
+mod spawn_error;
 #[cfg(test)]
 mod test_server;
 
@@ -11,6 +12,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use neargpu_protocol::{ProviderKind, ProviderRecord, WorkerBootstrapPayload};
 use serde::{Deserialize, Serialize};
+pub use spawn_error::{SpawnError, SpawnFailure};
 use std::time::Duration;
 
 /// How long a provider may take to answer a call completely.
@@ -29,6 +31,24 @@ pub struct SpawnWorkerRequest {
     pub vram_required_mb: u32,
     pub container_image: String,
     pub bootstrap: WorkerBootstrapPayload,
+}
+
+impl SpawnWorkerRequest {
+    /// The secrets that the provider gets with the order. A driver adds its login, and the order itself if
+    /// it sends it in Base64, where nobody would recognize the secrets.
+    pub(crate) fn secrets<'a>(&'a self, others: &[&'a str]) -> Vec<&'a str> {
+        let worker = &self.bootstrap;
+        [
+            worker.s3_access_key_id.as_deref(),
+            worker.s3_secret_access_key.as_deref(),
+            Some(worker.join_token.as_str()),
+            worker.cluster_token.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(others.iter().copied())
+        .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,7 +81,7 @@ pub enum Termination {
 #[async_trait]
 pub trait ComputeProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
-    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle>;
+    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle, SpawnError>;
     async fn status(&self, handle: &InstanceHandle) -> Result<InstanceState>;
     async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination>;
 }
@@ -202,7 +222,7 @@ mod tests {
     ];
 
     /// Every kind of provider that rents out machines.
-    const CLOUDS: [ProviderKind; 5] = [
+    pub(crate) const CLOUDS: [ProviderKind; 5] = [
         ProviderKind::AwsEc2,
         ProviderKind::Runpod,
         ProviderKind::Akash,
@@ -210,8 +230,11 @@ mod tests {
         ProviderKind::PrimeIntellect,
     ];
 
+    /// The key with which the Gateway logs in to each of them.
+    pub(crate) const LOGIN: &str = "provider-login-0123456789";
+
     /// The driver of a provider whose API is at `url`, and a machine to ask about.
-    async fn cloud_at(
+    pub(crate) async fn cloud_at(
         kind: &ProviderKind,
         url: &str,
     ) -> (Box<dyn ComputeProvider>, InstanceHandle) {
@@ -222,9 +245,9 @@ mod tests {
             endpoint_url: Some(url.to_string()),
             region: "us-east-1".to_string(),
             credentials: Some(ProviderRuntimeCredentials {
-                api_key: Some("key".to_string()),
-                aws_access_key_id: Some("key".to_string()),
-                aws_secret_access_key: Some("secret".to_string()),
+                api_key: Some(LOGIN.to_string()),
+                aws_access_key_id: Some(LOGIN.to_string()),
+                aws_secret_access_key: Some(LOGIN.to_string()),
                 ..Default::default()
             }),
             s3_endpoint_url: None,
@@ -244,7 +267,11 @@ mod tests {
                 let (provider, machine) = cloud_at(&kind, &api.url).await;
                 let failed = tokio::spawn(async move {
                     match call {
-                        "spawn" => provider.spawn(&sample_request()).await.is_err(),
+                        "spawn" => {
+                            let error = provider.spawn(&sample_request()).await.unwrap_err();
+                            assert_eq!(error.failure, SpawnFailure::NoClearAnswer);
+                            error.to_string() == "no answer within 30 seconds"
+                        }
                         "status" => provider.status(&machine).await.is_err(),
                         _ => provider.terminate(&machine).await.is_err(),
                     }

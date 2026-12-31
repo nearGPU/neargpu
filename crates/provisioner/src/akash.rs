@@ -1,8 +1,8 @@
 use crate::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest, Termination, api_client,
-    read_termination,
+    ComputeProvider, InstanceHandle, InstanceState, SpawnError, SpawnWorkerRequest, Termination,
+    api_client, read_termination, spawn_error::send_order,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use neargpu_protocol::ProviderKind;
 use serde::{Deserialize, Serialize};
@@ -96,19 +96,15 @@ impl ComputeProvider for AkashProvider {
         ProviderKind::Akash
     }
 
-    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle> {
-        let sdl = self.render_sdl(req)?;
-        let resp: CreateAkashDeploymentResp = self
+    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle, SpawnError> {
+        let sdl = self.render_sdl(req).map_err(SpawnError::unsent)?;
+        let order = self
             .http
             .post(format!("{}/v1/deployments", self.base_url))
             .header("x-api-key", &self.api_key)
-            .json(&CreateAkashDeploymentReq { sdl, deposit: 5.0 })
-            .send()
-            .await
-            .context("Akash Console API deployment creation failed")?
-            .error_for_status()?
-            .json()
-            .await?;
+            .json(&CreateAkashDeploymentReq { sdl, deposit: 5.0 });
+        let resp: CreateAkashDeploymentResp =
+            send_order(order, &req.secrets(&[&self.api_key])).await?;
 
         Ok(InstanceHandle {
             provider_kind: ProviderKind::Akash,

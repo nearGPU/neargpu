@@ -1,10 +1,11 @@
 use crate::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest, Termination, api_client,
-    read_termination,
+    ComputeProvider, InstanceHandle, InstanceState, SpawnError, SpawnWorkerRequest, Termination,
+    api_client, read_termination, spawn_error::send_order,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use async_trait::async_trait;
 use neargpu_protocol::ProviderKind;
+use serde::Deserialize;
 use serde_json::json;
 
 /// Prime Intellect Aggregated Multi-Cloud GPU Pod REST Provider (`PrimeIntellect-ai`).
@@ -24,14 +25,19 @@ impl PrimeIntellectProvider {
     }
 }
 
+#[derive(Deserialize)]
+struct Pod {
+    id: String,
+}
+
 #[async_trait]
 impl ComputeProvider for PrimeIntellectProvider {
     fn kind(&self) -> ProviderKind {
         ProviderKind::PrimeIntellect
     }
 
-    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle> {
-        let bootstrap_str = serde_json::to_string(&req.bootstrap)?;
+    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle, SpawnError> {
+        let bootstrap_str = serde_json::to_string(&req.bootstrap).map_err(SpawnError::unsent)?;
         let body = json!({
             "pod": {
                 "name": format!("inf-{}", req.bootstrap.model_id),
@@ -45,27 +51,16 @@ impl ComputeProvider for PrimeIntellectProvider {
             }
         });
 
-        let resp: serde_json::Value = self
+        let order = self
             .http
             .post(format!("{}/pods/", self.base_url))
             .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .context("Prime Intellect POST /pods/ failed")?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        let id = resp
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("Prime Intellect response missing pod id"))?
-            .to_string();
+            .json(&body);
+        let pod: Pod = send_order(order, &req.secrets(&[&self.api_key])).await?;
 
         Ok(InstanceHandle {
             provider_kind: ProviderKind::PrimeIntellect,
-            instance_id: id,
+            instance_id: pod.id,
         })
     }
 

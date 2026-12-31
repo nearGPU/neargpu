@@ -1,13 +1,15 @@
 use crate::{
-    CALL_LIMIT, CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState,
-    SpawnWorkerRequest, Termination,
+    CALL_LIMIT, CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnError,
+    SpawnFailure, SpawnWorkerRequest, Termination,
     aws_client::{AwsEndpointOptions, build_ec2_client_with_credentials},
+    spawn_error::{describe, without_secrets},
 };
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use aws_sdk_ec2::{
     config::{retry::RetryConfig, timeout::TimeoutConfig},
-    error::ProvideErrorMetadata,
+    error::{ProvideErrorMetadata, SdkError},
+    operation::run_instances::RunInstancesError,
     types::{InstanceType, ResourceType, ShutdownBehavior, Tag, TagSpecification},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -65,6 +67,30 @@ pub fn decode_bootstrap_from_user_data_bytes(bytes: &[u8]) -> Result<WorkerBoots
 pub struct AwsEc2Provider {
     client: aws_sdk_ec2::Client,
     ami_id: String,
+    /// The AWS keys of the provider, if it has some of its own
+    keys: Vec<String>,
+}
+
+/// Why `RunInstances` has failed. The library has repeated the call by then, if that can help.
+fn read_failure(err: SdkError<RunInstancesError>, secrets: &[&str]) -> SpawnError {
+    let status = err.raw_response().map(|answer| answer.status().as_u16());
+    let Some(status @ 400..) = status else {
+        let timed_out = matches!(err, SdkError::TimeoutError(_));
+        return SpawnError::unanswered(timed_out, err, secrets);
+    };
+    let clean = |text: &str| without_secrets(text, secrets);
+    SpawnError {
+        failure: match err.code() {
+            // Sold out, although the status is that of a server error
+            Some("InsufficientInstanceCapacity") => SpawnFailure::InstanceTypeRefused,
+            _ => SpawnFailure::from_status(status),
+        },
+        summary: err
+            .code()
+            .and_then(clean)
+            .unwrap_or_else(|| describe(status)),
+        message: err.message().and_then(clean),
+    }
 }
 
 impl AwsEc2Provider {
@@ -85,7 +111,18 @@ impl AwsEc2Provider {
         let client = build_ec2_client_with_credentials(&opts, runtime_creds).await?;
         let ami_id = std::env::var("AWS_GPU_WORKER_AMI")
             .unwrap_or_else(|_| "ami-0123456789abcdef0".to_string());
-        Ok(Self { client, ami_id })
+        let keys = runtime_creds.into_iter().flat_map(|creds| {
+            [
+                creds.aws_access_key_id.clone(),
+                creds.aws_secret_access_key.clone(),
+                creds.aws_session_token.clone(),
+            ]
+        });
+        Ok(Self {
+            client,
+            ami_id,
+            keys: keys.flatten().collect(),
+        })
     }
 }
 
@@ -95,9 +132,12 @@ impl ComputeProvider for AwsEc2Provider {
         ProviderKind::AwsEc2
     }
 
-    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle> {
-        let script = render_cloud_init_script(&req.container_image, &req.bootstrap)?;
+    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle, SpawnError> {
+        let script = render_cloud_init_script(&req.container_image, &req.bootstrap)
+            .map_err(SpawnError::unsent)?;
         let user_data_b64 = BASE64.encode(script.as_bytes());
+        let mut secrets = req.secrets(&[&user_data_b64]);
+        secrets.extend(self.keys.iter().map(String::as_str));
 
         let tag_spec = TagSpecification::builder()
             .resource_type(ResourceType::Instance)
@@ -150,22 +190,22 @@ impl ComputeProvider for AwsEc2Provider {
             .instance_type(InstanceType::from(req.instance_type.as_str()))
             .min_count(1)
             .max_count(1)
-            .user_data(user_data_b64)
+            .user_data(&user_data_b64)
             .instance_initiated_shutdown_behavior(ShutdownBehavior::Terminate)
             .tag_specifications(tag_spec)
             .customize()
             .config_override(attempts)
             .send()
             .await
-            .context("ec2:RunInstances failed")?;
+            .map_err(|err| read_failure(err, &secrets))?;
 
-        let instance = resp
-            .instances()
-            .first()
-            .ok_or_else(|| anyhow!("ec2:RunInstances returned empty instances list"))?;
+        let instance = resp.instances().first();
         let instance_id = instance
-            .instance_id()
-            .ok_or_else(|| anyhow!("ec2:RunInstances missing instance_id"))?
+            .and_then(|instance| instance.instance_id())
+            .ok_or_else(|| {
+                let problem = anyhow!("ec2:RunInstances returned no instance ID");
+                SpawnError::unanswered(false, problem, &secrets)
+            })?
             .to_string();
 
         info!(
@@ -227,7 +267,10 @@ impl ComputeProvider for AwsEc2Provider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{test_server::ApiStandIn, tests::sample_bootstrap};
+    use crate::{
+        test_server::ApiStandIn,
+        tests::{cloud_at, sample_bootstrap, sample_request},
+    };
     use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
     /// Runs the boot script on a machine that has these programs, each with the shell code it runs.
@@ -284,6 +327,25 @@ case "$WORKER_BOOTSTRAP_JSON" in *join-uuid-1234*) ;; *) echo "no bootstrap" >> 
     fn an_installed_worker_is_preferred_and_ends_the_instance_too() {
         let calls = boot("installed", &[("neargpu-node-agent", ""), ("docker", "")]);
         assert_eq!(calls, ["neargpu-node-agent ", "shutdown -h now"]);
+    }
+
+    #[tokio::test]
+    async fn a_sold_out_type_is_refused_although_its_status_is_that_of_a_server_error() {
+        let text = "We currently do not have sufficient g6.xlarge capacity in the Availability Zone \
+                    you requested (us-east-1a).";
+        let body = format!(
+            "<Response><Errors><Error><Code>InsufficientInstanceCapacity</Code>\
+             <Message>{text}</Message></Error></Errors><RequestID>request-1</RequestID></Response>"
+        );
+        let api = ApiStandIn::answering("500 Internal Server Error", &body).await;
+        let (provider, _) = cloud_at(&ProviderKind::AwsEc2, &api.url).await;
+        let expected = SpawnError {
+            failure: SpawnFailure::InstanceTypeRefused,
+            summary: "InsufficientInstanceCapacity".to_string(),
+            message: Some(text.to_string()),
+        };
+        let error = provider.spawn(&sample_request()).await.unwrap_err();
+        assert_eq!(error, expected);
     }
 
     #[tokio::test]

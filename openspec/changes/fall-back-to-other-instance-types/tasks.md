@@ -2,7 +2,7 @@
 
 ## 1. Drivers
 
-- [ ] 1.1 Let every driver say which kind of failure a create call has met, and report the provider's message without the secrets of the order. The Gateway writes the message to its log, and clients get only the status, or EC2's error code. Test all five drivers against the local stand-in: a refusal with a message, without one and with `402`, a server error, and EC2's `InsufficientInstanceCapacity`. Test the message with a secret in it that is plain, escaped, cut off at every position or encoded, with line breaks, and with an answer that doesn't end. Update `docs/cloud-deployment.md`, verifying `bun run check` passes
+- [x] 1.1 Let every driver say which kind of failure a create call has met, and report the provider's message without the secrets of the order. The Gateway writes the message to its log, and clients get only the status, or EC2's error code. Test all five drivers against the local stand-in: a refusal with a message, without one and with `402`, a server error, and EC2's `InsufficientInstanceCapacity`. Test the message with a secret in it that is plain, escaped, cut off at every position or encoded, with line breaks, and with an answer that doesn't end. Update `docs/cloud-deployment.md`, verifying `bun run check` passes
 
 ## 2. Control Plane
 

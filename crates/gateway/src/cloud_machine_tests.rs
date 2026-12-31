@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     future::pending,
+    io,
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
@@ -31,6 +32,7 @@ use tokio::{
     sync::oneshot,
     time::{Instant, sleep},
 };
+use tracing::subscriber::DefaultGuard;
 
 /// The WebSocket status code that tells a worker to end.
 const REFUSED: u16 = 1008;
@@ -126,6 +128,43 @@ fn recorded(instance_id: &str) -> (String, bool) {
 struct Cloud {
     gateway: TestGateway,
     outside: Arc<Mutex<Outside>>,
+}
+
+/// What the Gateway has logged. A test and its Gateway share one thread, on which no other test runs.
+struct Log {
+    lines: Arc<Mutex<Vec<u8>>>,
+    _until_dropped: DefaultGuard,
+}
+
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for LogWriter {
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(text)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn of_this_test() -> Self {
+        let lines = Arc::<Mutex<Vec<u8>>>::default();
+        let writer = Arc::clone(&lines);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || LogWriter(Arc::clone(&writer)))
+            .finish();
+        Self {
+            lines,
+            _until_dropped: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.lines.lock().unwrap().clone()).unwrap()
+    }
 }
 
 /// The Gateway's own times, but with short pauses.
@@ -371,7 +410,8 @@ fn provider(outside: &Arc<Mutex<Outside>>) -> Router {
                     sleep(Duration::from_millis(10)).await;
                 }
                 if created.lock().unwrap().provider_refuses {
-                    return (StatusCode::BAD_REQUEST, Json(Value::Null));
+                    let reason = json!({ "detail": "no capacity for account-1" });
+                    return (StatusCode::BAD_REQUEST, Json(reason));
                 }
                 (StatusCode::CREATED, Json(json!({ "id": id })))
             }),
@@ -798,6 +838,7 @@ async fn a_machine_that_is_found_counts_as_a_replica_before_another_one_is_rente
 
 #[tokio::test]
 async fn a_client_learns_with_which_status_a_provider_has_refused_to_create_a_machine() {
+    let log = Log::of_this_test();
     let outside = Outside {
         provider_refuses: true,
         ..Outside::default()
@@ -806,10 +847,19 @@ async fn a_client_learns_with_which_status_a_provider_has_refused_to_create_a_ma
     let (status, body) = finished(cloud.gateway.ask(false)).await;
     assert_eq!(status, 503, "{body}");
     assert!(body.contains("400 Bad Request"), "{body}");
+    // The provider's own words and its address are only for the operator
+    assert!(!body.contains("account-1"), "{body}");
+    assert!(!body.contains("http://"), "{body}");
+    let log = log.text();
+    assert!(
+        log.contains("400 Bad Request: no capacity for account-1"),
+        "{log}"
+    );
 }
 
 #[tokio::test]
 async fn a_client_does_not_learn_what_a_provider_says_about_the_account() {
+    let log = Log::of_this_test();
     let answer = "<Response><Errors><Error><Code>UnauthorizedOperation</Code><Message>User: \
         arn:aws:iam::123456789012:user/gateway is not authorized to perform: ec2:RunInstances\
         </Message></Error></Errors><RequestID>request-1</RequestID></Response>";
@@ -829,8 +879,13 @@ async fn a_client_does_not_learn_what_a_provider_says_about_the_account() {
     let gateway = TestGateway::with_control_plane(control_plane, quick()).await;
     let (status, body) = finished(gateway.ask(false)).await;
     assert_eq!(status, 503, "{body}");
-    assert!(body.contains("ec2:RunInstances failed"), "{body}");
+    assert!(body.contains("UnauthorizedOperation"), "{body}");
     assert!(!body.contains("123456789012"), "{body}");
+    let log = log.text();
+    assert!(
+        log.contains("UnauthorizedOperation: User: arn:aws:iam::123456789012"),
+        "{log}"
+    );
 }
 
 #[tokio::test]

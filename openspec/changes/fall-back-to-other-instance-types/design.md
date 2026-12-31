@@ -73,8 +73,8 @@ A provider's message can name the account, its limits or its credit. So it goes 
 The message can also repeat what was wrong with the order. OpenStack, for example, puts a value that it rejects into its message. So a driver prepares each message in this order:
 
 1. It reads at most 64 KiB of the answer, and takes the text from the fields in which the providers explain a refusal. If there are none, it reports the status alone. On EC2, the AWS library reads the answer and hands over the code and the message.
-2. It looks for the secrets of the order and of its own login. If the message contains one, or 12 characters in a row of one, it is left out as a whole. This also finds a secret that the provider has cut off.
-3. It leaves out every run of more than 100 characters without a space. OpenStack and EC2 get the order in Base64, where step 2 can't recognize a secret.
+2. It looks for the secrets of the order and of its own login. If the message contains one, or 12 characters in a row of one, it is left out as a whole. This also finds a secret that the provider has cut off. It looks a second time at the letters and digits alone, because the rest can come back escaped. OpenStack and EC2 get the order in Base64, so there the encoded order counts as a secret too.
+3. It leaves out every run of more than 100 characters without a space, because that can be the order in another encoding.
 4. It turns line breaks and other control characters into spaces, and cuts the message to 500 characters. The cut comes last, because a secret that is cut first can no longer be recognized.
 
 _Alternative:_ replace only the secret and show the rest. A secret can come back escaped or in pieces, and each form that we forget would be a leak. A message that repeats the order doesn't say much else anyway.

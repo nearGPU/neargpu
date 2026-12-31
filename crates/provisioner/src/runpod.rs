@@ -1,10 +1,11 @@
 use crate::{
-    CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnWorkerRequest,
-    Termination, api_client, read_termination,
+    CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnError, SpawnFailure,
+    SpawnWorkerRequest, Termination, api_client, read_termination, spawn_error::send_order,
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use async_trait::async_trait;
 use neargpu_protocol::ProviderKind;
+use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 use tracing::warn;
@@ -22,6 +23,11 @@ pub struct RunPodProvider {
     api_key: String,
     /// The lowest CUDA version that a host may offer. With `None`, any host will do.
     min_cuda_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Pod {
+    id: String,
 }
 
 /// Reads the value of `RUNPOD_MIN_CUDA_VERSION`. It is blank for an image that doesn't use CUDA.
@@ -47,17 +53,15 @@ impl RunPodProvider {
         &self,
         key: &str,
         body: &serde_json::Value,
-    ) -> reqwest::Result<serde_json::Value> {
-        self.http
+        secrets: &[&str],
+    ) -> Result<Pod, SpawnError> {
+        let order = self
+            .http
             .post(format!("{}/pods", self.base_url))
             .bearer_auth(&self.api_key)
             .header("Idempotency-Key", key)
-            .json(body)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await
+            .json(body);
+        send_order(order, secrets).await
     }
 }
 
@@ -67,8 +71,8 @@ impl ComputeProvider for RunPodProvider {
         ProviderKind::Runpod
     }
 
-    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle> {
-        let bootstrap_str = serde_json::to_string(&req.bootstrap)?;
+    async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle, SpawnError> {
+        let bootstrap_str = serde_json::to_string(&req.bootstrap).map_err(SpawnError::unsent)?;
         let disk_gb = ((req.vram_required_mb as f64) / 1024.0 * 2.0)
             .ceil()
             .max(40.0) as u32;
@@ -99,36 +103,31 @@ impl ComputeProvider for RunPodProvider {
             }
         });
 
+        let secrets = req.secrets(&[&self.api_key]);
         let mut attempt = 1;
         let pod = loop {
-            let err = match self.create_pod(&req.worker_id, &body).await {
+            let err = match self.create_pod(&req.worker_id, &body, &secrets).await {
                 Ok(pod) => break pod,
                 Err(err) => err,
             };
-            // Only a status from 400 to 499 says that there is no pod
-            let refused = err.status().is_some_and(|status| status.is_client_error());
+            // Only a refusal says that there is no pod
+            let refused = err.failure != SpawnFailure::NoClearAnswer;
             if refused || attempt == CREATE_ATTEMPTS {
-                return Err(err.into());
+                return Err(err);
             }
             warn!(
                 worker_id = %req.worker_id,
                 attempt,
-                error = %err,
+                error = %format!("{err:#}"),
                 "RunPod gave no clear answer to a create call; repeating it"
             );
             tokio::time::sleep(Duration::from_secs(attempt.into())).await;
             attempt += 1;
         };
 
-        let id = pod
-            .get("id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("RunPod response missing pod id"))?
-            .to_string();
-
         Ok(InstanceHandle {
             provider_kind: ProviderKind::Runpod,
-            instance_id: id,
+            instance_id: pod.id,
         })
     }
 

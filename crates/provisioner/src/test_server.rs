@@ -25,15 +25,24 @@ impl ApiStandIn {
                 body.len()
             )
         };
-        Self::start(answers.iter().map(answer).collect()).await
+        Self::start(answers.iter().map(answer).collect(), false).await
+    }
+
+    /// Answers every request with `status` and with the beginning of a message. Then it either goes on
+    /// for ever, or hangs up.
+    pub(crate) async fn without_an_end(status: &str, goes_on: bool) -> Self {
+        let beginning = "{\"detail\":\"no capacity";
+        let answer =
+            format!("HTTP/1.1 {status}\r\nContent-Length: 1000000000000\r\n\r\n{beginning}");
+        Self::start(vec![answer], goes_on).await
     }
 
     /// Takes every request and never answers.
     pub(crate) async fn silent() -> Self {
-        Self::start(Vec::new()).await
+        Self::start(Vec::new(), false).await
     }
 
-    async fn start(answers: Vec<String>) -> Self {
+    async fn start(answers: Vec<String>, goes_on: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (arrived, requests) = mpsc::unbounded_channel();
@@ -47,6 +56,12 @@ impl ApiStandIn {
                 match answers.get(count).or(answers.last()) {
                     Some(answer) => {
                         let _ = stream.write_all(answer.as_bytes()).await;
+                        if goes_on {
+                            let more = " and so on".repeat(1000);
+                            tokio::spawn(async move {
+                                while stream.write_all(more.as_bytes()).await.is_ok() {}
+                            });
+                        }
                     }
                     None => unanswered.push(stream),
                 }
