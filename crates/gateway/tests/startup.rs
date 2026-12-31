@@ -1,5 +1,7 @@
 //! Runs the real Gateway and looks at how it starts.
 
+#![allow(clippy::disallowed_methods)]
+
 use std::{
     net::TcpListener,
     process::{Output, Stdio},

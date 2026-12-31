@@ -5,7 +5,7 @@
 
 use super::{
     ActiveStreamMap, BoxedStream, ENGINE_EXIT_WAIT, SpawnedLocalEngine, TunnelHttpForwardParams,
-    WS_KEEPALIVE_INTERVAL, abort_all_tracked_streams, cancel_tracked_stream,
+    WS_KEEPALIVE_INTERVAL, abort_all_tracked_streams, cancel_tracked_stream, engine_client,
     normalize_tunnel_ws_url, open_tunnel, resolve_upstream_header_timeout,
     resolve_upstream_stream_idle_timeout, spawn_tracked_http_forward,
 };
@@ -97,9 +97,7 @@ pub async fn run_ephemeral_worker_tunnel(
         cluster_token: cluster_token.map(str::to_string),
         registration,
         engine_url: engine.base_url.clone(),
-        http: reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .build()?,
+        http: engine_client()?,
         idle_timeout,
         timing: TIMING,
     };

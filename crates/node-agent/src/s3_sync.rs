@@ -3,7 +3,10 @@ use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use neargpu_protocol::ProviderRuntimeCredentials;
-use neargpu_provisioner::aws_client::{AwsEndpointOptions, build_s3_client_with_credentials};
+use neargpu_provisioner::{
+    aws_client::{AwsEndpointOptions, build_s3_client_with_credentials},
+    http_client, successful,
+};
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -198,8 +201,8 @@ pub async fn unpack_tar_to_directory(
     extract_res
 }
 
-fn build_overflow_http_client() -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(120));
+pub(crate) fn build_overflow_http_client() -> Result<reqwest::Client> {
+    let mut builder = http_client().timeout(Duration::from_secs(120));
     if let Ok(ca_path) =
         std::env::var("TUNNEL_CA_BUNDLE").or_else(|_| std::env::var("AWS_CA_BUNDLE"))
         && let Ok(pem_bytes) = std::fs::read(&ca_path)
@@ -243,10 +246,10 @@ pub async fn fetch_overflow_shard_bytes(
         let resp = req
             .send()
             .await
-            .with_context(|| format!("failed fetching remote overflow shard {url}"))?
-            .error_for_status()
+            .with_context(|| format!("failed fetching remote overflow shard {url}"))?;
+        let shard = successful(resp)
             .with_context(|| format!("gateway rejected overflow shard fetch {url}"))?;
-        return Ok(resp.bytes().await?);
+        return Ok(shard.bytes().await?);
     }
 
     Err(anyhow!(

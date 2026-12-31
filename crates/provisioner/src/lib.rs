@@ -9,10 +9,10 @@ mod spawn_error;
 #[cfg(test)]
 mod test_server;
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use async_trait::async_trait;
 use neargpu_protocol::{ProviderKind, ProviderRecord, WorkerBootstrapPayload};
-pub use redirects::http_client;
+pub use redirects::{describe_redirect, http_client, successful};
 use serde::{Deserialize, Serialize};
 pub use spawn_error::{SpawnError, SpawnFailure};
 use std::time::Duration;
@@ -101,13 +101,7 @@ pub(crate) fn read_termination(answer: reqwest::Response) -> Result<Termination>
     if answer.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(Termination::NotKnown);
     }
-    let answer = answer.error_for_status()?;
-    // A redirect without a usable address is an answer too, but it confirms nothing
-    let status = answer.status();
-    ensure!(
-        status.is_success(),
-        "the provider has answered with status {status}"
-    );
+    successful(answer)?;
     Ok(Termination::Accepted)
 }
 
@@ -413,7 +407,7 @@ mod tests {
                             _ => format!("{:#}", provider.terminate(&machine).await.unwrap_err()),
                         };
                         let problem = format!("{kind:?}: {call} after {status}: {error}");
-                        let named = error.contains(&format!("it leads to {}, ", other.url));
+                        let named = error.contains(&format!(" to {}, which is not ", other.url));
                         assert!(named && !error.contains("hidden"), "{problem}");
                         assert_eq!(other.other_requests(), 0, "{problem}");
                     }));

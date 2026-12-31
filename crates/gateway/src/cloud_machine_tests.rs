@@ -13,7 +13,7 @@ use axum::{
     extract::{Form, Path, Request},
     http::StatusCode,
     middleware::{Next, from_fn},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -42,6 +42,10 @@ use tokio::{
 const REFUSED: u16 = 1008;
 /// The one that tells a worker to try again later.
 const NOT_YET: u16 = 1013;
+/// The address of a worker that no test sends a request to.
+const NOWHERE: &str = "http://127.0.0.1:1";
+
+pub(crate) type Answer = Arc<dyn Fn() -> Response + Send + Sync>;
 
 /// What the provider and the Control Plane have got to see, and how they are to answer.
 #[derive(Default)]
@@ -83,6 +87,8 @@ pub(crate) struct Outside {
     pub(crate) mixes_names_up: bool,
     /// The Control Plane cannot answer questions about deployments
     deployments_unreadable: bool,
+    /// What the Control Plane answers instead, if the path of a request begins like this
+    pub(crate) instead: Option<(&'static str, Answer)>,
     /// How many machines a model can have side by side, at least one
     replicas: u32,
     /// The instance types of the deployment in their order. Without any here, there is only `gpu`.
@@ -188,7 +194,7 @@ thread_local! {
 }
 
 /// What the Gateway has logged. A test and its Gateway share one thread, on which no other test runs.
-struct Log;
+pub(crate) struct Log;
 
 struct LogWriter;
 
@@ -205,7 +211,7 @@ impl io::Write for LogWriter {
 impl Log {
     /// All tests share one subscriber. `tracing` asks only once whether anybody wants a line. If each test
     /// had its own subscriber, a thread without one could be asked, and the line would be lost for all.
-    fn of_this_test() -> Self {
+    pub(crate) fn of_this_test() -> Self {
         static SUBSCRIBER: Once = Once::new();
         SUBSCRIBER.call_once(|| {
             tracing_subscriber::fmt()
@@ -217,7 +223,7 @@ impl Log {
         Self
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         LOGGED.with_borrow(|logged| String::from_utf8(logged.clone()).unwrap())
     }
 }
@@ -264,6 +270,12 @@ impl Cloud {
         let control_plane = control_plane.layer(from_fn(move |request: Request, next: Next| {
             let (asked, usual_answer) = (Arc::clone(&asked), usual_answer.clone());
             async move {
+                let instead = asked.lock().unwrap().instead.clone();
+                if let Some((path, answer)) = instead
+                    && request.uri().path().starts_with(path)
+                {
+                    return answer();
+                }
                 let usual = [
                     "/internal/verify-key",
                     "/internal/leases",
@@ -302,6 +314,16 @@ impl Cloud {
         change(&mut self.outside.lock().unwrap());
     }
 
+    /// From now on, the Control Plane answers every request whose path begins like this in this way.
+    pub(crate) fn answer_at<R: IntoResponse>(
+        &self,
+        path: &'static str,
+        answer: impl Fn() -> R + Send + Sync + 'static,
+    ) {
+        let answer = Arc::new(move || answer().into_response());
+        self.set(|outside| outside.instead = Some((path, answer)));
+    }
+
     /// Looks at the provider and the Control Plane until there is something to find.
     async fn find<T>(&self, what: &str, look: impl Fn(&Outside) -> Option<T>) -> T {
         let deadline = Instant::now() + PATIENCE;
@@ -330,7 +352,7 @@ impl Cloud {
     }
 
     /// Waits until the Control Plane has a lease for the machine with this address.
-    async fn lease(&self, machine: &WorkerBootstrapPayload, address: &str) -> Value {
+    pub(crate) async fn lease(&self, machine: &WorkerBootstrapPayload, address: &str) -> Value {
         let worker_id = machine.worker_id.as_ref().unwrap();
         let what = format!("a lease of {worker_id} with the address '{address}'");
         self.find(&what, |outside| {
@@ -357,7 +379,7 @@ impl Cloud {
     }
 
     /// Waits until the Gateway has asked so many times for the leases.
-    async fn listed(&self, count: usize) {
+    pub(crate) async fn listed(&self, count: usize) {
         self.find(&format!("{count} lists of leases"), |outside| {
             (outside.lists >= count).then_some(())
         })
@@ -481,9 +503,13 @@ impl Cloud {
     }
 
     /// Registers a worker with an address of its own, and returns the status of the answer.
-    async fn register(&self, machine: &WorkerBootstrapPayload) -> StatusCode {
+    pub(crate) async fn register(
+        &self,
+        machine: &WorkerBootstrapPayload,
+        address: &str,
+    ) -> StatusCode {
         let registration = NodeRegistrationRequest {
-            inference_base_url: "http://127.0.0.1:1".to_string(),
+            inference_base_url: address.to_string(),
             ..introduction(machine)
         };
         let answer = reqwest::Client::new()
@@ -1582,10 +1608,16 @@ async fn a_new_connection_of_a_worker_replaces_the_old_one() {
 async fn a_used_token_registers_no_other_worker() {
     let cloud = Cloud::start().await;
     let (machine, worker) = cloud.warm_worker("model-1").await;
-    assert_eq!(cloud.register(&machine).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        cloud.register(&machine, NOWHERE).await,
+        StatusCode::UNAUTHORIZED
+    );
     drop(worker);
     cloud.shown("reconnecting").await;
-    assert_eq!(cloud.register(&machine).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        cloud.register(&machine, NOWHERE).await,
+        StatusCode::UNAUTHORIZED
+    );
     assert!(!cloud.gateway.is_warm().await);
 }
 
@@ -1594,7 +1626,7 @@ async fn a_worker_that_registered_over_http_does_not_return_through_a_tunnel() {
     let cloud = Cloud::start().await;
     let _reply = cloud.gateway.ask(false);
     let machine = cloud.machine(1).await;
-    assert_eq!(cloud.register(&machine).await, StatusCode::OK);
+    assert_eq!(cloud.register(&machine, NOWHERE).await, StatusCode::OK);
     let mut worker = cloud.join(&machine).await;
     assert_eq!(worker.closed().await, Some(REFUSED));
     cloud.shown("ready").await;

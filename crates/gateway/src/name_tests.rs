@@ -2,9 +2,10 @@
 //! name literally and keeps nothing about those that do not exist.
 
 use crate::{
-    cloud_machine_tests::Cloud,
+    cloud_machine_tests::{Cloud, Log},
     standby_engine_tests::{KEY_FOR_ALL, finished},
 };
+use axum::http::{StatusCode, header::LOCATION};
 use futures_util::{StreamExt, future::join_all, stream};
 use reqwest::{Client, RequestBuilder};
 use serde_json::json;
@@ -126,6 +127,22 @@ async fn a_model_with_a_slash_in_its_name_has_a_worker_of_its_own() {
     let mut worker = cloud.join(&machine).await;
     worker.answer_request().await;
     assert_eq!(finished(reply).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_very_long_name_stays_out_of_the_log() {
+    let log = Log::of_this_test();
+    let cloud = Cloud::start().await;
+    let name = "x".repeat(10_000);
+    let (status, body) = reply(request(&cloud, &Client::new(), KEY_FOR_ALL, &name, false)).await;
+    assert_eq!(status, 503, "{body}");
+    cloud.answer_at("/internal/deployments", || {
+        (StatusCode::FOUND, [(LOCATION, "http://127.0.0.1:1")])
+    });
+    let (status, body) = reply(request(&cloud, &Client::new(), KEY_FOR_ALL, &name, false)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(log.text().contains("it leads to"), "{}", log.text());
+    assert!(!log.text().contains(&"x".repeat(201)), "{}", log.text());
 }
 
 #[tokio::test]

@@ -2,7 +2,6 @@
 //! nodes and the next request get to see.
 
 use crate::{
-    auth_cache::AuthVerifier,
     build_worker_control_router,
     coordinator::{MachineTiming, ScaleToZeroCoordinator},
     proxy::{PublicGatewayState, handle_anthropic_messages, handle_chat_completions},
@@ -175,16 +174,7 @@ impl TestGateway {
         let gateway = Router::new()
             .route(CHAT, post(handle_chat_completions))
             .route(MESSAGES, post(handle_anthropic_messages))
-            .with_state(PublicGatewayState {
-                auth: Arc::new(AuthVerifier::new(
-                    control_plane_url.clone(),
-                    "secret".to_string(),
-                )),
-                coordinator: Arc::clone(&coordinator),
-                http: reqwest::Client::new(),
-                control_plane_url,
-                internal_secret: "secret".to_string(),
-            })
+            .with_state(PublicGatewayState::new(Arc::clone(&coordinator)))
             .merge(build_worker_control_router(Arc::clone(&coordinator)));
         tokio::spawn(async move { axum::serve(listener, gateway).await });
         Self {

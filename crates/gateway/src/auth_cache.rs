@@ -1,6 +1,8 @@
+use crate::control_plane::ControlPlane;
 use anyhow::Result;
 use axum::http::HeaderMap;
 use dashmap::DashMap;
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
@@ -48,19 +50,15 @@ struct VerifyKeyResp {
 }
 
 pub struct AuthVerifier {
-    http: reqwest::Client,
-    control_plane_url: String,
-    internal_secret: String,
+    control_plane: ControlPlane,
     cache: DashMap<String, CachedEntry>,
     ttl: Duration,
 }
 
 impl AuthVerifier {
-    pub fn new(control_plane_url: String, internal_secret: String) -> Self {
+    pub fn new(control_plane: ControlPlane) -> Self {
         Self {
-            http: reqwest::Client::new(),
-            control_plane_url: control_plane_url.trim_end_matches('/').to_string(),
-            internal_secret,
+            control_plane,
             cache: DashMap::new(),
             ttl: Duration::from_secs(60),
         }
@@ -98,9 +96,8 @@ impl AuthVerifier {
         }
 
         let resp: VerifyKeyResp = self
-            .http
-            .post(format!("{}/internal/verify-key", self.control_plane_url))
-            .header("x-internal-secret", &self.internal_secret)
+            .control_plane
+            .request(Method::POST, "/internal/verify-key")
             .json(&VerifyKeyReq { token: &token })
             .send()
             .await?

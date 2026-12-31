@@ -1,10 +1,11 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use aws_sdk_ec2::types::InstanceAttributeName;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use neargpu_protocol::WorkerBootstrapPayload;
 use neargpu_provisioner::{
     aws_client::{AwsEndpointOptions, build_ec2_client},
     aws_ec2::decode_bootstrap_from_user_data_bytes,
+    http_client,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -85,7 +86,6 @@ async fn reconcile(
     active_processes: &mut HashMap<String, Child>,
     stopping: &mut JoinSet<()>,
 ) -> Result<()> {
-    let http = reqwest::Client::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(500));
     loop {
         ticker.tick().await;
@@ -141,7 +141,6 @@ async fn reconcile(
                     if !active_processes.contains_key(instance_id) {
                         match resolve_bootstrap(
                             ec2,
-                            &http,
                             instance_id,
                             join_token.as_deref(),
                             gw_control_url.as_deref(),
@@ -170,7 +169,7 @@ async fn reconcile(
                             Err(err) => {
                                 warn!(
                                     instance_id = %instance_id,
-                                    error = %err,
+                                    error = %format!("{err:#}"),
                                     "garbage-collecting orphaned emulated EC2 instance with expired join token"
                                 );
                                 let _ = ec2
@@ -253,7 +252,6 @@ async fn stop_worker(mut worker: Child, grace: Duration) {
 
 async fn resolve_bootstrap(
     ec2: &aws_sdk_ec2::Client,
-    http: &reqwest::Client,
     instance_id: &str,
     join_token: Option<&str>,
     gw_control_url: Option<&str>,
@@ -275,28 +273,68 @@ async fn resolve_bootstrap(
     // 2. Fallback if `DescribeInstanceAttribute` returns 501 Not Implemented in `aws-emulator`:
     // fetch bootstrap spec directly from Gateway internal bootstrap registry via one-time join token.
     if let (Some(tok), Some(gw)) = (join_token, gw_control_url) {
-        let url = format!("{}/internal/bootstrap/{}", gw.trim_end_matches('/'), tok);
-        let mut req = http.get(&url);
-        if let Ok(cluster_tok) = std::env::var("GATEWAY_CLUSTER_TOKEN")
-            && !cluster_tok.trim().is_empty()
-        {
-            req = req.header("x-cluster-token", cluster_tok);
-        }
-        let payload = req
-            .send()
-            .await?
-            .error_for_status()?
-            .json::<WorkerBootstrapPayload>()
-            .await?;
-        return Ok(payload);
+        let cluster_token = std::env::var("GATEWAY_CLUSTER_TOKEN").unwrap_or_default();
+        return fetch_bootstrap(gw, tok, &cluster_token).await;
     }
 
     anyhow::bail!("no UserData or gateway bootstrap tag available for {instance_id}")
 }
 
+/// Asks the Gateway what the worker with this join token has to do.
+async fn fetch_bootstrap(
+    gateway: &str,
+    join_token: &str,
+    cluster_token: &str,
+) -> Result<WorkerBootstrapPayload> {
+    let http = http_client().build()?;
+    let gateway = gateway.trim_end_matches('/');
+    let mut request = http.get(format!("{gateway}/internal/bootstrap/{join_token}"));
+    if !cluster_token.trim().is_empty() {
+        request = request.header("x-cluster-token", cluster_token);
+    }
+    let answer = async { request.send().await?.error_for_status()?.bytes().await };
+    // Without the whole address, because the join token is part of it
+    let answer = answer.await.map_err(reqwest::Error::without_url);
+    let answer = answer.with_context(|| format!("no bootstrap from the Gateway at {gateway}"))?;
+    // The error itself could quote the credentials for the bucket
+    serde_json::from_slice(&answer)
+        .map_err(|_| anyhow!("the bootstrap from the Gateway at {gateway} makes no sense"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn the_tokens_of_a_worker_go_to_no_other_server() {
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let other = format!("http://{}", elsewhere.local_addr().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = format!("http://{}", listener.local_addr().unwrap());
+        let answer = format!(
+            "HTTP/1.1 307 Moved\r\nLocation: {other}/new?token=hidden\r\nContent-Length: 0\r\n\r\n"
+        );
+        tokio::spawn(async move {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let _ = client.read(&mut [0; 4096]).await;
+            let _ = client.write_all(answer.as_bytes()).await;
+        });
+
+        let fetching = fetch_bootstrap(&gateway, "join-token", "cluster-token");
+        let fetched = tokio::time::timeout(Duration::from_secs(20), fetching).await;
+        let error = format!("{:#}", fetched.expect("it still waits").unwrap_err());
+        assert!(error.contains(&gateway), "{error}");
+        assert!(error.contains(&other), "{error}");
+        assert!(!error.contains("join-token"), "{error}");
+        assert!(!error.contains("hidden"), "{error}");
+        let connection = elsewhere.accept().map_err(|err| err.kind());
+        assert_eq!(connection.unwrap_err(), std::io::ErrorKind::WouldBlock);
+    }
 
     async fn is_running(pid: &str) -> bool {
         Command::new("/bin/kill")

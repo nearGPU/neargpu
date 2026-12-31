@@ -1,10 +1,10 @@
 //! Asks the Control Plane for the deployment of a model, by exactly the names that the client uses.
 
 use super::ScaleToZeroCoordinator;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Error, Result, anyhow, bail};
 use neargpu_protocol::ResolvedDeploymentTopology;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use std::time::Duration;
+use reqwest::Method;
 
 /// Every character that could mean something in a path.
 const NOT_PLAIN: &AsciiSet = &NON_ALPHANUMERIC
@@ -45,28 +45,30 @@ impl ScaleToZeroCoordinator {
         }
 
         let name = utf8_percent_encode(model_id, NOT_PLAIN);
-        let mut req = self
-            .http
-            .get(format!(
-                "{}/internal/deployments/{name}",
-                self.control_plane_url
-            ))
-            .header("x-internal-secret", &self.internal_secret)
-            .timeout(Duration::from_secs(30));
+        let path = format!("/internal/deployments/{name}");
+        let mut req = self.control_plane.request(Method::GET, &path);
 
         if let Some(prov) = target_provider {
             req = req.query(&[("providerId", prov)]);
         }
 
-        let topology: ResolvedDeploymentTopology = req
-            .send()
-            .await
-            .context("failed querying Control Plane for deployment topology")?
-            .error_for_status()
-            .with_context(unknown)?
-            .json()
-            .await
-            .context("failed decoding deployment topology response")?;
+        let answer = async { req.send().await?.error_for_status()?.bytes().await };
+        let answer = answer.await.map_err(|err| {
+            let what = if err.is_status() {
+                unknown()
+            } else {
+                "failed querying Control Plane for deployment topology".to_string()
+            };
+            // Without the address, because that can hold a very long name
+            Error::from(err.without_url()).context(what)
+        })?;
+        let topology: ResolvedDeploymentTopology =
+            serde_json::from_slice(&answer).map_err(|err| {
+                // Its own words can quote the credentials of a provider
+                let (kind, line, column) = (err.classify(), err.line(), err.column());
+                anyhow!("{kind:?} error at line {line}, column {column}")
+                    .context("failed decoding deployment topology response")
+            })?;
 
         // The Control Plane may still read a name in its own way. It takes U+FEFF for a space, for example,
         // and removes it. The limit of a deployment only holds if there is one name for it.

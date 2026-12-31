@@ -12,6 +12,8 @@ use super::{
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
 use neargpu_protocol::{PersistedWorkerLease, ProviderRecord};
+use neargpu_provisioner::http_client;
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -76,9 +78,8 @@ impl ScaleToZeroCoordinator {
 
     async fn read_leases(self: &Arc<Self>) -> Result<usize> {
         let list: LeaseList = self
-            .http
-            .get(format!("{}/internal/leases", self.control_plane_url))
-            .header("x-internal-secret", &self.internal_secret)
+            .control_plane
+            .request(Method::GET, "/internal/leases")
             .timeout(Duration::from_secs(5))
             .send()
             .await
@@ -141,7 +142,7 @@ impl ScaleToZeroCoordinator {
     async fn use_machine(self: &Arc<Self>, lease: PersistedWorkerLease, provider: ProviderRecord) {
         let address = &lease.inference_base_url;
         let state = if is_http(address) {
-            let healthy = self.is_healthy(address).await;
+            let healthy = is_healthy(address).await;
             healthy.then_some(MachineState::Ready)
         } else {
             // Without the hash of its token, nobody can tell whether a worker is the one from before
@@ -164,17 +165,6 @@ impl ScaleToZeroCoordinator {
         self.give_up(&mut *slot.lock().await, &machine);
     }
 
-    async fn is_healthy(&self, address: &str) -> bool {
-        let health = format!("{}/health", address.trim_end_matches('/'));
-        let answer = self
-            .http
-            .get(health)
-            .timeout(Duration::from_secs(3))
-            .send()
-            .await;
-        answer.is_ok_and(|answer| answer.status().is_success())
-    }
-
     async fn readopt(
         self: &Arc<Self>,
         mut lease: PersistedWorkerLease,
@@ -195,7 +185,18 @@ impl ScaleToZeroCoordinator {
         });
         let explicit_target = (!is_default_eligible).then(|| lease.provider_id.clone());
 
-        let topology = targeted.as_ref().or(by_default.as_ref()).ok();
+        let topology = match targeted.as_ref().or(by_default.as_ref()) {
+            Ok(topology) => Some(topology),
+            Err(err) => {
+                warn!(
+                    worker_id = %lease.worker_id,
+                    model_id = %lease.model_id,
+                    error = %format!("{err:#}"),
+                    "cannot look up the limits of the deployment that a persisted lease belongs to"
+                );
+                None
+            }
+        };
         let max_replicas =
             topology.map(|topology| topology.deployment.max_replicas.max(1) as usize);
         let max_concurrent = topology.map_or(4, |topology| {
@@ -234,4 +235,14 @@ impl ScaleToZeroCoordinator {
             self.worker_lost(&machine);
         }
     }
+}
+
+/// Whether a worker with an address of its own still answers.
+async fn is_healthy(address: &str) -> bool {
+    let health = format!("{}/health", address.trim_end_matches('/'));
+    let Ok(http) = http_client().timeout(Duration::from_secs(3)).build() else {
+        return false;
+    };
+    let answer = http.get(health).send().await;
+    answer.is_ok_and(|answer| answer.status().is_success())
 }

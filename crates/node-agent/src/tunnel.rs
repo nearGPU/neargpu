@@ -11,6 +11,7 @@ use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt, StreamExt};
 use neargpu_protocol::{GatewayToNodeFrame, NodeToGatewayFrame, WorkerBootstrapPayload};
+use neargpu_provisioner::{describe_redirect, http_client};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
 use std::{
@@ -32,7 +33,7 @@ use tokio::{
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::{
     WebSocketStream, client_async,
-    tungstenite::{client::IntoClientRequest, protocol::Message},
+    tungstenite::{Error as WebSocketError, client::IntoClientRequest, protocol::Message},
 };
 use tracing::{info, warn};
 
@@ -158,10 +159,7 @@ impl SpawnedLocalEngine {
             && (self.base_url.starts_with("http://") || self.base_url.starts_with("https://"))
         {
             let release_url = format!("{}/v1/memory/release", self.base_url.trim_end_matches('/'));
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(Duration::from_secs(3))
-                .build()
-            {
+            if let Ok(client) = http_client().timeout(Duration::from_secs(3)).build() {
                 match client.post(&release_url).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         info!(
@@ -292,10 +290,28 @@ async fn open_tunnel(
             .insert("x-cluster-token", http::HeaderValue::from_str(tok.trim())?);
     }
     let io_stream = open_transport_stream(ws_url).await?;
-    let (ws_stream, _) = client_async(req, io_stream)
-        .await
+    let opened = client_async(req, io_stream).await;
+    let (ws_stream, _) = opened
+        .map_err(explained)
         .context("WebSocket upgrade handshake failed")?;
     Ok(ws_stream)
+}
+
+/// Adds the server that a redirect leads to, because the error itself has only the status.
+fn explained(err: WebSocketError) -> anyhow::Error {
+    let redirect = match &err {
+        WebSocketError::Http(answer) => {
+            let location = answer.headers().get(http::header::LOCATION);
+            let location = location.and_then(|location| location.to_str().ok());
+            describe_redirect(answer.status().as_u16(), location)
+        }
+        _ => None,
+    };
+    let err = anyhow::Error::from(err);
+    match redirect {
+        Some(redirect) => err.context(redirect),
+        None => err,
+    }
 }
 
 struct TunnelHttpForwardParams {
@@ -323,6 +339,13 @@ async fn wait_if_engine_has_gone(base_url: &str, engine_exit_wait: Duration) {
     if let Ok(Err(_)) = answer {
         tokio::time::sleep(engine_exit_wait).await;
     }
+}
+
+/// The HTTP client for the engine. A reply can take long, so only connecting has a limit here.
+fn engine_client() -> reqwest::Result<reqwest::Client> {
+    http_client()
+        .connect_timeout(Duration::from_secs(15))
+        .build()
 }
 
 async fn forward_http_request_to_local_engine(
@@ -361,6 +384,8 @@ async fn forward_http_request_to_local_engine(
     let resp = match tokio::time::timeout(header_timeout, req.send()).await {
         Ok(Ok(r)) => r,
         Ok(Err(err)) => {
+            let err = anyhow::Error::from(err);
+            warn!(error = %format!("{err:#}"), "the local engine has not answered a request");
             wait_if_engine_has_gone(&local_base_url, engine_exit_wait).await;
             let _ = out_tx.send(NodeToGatewayFrame::HttpResponseEnd {
                 stream_id,
@@ -579,7 +604,11 @@ pub async fn run_standby_daemon(
         }
 
         if let Err(err) = res {
-            warn!(error = %err, backoff_sec = backoff_sec, "standby tunnel disconnected; reconnecting");
+            warn!(
+                error = %format!("{err:#}"),
+                backoff_sec = backoff_sec,
+                "standby tunnel disconnected; reconnecting"
+            );
         } else {
             info!(
                 backoff_sec = backoff_sec,
@@ -621,9 +650,7 @@ async fn run_single_standby_session(
     sink.send(Message::Text(hello.into())).await?;
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<NodeToGatewayFrame>();
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()?;
+    let http = engine_client()?;
     let header_timeout = resolve_upstream_header_timeout();
     let stream_idle_timeout = resolve_upstream_stream_idle_timeout();
     let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));

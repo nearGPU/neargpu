@@ -2,7 +2,7 @@ use crate::{
     CALL_LIMIT, CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnError,
     SpawnFailure, SpawnWorkerRequest, Termination,
     aws_client::{AwsEndpointOptions, build_ec2_client_with_credentials},
-    redirects::leads_to,
+    redirects::describe_redirect,
     spawn_error::{describe, without_secrets},
 };
 use anyhow::{Context, Result, anyhow};
@@ -15,7 +15,6 @@ use aws_sdk_ec2::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use neargpu_protocol::{ProviderKind, ProviderRuntimeCredentials, WorkerBootstrapPayload};
-use reqwest::Url;
 use tracing::info;
 
 const BOOTSTRAP_MARKER_PREFIX: &str = "# WORKER_BOOTSTRAP_B64=";
@@ -78,14 +77,10 @@ fn explained<E>(err: SdkError<E>) -> anyhow::Error
 where
     E: std::error::Error + Send + Sync + 'static,
 {
-    let redirect = err
-        .raw_response()
-        .filter(|answer| matches!(answer.status().as_u16(), 300..400));
-    let address = redirect.and_then(|answer| answer.headers().get("location"));
-    match address.map(Url::parse) {
-        Some(Ok(address)) => anyhow!("the answer is a redirect: {}", leads_to(&address)),
-        _ => err.into(),
-    }
+    let redirect = err.raw_response().and_then(|answer| {
+        describe_redirect(answer.status().as_u16(), answer.headers().get("location"))
+    });
+    redirect.map_or_else(|| err.into(), |problem| anyhow!(problem))
 }
 
 /// Why `RunInstances` has failed. The library has repeated the call by then, if that can help.

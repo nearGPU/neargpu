@@ -1,5 +1,9 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod engine;
 pub mod jobs;
+#[cfg(test)]
+mod redirect_tests;
 mod s3_sync;
 pub mod tunnel;
 
@@ -10,6 +14,7 @@ use neargpu_protocol::{
     NodeHeartbeatRequest, NodeRegistrationRequest, ProviderRuntimeCredentials,
     WorkerBootstrapPayload,
 };
+use neargpu_provisioner::{http_client, successful};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -330,29 +335,19 @@ async fn main() -> Result<()> {
     }
 
     // 3. Register outbound with Rust Gateway control plane (sending `x-cluster-token` when configured)
-    let http = reqwest::Client::new();
-    let reg_url = format!(
-        "{}/internal/nodes/register",
-        bootstrap.gateway_control_url.trim_end_matches('/')
-    );
-    let mut reg_req = http.post(&reg_url).json(&NodeRegistrationRequest {
+    let gateway = GatewayClient::new(
+        &bootstrap.gateway_control_url,
+        bootstrap.cluster_token.clone(),
+    )?;
+    let registration = NodeRegistrationRequest {
         worker_id: worker_id.clone(),
         provider_instance_id: provider_instance_id.clone(),
         deployment_id: bootstrap.deployment_id.clone(),
         model_id: bootstrap.model_id.clone(),
         inference_base_url: spawned.base_url.clone(),
         join_token: bootstrap.join_token.clone(),
-    });
-    if let Some(ref cluster_tok) = bootstrap.cluster_token {
-        reg_req = reg_req.header("x-cluster-token", cluster_tok);
-    }
-
-    reg_req
-        .send()
-        .await
-        .context("failed registering worker with gateway")?
-        .error_for_status()
-        .context("gateway rejected worker registration")?;
+    };
+    gateway.register(&registration).await?;
 
     info!(
         worker_id = %worker_id,
@@ -363,10 +358,6 @@ async fn main() -> Result<()> {
     );
 
     // 4. Heartbeat until SIGINT/SIGTERM or child engine exits
-    let hb_url = format!(
-        "{}/internal/nodes/heartbeat",
-        bootstrap.gateway_control_url.trim_end_matches('/')
-    );
     let mut interval = tokio::time::interval(Duration::from_secs(5));
     loop {
         tokio::select! {
@@ -389,20 +380,52 @@ async fn main() -> Result<()> {
                 break;
             }
             _ = interval.tick() => {
-                let mut hb_req = http.post(&hb_url).json(&NodeHeartbeatRequest {
+                let heartbeat = NodeHeartbeatRequest {
                     worker_id: worker_id.clone(),
                     model_id: bootstrap.model_id.clone(),
                     active_requests: 0,
-                });
-                if let Some(ref cluster_tok) = bootstrap.cluster_token {
-                    hb_req = hb_req.header("x-cluster-token", cluster_tok);
-                }
-                let _ = hb_req.send().await;
+                };
+                let request = gateway.post("/internal/nodes/heartbeat");
+                let _ = request.json(&heartbeat).send().await;
             }
         }
     }
 
     Ok(())
+}
+
+/// What a worker with an address of its own tells the Gateway. The others use their tunnel for that.
+struct GatewayClient {
+    http: reqwest::Client,
+    url: String,
+    cluster_token: Option<String>,
+}
+
+impl GatewayClient {
+    fn new(url: &str, cluster_token: Option<String>) -> Result<Self> {
+        Ok(Self {
+            http: http_client().build()?,
+            url: url.trim_end_matches('/').to_string(),
+            cluster_token,
+        })
+    }
+
+    /// A request with the cluster token, if there is one. `path` begins with a slash.
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        let request = self.http.post(format!("{}{path}", self.url));
+        match &self.cluster_token {
+            Some(token) => request.header("x-cluster-token", token),
+            None => request,
+        }
+    }
+
+    async fn register(&self, registration: &NodeRegistrationRequest) -> Result<()> {
+        let request = self.post("/internal/nodes/register").json(registration);
+        let answer = request.send().await;
+        let answer = answer.context("failed registering worker with gateway")?;
+        successful(answer).context("gateway rejected worker registration")?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

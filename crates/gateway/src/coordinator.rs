@@ -3,7 +3,7 @@ mod leases;
 mod lookup;
 mod machines;
 
-use crate::tunnel::TunnelRegistry;
+use crate::{control_plane::ControlPlane, tunnel::TunnelRegistry};
 use anyhow::{Result, anyhow};
 use attempts::FailedAttempt;
 use dashmap::DashMap;
@@ -286,9 +286,7 @@ pub struct FleetWorkerSnapshot {
 }
 
 pub struct ScaleToZeroCoordinator {
-    http: reqwest::Client,
-    control_plane_url: String,
-    internal_secret: String,
+    pub control_plane: ControlPlane,
     gateway_control_url: String,
     cluster_token: String,
     worker_image: String,
@@ -331,9 +329,7 @@ impl ScaleToZeroCoordinator {
         timing: MachineTiming,
     ) -> Arc<Self> {
         let coord = Arc::new(Self {
-            http: reqwest::Client::new(),
-            control_plane_url: control_plane_url.trim_end_matches('/').to_string(),
-            internal_secret,
+            control_plane: ControlPlane::new(&control_plane_url, internal_secret),
             gateway_control_url,
             cluster_token,
             worker_image: worker_image(std::env::var("WORKER_CONTAINER_IMAGE").ok().as_deref()),
@@ -692,7 +688,7 @@ impl ScaleToZeroCoordinator {
             warn!(
                 model_id = %shown(&model_id),
                 target_provider = ?target.as_deref().map(shown),
-                error = %err,
+                error = %format!("{err:#}"),
                 "{what}"
             );
             let slot = this.slot_for(&model_id);

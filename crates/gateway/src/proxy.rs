@@ -12,6 +12,8 @@ use axum::{
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
 use neargpu_protocol::EngineKind;
+use neargpu_provisioner::{http_client, successful};
+use reqwest::Method;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -26,11 +28,23 @@ use tracing::{info, warn};
 
 #[derive(Clone)]
 pub struct PublicGatewayState {
-    pub auth: Arc<AuthVerifier>,
-    pub coordinator: Arc<ScaleToZeroCoordinator>,
-    pub http: reqwest::Client,
-    pub control_plane_url: String,
-    pub internal_secret: String,
+    auth: Arc<AuthVerifier>,
+    coordinator: Arc<ScaleToZeroCoordinator>,
+    /// For the engines. Their replies can take long, so only connecting has a limit here.
+    http: reqwest::Client,
+}
+
+impl PublicGatewayState {
+    pub fn new(coordinator: Arc<ScaleToZeroCoordinator>) -> Self {
+        let http = http_client()
+            .connect_timeout(Duration::from_secs(15))
+            .build();
+        Self {
+            auth: Arc::new(AuthVerifier::new(coordinator.control_plane.clone())),
+            coordinator,
+            http: http.expect("building an HTTP client needs nothing from outside"),
+        }
+    }
 }
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -105,18 +119,15 @@ pub async fn handle_list_models(
         Ok(Some(c)) => c,
         Ok(None) => return json_error(StatusCode::UNAUTHORIZED, "Invalid or missing API key"),
         Err(err) => {
-            warn!(error = %err, "auth verification failed");
+            warn!(error = %format!("{err:#}"), "auth verification failed");
             return json_error(StatusCode::BAD_GATEWAY, "Control plane auth unreachable");
         }
     };
 
-    let models_fut = state
-        .http
-        .get(format!("{}/api/v1/models", state.control_plane_url))
-        .send();
-    let deps_fut = state
-        .http
-        .get(format!("{}/api/v1/deployments", state.control_plane_url))
+    let control_plane = &state.coordinator.control_plane;
+    let models_fut = control_plane.request(Method::GET, "/api/v1/models").send();
+    let deps_fut = control_plane
+        .request(Method::GET, "/api/v1/deployments")
         .send();
     let (models_res, deps_res) = tokio::join!(models_fut, deps_fut);
 
@@ -228,7 +239,7 @@ async fn proxy_inference_request(
         Ok(Some(c)) => c,
         Ok(None) => return json_error(StatusCode::UNAUTHORIZED, "Invalid or missing API key"),
         Err(err) => {
-            warn!(error = %err, "auth verification failed");
+            warn!(error = %format!("{err:#}"), "auth verification failed");
             return json_error(StatusCode::BAD_GATEWAY, "Control plane auth unreachable");
         }
     };
@@ -374,7 +385,10 @@ async fn proxy_inference_request(
                             }
                             refusal_reason(status, &body)
                         }
-                        Err(err) => err.to_string(),
+                        Err(err) => {
+                            log_unanswered(&lease.worker.worker_id, &err);
+                            err.to_string()
+                        }
                     };
                     let _ = tx.send(Ok(error_event(upstream_path, &reason))).await;
                     SseUsageObserver::new()
@@ -449,7 +463,10 @@ async fn proxy_inference_request(
     .await
     {
         Ok(res) => res,
-        Err(err) => return json_error(StatusCode::BAD_GATEWAY, err.to_string()),
+        Err(err) => {
+            log_unanswered(&lease.worker.worker_id, &err);
+            return json_error(StatusCode::BAD_GATEWAY, err.to_string());
+        }
     };
 
     if is_streaming {
@@ -641,6 +658,15 @@ async fn relay_stream(
         let _ = client.send(Ok(error_event(upstream_path, &message))).await;
     }
     observer
+}
+
+/// Writes down why a worker has not answered. The client gets only the outermost part of the error.
+fn log_unanswered(worker_id: &str, err: &anyhow::Error) {
+    warn!(
+        worker_id = %worker_id,
+        error = %format!("{err:#}"),
+        "a worker has not answered a request"
+    );
 }
 
 async fn dispatch_upstream_request(
@@ -1112,33 +1138,36 @@ struct UsageEventSubmission {
     total_latency_ms: u64,
 }
 
+/// Reports a request to the Control Plane, on its own, because the client must not wait for that.
 fn record_usage_async(state: &PublicGatewayState, event: UsageEventSubmission) {
-    let http = state.http.clone();
-    let url = format!("{}/internal/usage", state.control_plane_url);
-    let secret = state.internal_secret.clone();
+    let control_plane = &state.coordinator.control_plane;
+    let report = control_plane
+        .request(Method::POST, "/internal/usage")
+        .json(&json!({
+            "apiKeyId": event.api_key_id,
+            "deploymentId": event.deployment_id,
+            "modelId": event.model_id,
+            "providerId": event.provider_id,
+            "workerId": event.worker_id,
+            "engine": event.engine,
+            "engineVersion": event.engine_version,
+            "promptTokens": event.prompt_tokens,
+            "completionTokens": event.completion_tokens,
+            "cachedTokens": event.cached_tokens,
+            "promptTokPerSec": event.prompt_tok_per_sec,
+            "generationTokPerSec": event.generation_tok_per_sec,
+            "ttftMs": event.ttft_ms,
+            "coldStartMs": event.cold_start_ms,
+            "totalLatencyMs": event.total_latency_ms,
+        }));
     tokio::spawn(async move {
-        let _ = http
-            .post(&url)
-            .header("x-internal-secret", secret)
-            .json(&json!({
-                "apiKeyId": event.api_key_id,
-                "deploymentId": event.deployment_id,
-                "modelId": event.model_id,
-                "providerId": event.provider_id,
-                "workerId": event.worker_id,
-                "engine": event.engine,
-                "engineVersion": event.engine_version,
-                "promptTokens": event.prompt_tokens,
-                "completionTokens": event.completion_tokens,
-                "cachedTokens": event.cached_tokens,
-                "promptTokPerSec": event.prompt_tok_per_sec,
-                "generationTokPerSec": event.generation_tok_per_sec,
-                "ttftMs": event.ttft_ms,
-                "coldStartMs": event.cold_start_ms,
-                "totalLatencyMs": event.total_latency_ms,
-            }))
-            .send()
-            .await;
+        let answer = report.send().await.map_err(anyhow::Error::from);
+        if let Err(err) = answer.and_then(successful) {
+            warn!(
+                error = %format!("{err:#}"),
+                "the control plane has not taken the usage of a request"
+            );
+        }
     });
 }
 
@@ -1374,13 +1403,7 @@ mod tests {
 
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gw_addr = gw_listener.local_addr().unwrap();
-        let gw_state = PublicGatewayState {
-            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
-            coordinator: coord,
-            http: reqwest::Client::new(),
-            control_plane_url: cp_url,
-            internal_secret: "sec".to_string(),
-        };
+        let gw_state = PublicGatewayState::new(coord);
         let gw_app = Router::new()
             .route("/v1/chat/completions", post(handle_chat_completions))
             .with_state(gw_state);
@@ -1576,16 +1599,7 @@ mod tests {
 
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gw_addr = gw_listener.local_addr().unwrap();
-        let gw_state = PublicGatewayState {
-            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
-            coordinator: Arc::clone(&coord),
-            http: reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(5))
-                .build()
-                .unwrap(),
-            control_plane_url: cp_url,
-            internal_secret: "sec".to_string(),
-        };
+        let gw_state = PublicGatewayState::new(Arc::clone(&coord));
         let gw_app = Router::new()
             .route("/v1/chat/completions", post(handle_chat_completions))
             .with_state(gw_state);
@@ -1828,13 +1842,7 @@ mod tests {
 
         let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gw_addr = gw_listener.local_addr().unwrap();
-        let gw_state = PublicGatewayState {
-            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
-            coordinator: coord,
-            http: reqwest::Client::new(),
-            control_plane_url: cp_url,
-            internal_secret: "sec".to_string(),
-        };
+        let gw_state = PublicGatewayState::new(coord);
         let gw_app = Router::new()
             .route("/v1/chat/completions", post(handle_chat_completions))
             .with_state(gw_state);

@@ -345,6 +345,8 @@ All `/v1/*` inference endpoints accept either header format so OpenAI-compatible
 
 If the key's `allowedModels` list does not include the requested `model` (and is not `["*"]`), the Gateway returns `403 Forbidden`.
 
+When the Gateway can't check the key, for example because the Control Plane has not answered within 30 seconds, the request gets status `502`. The reason is in the Gateway's log.
+
 ### Names of Models and Providers
 
 A request names its model in `model`, such as `qwen-coder`, and can choose one of the model's providers: in the same field, as in `qwen-coder@runpod-prod`, or else in the header `x-ngpu-provider`. Without either, the provider of the API key counts, and then the default of the deployment (see [`harnesses.md`](./harnesses.md#5-targeting-specific-gpu-backends-modelprovider-key-pinning--headers)).
@@ -517,7 +519,7 @@ The defaults of the secrets are in the source code, so they only apply to a stan
 | :--------------------------------------------------------------------------------------- | :---------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GATEWAY_PUBLIC_ADDR`                                                                    | `127.0.0.1:8080`                                | Bind address for public `/v1/*` and `/internal/*` ingress.                                                                                                   |
 | `GATEWAY_INTERNAL_ADDR`                                                                  | `127.0.0.1:8081`                                | Bind address for dedicated internal worker control listener.                                                                                                 |
-| `CONTROL_PLANE_URL`                                                                      | `http://127.0.0.1:3001`                         | Base URL of the Control Plane.                                                                                                                               |
+| `CONTROL_PLANE_URL`                                                                      | `http://127.0.0.1:3001`                         | Base URL of the Control Plane. A call to it fails when no complete answer has arrived after 30 seconds.                                                      |
 | `INTERNAL_CONTROL_SECRET`                                                                | `dev-internal-gateway-secret`                   | Shared secret sent in `x-internal-secret` to the Control Plane.                                                                                              |
 | `GATEWAY_PUBLIC_CONTROL_URL`                                                             | `http://<GATEWAY_INTERNAL_ADDR>`                | Public/VPC URL injected into `WorkerBootstrapPayload` so remote GPU workers reach the Gateway.                                                               |
 | `GATEWAY_CLUSTER_TOKEN`                                                                  | none                                            | Shared secret that every worker sends in `x-cluster-token` on `/internal/*`. The Gateway doesn't start while it is unset or blank.                           |
@@ -571,3 +573,11 @@ The defaults of the secrets are in the source code, so they only apply to a stan
 | `NODE_RDMA_DEVICE`                 | unset                                                       | Thunderbolt 5 RDMA interface name (for example, `rdma_en2`) advertised by `neargpu-node-agent standby` (same as `--rdma-device`).              |
 | `STANDBY_CONNECT_ONCE`             | unset                                                       | Set to `"1"` to exit instead of reconnecting when the standby tunnel closes (same as `--once`).                                                |
 | `NGPU_CONFIG_PATH`                 | `~/.config/neargpu/config.json`                             | Credentials file read and written by the `ngpu` CLI.                                                                                           |
+
+### Addresses That Redirect
+
+The Gateway, the workers and the local reconciler follow a redirect only while scheme, host and port stay the same. Any other redirect fails the call, and nothing is sent to the new address, because these calls carry secrets and prompts. The log names the server that the address leads to.
+
+So `CONTROL_PLANE_URL`, `GATEWAY_PUBLIC_CONTROL_URL` and `GATEWAY_CONTROL_URL` have to be the addresses that answer themselves. When a server only redirects from `http://` to `https://`, use its address with `https://`. Never go the other way, because the secrets would then travel unencrypted. To see whether an address redirects, run `curl -sI <address>` and look for a line with `location:`.
+
+The same rule holds for the endpoints of cloud providers. Section 6 of [`cloud-deployment.md`](./cloud-deployment.md) says how to change one.

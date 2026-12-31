@@ -4,6 +4,7 @@ use neargpu_protocol::{
     EngineKind, GangBootstrapConfig, GangPeerSpec, GangTransport, ModelEngineConfig,
     SpeculativeDecodingMode, SpeculativeDraftSampling,
 };
+use neargpu_provisioner::http_client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -389,9 +390,7 @@ fn find_free_local_port() -> Result<u16> {
 }
 
 async fn wait_for_http_ready(url: &str, child: &mut Child, timeout: Duration) -> Result<()> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
+    let client = http_client().timeout(Duration::from_secs(2)).build()?;
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Some(exit) = child.try_wait()? {
@@ -1120,6 +1119,7 @@ impl MlxBackend {
         })?;
         let mut stderr_tail = child.stderr.take().map(StderrTail::follow);
 
+        let http = http_client().build()?;
         let ready_timeout = resolve_engine_ready_timeout(180);
         let ready = tokio::time::timeout(ready_timeout, async {
             let pause = Duration::from_millis(50);
@@ -1128,7 +1128,9 @@ impl MlxBackend {
             }
             let health_url = format!("{base_url}/health");
             while follower_rank.is_none()
-                && !reqwest::get(&health_url)
+                && !http
+                    .get(&health_url)
+                    .send()
                     .await
                     .is_ok_and(|resp| resp.status().is_success())
             {

@@ -1,0 +1,8 @@
+# A client of `reqwest` takes secrets to any server that a redirect names. The one place that may build
+# one is `neargpu_provisioner::http_client`. Tests may too.
+disallowed-methods = [
+  { path = "reqwest::Client::new", reason = "begin with `neargpu_provisioner::http_client()`" },
+  { path = "reqwest::Client::builder", reason = "begin with `neargpu_provisioner::http_client()`" },
+  { path = "reqwest::ClientBuilder::new", reason = "begin with `neargpu_provisioner::http_client()`" },
+  { path = "reqwest::get", reason = "begin with `neargpu_provisioner::http_client()`" },
+]

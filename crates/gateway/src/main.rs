@@ -1,6 +1,11 @@
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod auth_cache;
 #[cfg(test)]
 mod cloud_machine_tests;
+mod control_plane;
+#[cfg(test)]
+mod control_plane_tests;
 mod coordinator;
 #[cfg(test)]
 mod name_tests;
@@ -10,7 +15,6 @@ mod standby_engine_tests;
 mod tunnel;
 
 use anyhow::{Result, bail};
-use auth_cache::AuthVerifier;
 use axum::{
     Json, Router,
     body::Body,
@@ -27,7 +31,7 @@ use proxy::{
     handle_chat_completions, handle_list_models,
 };
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
@@ -266,26 +270,12 @@ async fn main() -> Result<()> {
         .unwrap_or_else(|| format!("http://{internal_addr}"));
 
     let coordinator = ScaleToZeroCoordinator::new(
-        control_plane_url.clone(),
-        internal_secret.clone(),
+        control_plane_url,
+        internal_secret,
         gateway_control_url.clone(),
         cluster_token,
     );
-    let auth = Arc::new(AuthVerifier::new(
-        control_plane_url.clone(),
-        internal_secret.clone(),
-    ));
-    let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()?;
-
-    let pub_state = PublicGatewayState {
-        auth,
-        coordinator: Arc::clone(&coordinator),
-        http,
-        control_plane_url,
-        internal_secret,
-    };
+    let pub_state = PublicGatewayState::new(Arc::clone(&coordinator));
 
     // Mount authenticated `/internal/*` worker control routes onto public ingress as well so
     // remote GPU pods (RunPod, Akash, OpenStack, Prime Intellect, EC2) can register over HTTPS.
@@ -331,6 +321,7 @@ mod tests {
     use neargpu_protocol::{
         EngineKind, ModelEngineConfig, PersistedWorkerLease, WorkerBootstrapPayload,
     };
+    use std::time::Duration;
 
     /// Waits until a stand-in Control Plane has a single lease, and returns it. The Gateway writes and
     /// deletes leases on the side, as soon as the provider has answered.
@@ -624,13 +615,7 @@ mod tests {
             format!("http://{gw_addr}"),
             "cluster-tok-ws".to_string(),
         );
-        let pub_state = PublicGatewayState {
-            auth: Arc::new(AuthVerifier::new(cp_url, "sec".to_string())),
-            coordinator: Arc::clone(&coord),
-            http: reqwest::Client::new(),
-            control_plane_url: format!("http://{cp_addr}"),
-            internal_secret: "sec".to_string(),
-        };
+        let pub_state = PublicGatewayState::new(Arc::clone(&coord));
         let gw_app = Router::new()
             .route("/v1/chat/completions", post(handle_chat_completions))
             .with_state(pub_state)
@@ -1688,13 +1673,7 @@ mod tests {
             format!("http://{gw_addr}"),
             "cluster-tok-target".to_string(),
         );
-        let pub_state = PublicGatewayState {
-            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
-            coordinator: Arc::clone(&coord),
-            http: reqwest::Client::new(),
-            control_plane_url: cp_url,
-            internal_secret: "sec".to_string(),
-        };
+        let pub_state = PublicGatewayState::new(Arc::clone(&coord));
         let gw_app = Router::new()
             .route("/v1/models", get(handle_list_models))
             .route("/v1/chat/completions", post(handle_chat_completions))
@@ -2217,13 +2196,7 @@ mod tests {
             gw_url.clone(),
             "cluster-tok-gang".to_string(),
         );
-        let pub_state = PublicGatewayState {
-            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
-            coordinator: Arc::clone(&coord),
-            http: reqwest::Client::new(),
-            control_plane_url: cp_url,
-            internal_secret: "sec".to_string(),
-        };
+        let pub_state = PublicGatewayState::new(Arc::clone(&coord));
         let gw_app = Router::new()
             .route("/v1/chat/completions", post(handle_chat_completions))
             .with_state(pub_state)
@@ -2760,13 +2733,7 @@ mod tests {
             format!("http://{gw_addr}"),
             "cluster-cancel-tok".to_string(),
         );
-        let pub_state = PublicGatewayState {
-            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
-            coordinator: Arc::clone(&coord),
-            http: reqwest::Client::new(),
-            control_plane_url: cp_url,
-            internal_secret: "sec".to_string(),
-        };
+        let pub_state = PublicGatewayState::new(Arc::clone(&coord));
         let gw_app = Router::new()
             .route("/v1/chat/completions", post(handle_chat_completions))
             .with_state(pub_state)
@@ -3214,13 +3181,7 @@ mod tests {
             format!("http://{gw_addr}"),
             "cluster-cloud-id-tok".to_string(),
         );
-        let pub_state = PublicGatewayState {
-            auth: Arc::new(AuthVerifier::new(cp_url.clone(), "sec".to_string())),
-            coordinator: Arc::clone(&coord),
-            http: reqwest::Client::new(),
-            control_plane_url: cp_url,
-            internal_secret: "sec".to_string(),
-        };
+        let pub_state = PublicGatewayState::new(Arc::clone(&coord));
         let gw_app = Router::new()
             .route("/v1/chat/completions", post(handle_chat_completions))
             .with_state(pub_state)

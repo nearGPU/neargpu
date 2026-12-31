@@ -12,8 +12,9 @@ use neargpu_protocol::{
     WorkerBootstrapPayload,
 };
 use neargpu_provisioner::{
-    InstanceHandle, SpawnWorkerRequest, Termination, build_provider_from_record,
+    InstanceHandle, SpawnWorkerRequest, Termination, build_provider_from_record, successful,
 };
+use reqwest::Method;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
@@ -485,17 +486,15 @@ impl ScaleToZeroCoordinator {
         worker_id: &str,
         lease: Option<&serde_json::Value>,
     ) -> Result<()> {
-        let leases = format!("{}/internal/leases", self.control_plane_url);
+        let leases = "/internal/leases";
         let request = match lease {
-            Some(lease) => self.http.post(leases).json(lease),
-            None => self.http.delete(format!("{leases}/{worker_id}")),
+            Some(lease) => self.control_plane.request(Method::POST, leases).json(lease),
+            None => {
+                let path = format!("{leases}/{worker_id}");
+                self.control_plane.request(Method::DELETE, &path)
+            }
         };
-        request
-            .header("x-internal-secret", &self.internal_secret)
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()?;
+        successful(request.timeout(Duration::from_secs(5)).send().await?)?;
         Ok(())
     }
 
