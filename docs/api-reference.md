@@ -379,6 +379,10 @@ curl http://127.0.0.1:8080/v1/models \
   -H "Authorization: Bearer ngpu_sk_local_dev_harness_key_0001"
 ```
 
+Each model is followed by one name for each of its providers, such as `qwen-coder@runpod-prod`, if the key may use that provider.
+
+The Gateway reads the models and the deployments from the Control Plane, with `INTERNAL_CONTROL_SECRET`. When it can't read one of the two, the request gets status `502`, and the reason is in the Gateway's log. An empty list means that the key may use none of the models.
+
 ---
 
 ### `POST /v1/chat/completions`

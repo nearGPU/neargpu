@@ -4,12 +4,14 @@
 use crate::{
     build_worker_control_router,
     coordinator::{MachineTiming, ScaleToZeroCoordinator},
-    proxy::{PublicGatewayState, handle_anthropic_messages, handle_chat_completions},
+    proxy::{
+        PublicGatewayState, handle_anthropic_messages, handle_chat_completions, handle_list_models,
+    },
 };
 use axum::{
     Json, Router,
     extract::{Path, Query},
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -107,6 +109,36 @@ pub(crate) fn control_plane_with(topology: ResolvedDeploymentTopology) -> Router
             "/internal/usage",
             post(|| async { (StatusCode::CREATED, Json(json!({ "id": "usage-1" }))) }),
         )
+        .merge(catalog())
+}
+
+/// The two lists, for a caller with the internal secret. The entries have more than the Gateway needs.
+fn catalog() -> Router {
+    let models = json!({ "models": [
+        { "id": "model-1", "engine": "mlx" },
+        { "id": "model-2", "engine": "an-engine-of-tomorrow" },
+        { "id": "org/model-1", "engine": "mlx" },
+        { "id": "model-without-deployment", "engine": "mlx" },
+    ] });
+    let deployments = json!({ "deployments": [
+        { "id": "dep-1", "modelId": "model-1", "providerId": "cloud", "fallbackProviderIds": ["other"] },
+        { "id": "dep-2", "modelId": "model-1", "providerId": "other", "fallbackProviderIds": ["cloud", "macs"] },
+        { "id": "dep-3", "modelId": "model-2", "providerId": "macs" },
+        { "id": "dep-4", "modelId": "org/model-1", "providerId": "cloud", "fallbackProviderIds": [] },
+    ] });
+    let list = |list: Value| {
+        get(async move |headers: HeaderMap| {
+            let is_gateway = headers
+                .get("x-internal-secret")
+                .is_some_and(|it| it == "secret");
+            is_gateway
+                .then_some(Json(list))
+                .ok_or(StatusCode::UNAUTHORIZED)
+        })
+    };
+    Router::new()
+        .route("/api/v1/models", list(models))
+        .route("/api/v1/deployments", list(deployments))
 }
 
 /// The deployment on the provider that the question names, if it names one.
@@ -174,6 +206,7 @@ impl TestGateway {
         let gateway = Router::new()
             .route(CHAT, post(handle_chat_completions))
             .route(MESSAGES, post(handle_anthropic_messages))
+            .route("/v1/models", get(handle_list_models))
             .with_state(PublicGatewayState::new(Arc::clone(&coordinator)))
             .merge(build_worker_control_router(Arc::clone(&coordinator)));
         tokio::spawn(async move { axum::serve(listener, gateway).await });

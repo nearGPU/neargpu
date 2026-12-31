@@ -2,9 +2,9 @@
 //! nonsense, and checks what the client, the log and the other server get to see.
 
 use crate::{
-    cloud_machine_tests::{Cloud, Log},
+    cloud_machine_tests::{Answer, Cloud, Log},
     coordinator::MachineTiming,
-    standby_engine_tests::{PATIENCE, TestGateway, finished, serve},
+    standby_engine_tests::{KEY_FOR_ALL, PATIENCE, TestGateway, finished, serve},
 };
 use axum::{
     Json, Router,
@@ -14,7 +14,8 @@ use axum::{
     routing::post,
 };
 use futures_util::{StreamExt, stream};
-use serde_json::json;
+use reqwest::Client;
+use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     future::pending,
@@ -219,4 +220,84 @@ async fn an_engine_may_take_longer_than_the_control_plane() {
     resume();
     let (status, body) = finished(reply).await;
     assert_eq!((status, body.as_str()), (200, "{}"));
+}
+
+/// Asks the Gateway for its models, and returns the status and the reply.
+async fn models(cloud: &Cloud, key: &str) -> (u16, String) {
+    let address = format!("http://{}/v1/models", cloud.gateway.address);
+    let reply = Client::new().get(address).bearer_auth(key).send().await;
+    let reply = reply.unwrap();
+    (reply.status().as_u16(), reply.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn the_models_come_from_a_catalog_that_only_the_gateway_may_read() {
+    let cloud = Cloud::start().await;
+    let of_model_1 = ["model-1", "model-1@cloud", "model-1@other", "model-1@macs"];
+    let of_the_others = [
+        "model-2",
+        "model-2@macs",
+        "org/model-1",
+        "org/model-1@cloud",
+        "model-without-deployment",
+    ];
+    for (key, names) in [
+        (KEY_FOR_ALL, [&of_model_1[..], &of_the_others].concat()),
+        ("ngpu_sk_model_1", of_model_1.to_vec()),
+    ] {
+        let (status, body) = models(&cloud, key).await;
+        assert_eq!(status, 200, "{body}");
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let entry = |id| json!({ "id": id, "object": "model", "created": 1_764_547_200, "owned_by": "neargpu" });
+        let data: Vec<Value> = names.into_iter().map(entry).collect();
+        assert_eq!(list, json!({ "object": "list", "data": data }));
+    }
+}
+
+#[tokio::test]
+async fn a_catalog_that_cannot_be_read_is_an_error_and_no_shorter_list() {
+    let elsewhere = Elsewhere::start().await;
+    let address = elsewhere.address.clone();
+    let not_a_list = || Json(json!({ "models": {}, "deployments": {} })).into_response();
+    let no_names = || Json(json!({ "models": [{}], "deployments": [{}] })).into_response();
+    let answers: [(Answer, &str); 8] = [
+        (
+            Arc::new(|| StatusCode::UNAUTHORIZED.into_response()),
+            "401 Unauthorized",
+        ),
+        (
+            Arc::new(|| StatusCode::NOT_FOUND.into_response()),
+            "404 Not Found",
+        ),
+        (Arc::new(|| redirect_to("http://").into_response()), "307"),
+        (
+            Arc::new(move || redirect_to(&address).into_response()),
+            &elsewhere.url,
+        ),
+        (
+            Arc::new(|| "<html>".into_response()),
+            "Syntax error at line 1",
+        ),
+        (Arc::new(|| Json(json!([])).into_response()), "Data error"),
+        (Arc::new(not_a_list), "Data error at line 1"),
+        (Arc::new(no_names), "Data error at line 1"),
+    ];
+    let cloud = Cloud::start().await;
+    for path in ["/api/v1/models", "/api/v1/deployments"] {
+        for (answer, reason) in &answers {
+            let log = Log::of_this_test();
+            let answer = Arc::clone(answer);
+            cloud.answer_at(path, move || answer());
+            let (status, body) = models(&cloud, KEY_FOR_ALL).await;
+            assert_eq!(status, 502, "{path}, {reason}: {body}");
+            assert!(!body.contains("127.0.0.1"), "{body}");
+            let log = log.text();
+            assert!(
+                log.contains(path) && log.contains(reason),
+                "{reason}: {log}"
+            );
+            assert!(!log.contains("hidden"), "{log}");
+        }
+    }
+    assert_eq!(elsewhere.requests.load(Ordering::SeqCst), 0);
 }

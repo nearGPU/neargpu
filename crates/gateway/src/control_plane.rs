@@ -1,7 +1,9 @@
 //! The calls of the Gateway to the Control Plane.
 
-use neargpu_provisioner::http_client;
+use anyhow::{Context, Result, anyhow};
+use neargpu_provisioner::{http_client, successful};
 use reqwest::{Client, Method, RequestBuilder};
+use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 /// How long a call may take until its answer is complete. Long, because a hosted Control Plane and its
@@ -32,4 +34,21 @@ impl ControlPlane {
             .request(method, format!("{}{path}", self.url))
             .header("x-internal-secret", &self.internal_secret)
     }
+
+    /// Reads one of the lists of the catalog.
+    pub async fn read<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let list = async {
+            let answer = self.request(Method::GET, path).send().await?;
+            decoded(&successful(answer)?.bytes().await?)
+        };
+        list.await.with_context(|| format!("cannot read {path}"))
+    }
+}
+
+/// Decodes an answer. The error doesn't quote it, because it can hold the credentials of a provider.
+pub fn decoded<T: DeserializeOwned>(answer: &[u8]) -> Result<T> {
+    serde_json::from_slice(answer).map_err(|err| {
+        let (kind, line, column) = (err.classify(), err.line(), err.column());
+        anyhow!("{kind:?} error at line {line}, column {column}")
+    })
 }

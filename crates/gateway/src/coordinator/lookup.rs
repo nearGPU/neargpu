@@ -1,7 +1,8 @@
 //! Asks the Control Plane for the deployment of a model, by exactly the names that the client uses.
 
 use super::ScaleToZeroCoordinator;
-use anyhow::{Error, Result, anyhow, bail};
+use crate::control_plane::decoded;
+use anyhow::{Context, Error, Result, anyhow, bail};
 use neargpu_protocol::ResolvedDeploymentTopology;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Method;
@@ -63,12 +64,7 @@ impl ScaleToZeroCoordinator {
             Error::from(err.without_url()).context(what)
         })?;
         let topology: ResolvedDeploymentTopology =
-            serde_json::from_slice(&answer).map_err(|err| {
-                // Its own words can quote the credentials of a provider
-                let (kind, line, column) = (err.classify(), err.line(), err.column());
-                anyhow!("{kind:?} error at line {line}, column {column}")
-                    .context("failed decoding deployment topology response")
-            })?;
+            decoded(&answer).context("failed decoding deployment topology response")?;
 
         // The Control Plane may still read a name in its own way. It takes U+FEFF for a space, for example,
         // and removes it. The limit of a deployment only holds if there is one name for it.

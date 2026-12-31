@@ -14,10 +14,11 @@ use futures_util::{Stream, StreamExt};
 use neargpu_protocol::EngineKind;
 use neargpu_provisioner::{http_client, successful};
 use reqwest::Method;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io,
+    io, iter,
     pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
@@ -111,6 +112,32 @@ fn extract_provider_header(headers: &HeaderMap) -> Result<Option<String>, &'stat
     Ok((!name.is_empty()).then(|| name.to_string()))
 }
 
+/// The answer to `GET /api/v1/models`, as far as the Gateway needs it.
+#[derive(Deserialize)]
+struct ModelList {
+    models: Vec<ListedModel>,
+}
+
+#[derive(Deserialize)]
+struct ListedModel {
+    id: String,
+}
+
+/// The answer to `GET /api/v1/deployments`, as far as the Gateway needs it.
+#[derive(Deserialize)]
+struct DeploymentList {
+    deployments: Vec<ListedDeployment>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedDeployment {
+    model_id: String,
+    provider_id: String,
+    #[serde(default)]
+    fallback_provider_ids: Vec<String>,
+}
+
 pub async fn handle_list_models(
     State(state): State<PublicGatewayState>,
     headers: HeaderMap,
@@ -125,82 +152,49 @@ pub async fn handle_list_models(
     };
 
     let control_plane = &state.coordinator.control_plane;
-    let models_fut = control_plane.request(Method::GET, "/api/v1/models").send();
-    let deps_fut = control_plane
-        .request(Method::GET, "/api/v1/deployments")
-        .send();
-    let (models_res, deps_res) = tokio::join!(models_fut, deps_fut);
-
-    let resp = match models_res {
-        Ok(r) => r,
-        Err(err) => return json_error(StatusCode::BAD_GATEWAY, err.to_string()),
+    let lists = tokio::try_join!(
+        control_plane.read::<ModelList>("/api/v1/models"),
+        control_plane.read::<DeploymentList>("/api/v1/deployments"),
+    );
+    let (ModelList { models }, DeploymentList { deployments }) = match lists {
+        Ok(lists) => lists,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "cannot list the models");
+            let problem = "Cannot read the models from the control plane";
+            return json_error(StatusCode::BAD_GATEWAY, problem);
+        }
     };
 
-    let body: Value = resp
-        .json()
-        .await
-        .unwrap_or_else(|_| json!({ "models": [] }));
-
-    let mut providers_by_model: HashMap<String, Vec<String>> = HashMap::new();
-    if let Ok(d_resp) = deps_res
-        && d_resp.status().is_success()
-        && let Ok(deps_body) = d_resp.json::<Value>().await
-        && let Some(dep_arr) = deps_body.get("deployments").and_then(Value::as_array)
-    {
-        for dep in dep_arr {
-            let Some(model_id) = dep.get("modelId").and_then(Value::as_str) else {
-                continue;
-            };
-            let entry = providers_by_model.entry(model_id.to_string()).or_default();
-            if let Some(primary_id) = dep.get("providerId").and_then(Value::as_str)
-                && !primary_id.is_empty()
-                && !entry.iter().any(|p| p == primary_id)
-            {
-                entry.push(primary_id.to_string());
-            }
-            if let Some(fb_arr) = dep.get("fallbackProviderIds").and_then(Value::as_array) {
-                for fb in fb_arr.iter().filter_map(Value::as_str) {
-                    if !fb.is_empty() && !entry.iter().any(|p| p == fb) {
-                        entry.push(fb.to_string());
-                    }
-                }
+    let mut providers_by_model: HashMap<&str, Vec<&str>> = HashMap::new();
+    for deployment in &deployments {
+        let known = providers_by_model.entry(&deployment.model_id).or_default();
+        for provider in iter::once(&deployment.provider_id).chain(&deployment.fallback_provider_ids)
+        {
+            if !known.contains(&provider.as_str()) {
+                known.push(provider);
             }
         }
     }
 
-    let mut data = Vec::new();
-    if let Some(arr) = body.get("models").and_then(|m| m.as_array()) {
-        for m in arr {
-            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
-                if caller.can_access_target(id, caller.provider_id.as_deref()) {
-                    data.push(json!({
-                        "id": id,
-                        "object": "model",
-                        "created": 1764547200,
-                        "owned_by": "neargpu",
-                    }));
-                }
-                if let Some(providers) = providers_by_model.get(id) {
-                    for prov_id in providers {
-                        if caller.can_access_target(id, Some(prov_id)) {
-                            data.push(json!({
-                                "id": format!("{id}@{prov_id}"),
-                                "object": "model",
-                                "created": 1764547200,
-                                "owned_by": "neargpu",
-                            }));
-                        }
-                    }
-                }
-            }
+    let mut names = Vec::new();
+    for ListedModel { id } in &models {
+        if caller.can_access_target(id, caller.provider_id.as_deref()) {
+            names.push(id.clone());
         }
+        let providers = providers_by_model.get(id.as_str()).into_iter().flatten();
+        let allowed = providers.filter(|provider| caller.can_access_target(id, Some(provider)));
+        names.extend(allowed.map(|provider| format!("{id}@{provider}")));
     }
-
-    Json(json!({
-        "object": "list",
-        "data": data,
-    }))
-    .into_response()
+    let entry = |name| {
+        json!({
+            "id": name,
+            "object": "model",
+            "created": 1764547200,
+            "owned_by": "neargpu",
+        })
+    };
+    let data: Vec<Value> = names.into_iter().map(entry).collect();
+    Json(json!({ "object": "list", "data": data })).into_response()
 }
 
 pub async fn handle_chat_completions(
