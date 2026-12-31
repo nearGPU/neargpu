@@ -32,11 +32,11 @@ The config file lives at `~/.config/neargpu/config.json` and is written with mod
 - `ngpu providers list | add` — Register standby Macs (`remote-node`, `node://`, `gang://`) and cloud GPU providers (`runpod`, `aws-ec2`, `akash`, `openstack`, `prime-intellect`)
 - `ngpu models list | push | update | delete` — Shard `.gguf` / `.safetensors` files or MLX directories into S3/R2 and configure engines (`llama-server`, `splash`, `mlx`, `mistral-rs`), speculative decoding, and `--extra-arg` flags
 - `ngpu adapters list | push | delete` — Manage S3/R2-backed `.gguf` LoRA adapters
-- `ngpu deployments list | create | delete` — Bind models to primary and fallback GPU providers with scale-to-zero idle timeouts
+- `ngpu deployments list | create | delete` — Bind models to primary and fallback GPU providers and instance types with scale-to-zero idle timeouts
 - `ngpu adapt quantize | finetune | jobs | gate` — Run `imatrix` quantization or fine-tuning jobs and gate promotion on `@neargpu/bench` scorecards
 - `ngpu keys list | create | revoke` — Issue model-scoped and provider-pinned `ngpu_sk_...` API keys
 - `ngpu node join` — Join a standby GPU machine or Thunderbolt `gang://` rank outbound over WebSocket
-- `ngpu fleet` & `ngpu usage` — Inspect warm workers, standby nodes, cached prompt tokens, TTFT, and `tok/s` by model, provider, or engine
+- `ngpu fleet` & `ngpu usage` — Inspect warm workers, standby nodes and rented machines, see why a start has failed, and compare cached prompt tokens, TTFT, and `tok/s` by model, provider, or engine
 
 ## Documentation
 

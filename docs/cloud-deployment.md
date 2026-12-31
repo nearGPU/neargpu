@@ -400,6 +400,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
      --provider mac-pool \
      --fallback-providers runpod-prod \
      --instance-type "NVIDIA RTX A6000" \
+     --fallback-instance-types "NVIDIA L40S,NVIDIA RTX 6000 Ada Generation" \
      --min-replicas 0 \
      --max-replicas 3 \
      --max-concurrent 4 \
@@ -409,6 +410,11 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
    - **Standby Mac onboarding:** Run `bun run ngpu node join --gateway-url https://gw.example.com --cluster-token "<GATEWAY_CLUSTER_TOKEN>" --vram-mb 65536` on any secondary Mac to join `mac-pool` outbound over `wss://gw.example.com/internal/tunnel`.
    - **Multi-Mac Thunderbolt gang pooling (`gang://`):** To pool unified memory across two or more Thunderbolt-cabled Macs for 70B+ `--engine mlx` or `mistral-rs` models, register `--kind remote-node --endpoint-url "gang://mac-0,mac-1?transport=auto"`, push the MLX checkpoint directory (`ngpu models push --engine mlx --file <mlx-dir> ...`), and join each Mac with `--peer-addr 169.254.10.<n>` (plus `--rdma-device rdma_en2` on macOS 26.2+ Thunderbolt 5 RDMA hosts; Thunderbolt 3/4 hosts negotiate TCP `ring` automatically). Each Mac loads its share of the directory with `mlx-lm`'s server, which you [install on every Mac](./local-development.md#install-mlx-lm-on-every-mac); where it is missing, the start fails and the request goes to `runpod-prod`. Collective traffic stays strictly on the local Thunderbolt cable while `/v1/*` streams traverse Rank `0`'s outbound `wss://` tunnel. If any member Mac sleeps or disconnects, the Gateway immediately fences surviving siblings back to `0 MB` and fails over to `runpod-prod`.
    - **Local-first burst & crash-safe leases:** Requests wake connected standby Macs or Thunderbolt gangs first; when local nodes are offline or all active workers reach `--max-concurrent`, the Gateway bursts onto `runpod-prod` up to `--max-replicas` and records cloud `worker_leases` in PostgreSQL so Gateway restarts never leak billed cloud GPUs.
+
+   - **When a GPU is sold out (`--fallback-instance-types`):** A provider can run out of a GPU at any moment, even while its page still shows it as available. The Gateway then orders the others in the list from left to right, until the provider accepts one. Every start begins with `--instance-type` again, so name the GPU that you prefer there.
+   - **What to check before you name a GPU:** Its memory has to be at least `--vram-mb`, and nearGPU doesn't check that. [RunPod](https://docs.runpod.io/references/gpu-types) and [AWS](https://docs.aws.amazon.com/ec2/latest/instancetypes/ac.html) list the memory of each type. `--max-concurrent` is the same for every GPU in the list, so choose it for the slowest one.
+   - **RunPod and AWS in one deployment:** The list is for all cloud providers of the deployment, so name the types of both, such as `--fallback-providers runpod-prod,aws-us-east --instance-type "NVIDIA RTX A6000" --fallback-instance-types "NVIDIA L40S,g6e.xlarge"`. The Gateway goes through the whole list at one provider before it turns to the next, and each provider refuses the names that it doesn't know. There is one exception: two OpenStack clouds that use the same name for different machines can't share a deployment.
+   - **Changing the list:** Delete the deployment with `ngpu deployments delete <id>` and create it again. The model and its weights stay.
 
 4. **Issue Scoped or Provider-Pinned `ngpu_sk_...` API Keys for Your Harnesses:**
 
@@ -461,6 +467,7 @@ Once baseline telemetry and `@neargpu/bench` scorecards are established, acceler
      --model qwen3-coder-30b-spec \
      --provider mac-pool \
      --fallback-providers runpod-prod \
+     --instance-type "NVIDIA RTX A6000" \
      --adapters org-repo-lora:0.85
    ```
 
@@ -494,14 +501,35 @@ bun run ngpu usage --model qwen3-coder-30b --provider runpod-prod --engine llama
 
 ```text
 Warm workers: 0 | Standby nodes: 0 | Cloud machines: 1
-  [cloud]   k7x2m9 provider=runpod-prod state=deleting model=qwen3-coder-30b worker=wrk-7f2c... error="HTTP status client error (401 Unauthorized) for url (https://api.runpod.io/v2/pods/k7x2m9)"
+  [cloud]   k7x2m9 provider=runpod-prod instanceType="NVIDIA L40S" state=deleting model=qwen3-coder-30b worker=wrk-7f2c... error="HTTP status client error (401 Unauthorized) for url (https://api.runpod.io/v2/pods/k7x2m9)"
 ```
 
 A machine is `starting` until its worker has joined, `ready` as long as the worker takes requests, and `reconnecting` while the Gateway waits for a worker that has lost its connection. After that it is `deleting`.
 
 A machine with an `error` could not be deleted yet. The Gateway tries again on its own, at first after 5 seconds and later every 5 minutes. If the error can't go away by itself, for example because the API key was revoked, delete the machine at the provider yourself. The first value of the line is its ID there. Then delete its record with [`DELETE /internal/leases/:workerId`](./api-reference.md#internal-control-plane-endpoints-x-internal-secret) and restart the Gateway, which would otherwise go on trying.
 
-When a provider doesn't start a machine, the reply to the client names the provider and the status of its answer, such as `400 Bad Request`, or the error code of AWS. The Gateway's log also has what the provider says about it, for example that a GPU is sold out. Clients don't get that part, because it can be about your account. If the provider repeats a secret of the order, such as a storage key, the log only says that it has left the message out.
+`ngpu fleet` also shows what has not worked at the last start of each model, even if the start has succeeded in the end. In this example, no Mac was free, RunPod has refused the first GPU, and the second one is starting:
+
+```text
+Warm workers: 0 | Standby nodes: 0 | Cloud machines: 1
+  [cloud]   p3v8q1 provider=runpod-prod instanceType="NVIDIA L40S" state=starting model=qwen3-coder-30b worker=wrk-c41d...
+  [failed]  model=qwen3-coder-30b provider=mac-pool 14s ago: no connected idle standby node with >= 24576 MiB VRAM
+  [failed]  model=qwen3-coder-30b provider=runpod-prod instanceType="NVIDIA RTX A6000" 13s ago: 400 Bad Request: <what RunPod says about it>
+```
+
+The reason begins with the status of the provider's answer or the error code of AWS, and ends with the provider's own words:
+
+| Reason                                                                          | What it means                                                       | What you can do                       |
+| :------------------------------------------------------------------------------ | :------------------------------------------------------------------ | :------------------------------------ |
+| `400` or another status up to `499`, or `InsufficientInstanceCapacity` from AWS | The GPU is sold out, or the provider doesn't know the name          | Name another GPU, or correct the name |
+| `401`, `403`, or `UnauthorizedOperation` from AWS                               | The provider doesn't accept your key, or the key lacks a permission | Check the key at the provider         |
+| `402`                                                                           | Your credit at the provider is used up                              | Add credit                            |
+| `429`                                                                           | The provider got too many calls                                     | Wait a moment                         |
+| `no answer within 30 seconds`, `no clear answer`, `500` or higher               | The provider has a problem, or the Gateway can't reach it           | Look at the provider's status page    |
+
+The reply to the client names the same providers and types with the status or the error code. It leaves out the provider's own words, because they can be about your account. If a provider repeats a secret of the order, such as a storage key, `ngpu fleet` and the Gateway's log only say that the message was left out.
+
+The next start of the model replaces the list, and a restart of the Gateway clears it. The Gateway's log keeps the reasons.
 
 Because public sign-up is closed on a hosted Control Plane, issue a scoped benchmark key once (`bun run ngpu keys create --name bench --models qwen3-coder-30b`) and pass `--api-key` and `--api-key-id` when running `@neargpu/bench` (`local-polyglot`, `swebench`, or `session-replay` across `1,2,4` concurrent streams):
 

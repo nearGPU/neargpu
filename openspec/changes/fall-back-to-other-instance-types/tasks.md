@@ -15,7 +15,7 @@
 
 ## 4. CLI and guide
 
-- [ ] 4.1 Add `--fallback-instance-types` to `ngpu deployments create`, and show the instance types in `ngpu deployments list` and `ngpu fleet`, and the failed attempts in `ngpu fleet`. Test the request, the refusal without `--instance-type`, control characters in a message, and the answer of an older Gateway. Update `docs/api-reference.md`, `packages/cli/README.md` and `docs/cloud-deployment.md`: how to order the list, to check the memory of every type, to combine two clouds, and to read the reasons in `ngpu fleet`. Verify `bun run check` passes
+- [x] 4.1 Add `--fallback-instance-types` to `ngpu deployments create`, and show the instance types in `ngpu deployments list` and `ngpu fleet`, and the failed attempts in `ngpu fleet`. Test the request, the refusal without `--instance-type`, control characters in a message, and the answer of an older Gateway. Update `docs/api-reference.md`, `packages/cli/README.md` and `docs/cloud-deployment.md`: how to order the list, to check the memory of every type, to combine two clouds, and to read the reasons in `ngpu fleet`. Verify `bun run check` passes
 
 ## Workflow follow-up
 

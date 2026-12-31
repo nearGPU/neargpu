@@ -14,11 +14,11 @@ const nodeIsNode =
   Bun.spawnSync(["node", "-p", "typeof Bun"]).stdout.toString().trim() === "undefined";
 
 /** Runs `ngpu fleet` against a Gateway that has these rented machines. */
-async function fleetOf(cloudMachines: object[], ...flags: string[]) {
+async function fleetOf(parts: object, ...flags: string[]) {
   const out: string[] = [];
   const code = await runNgpuCli(["fleet", "--gateway-url", "http://gw.local", ...flags], {
     fetchImpl: (async () =>
-      Response.json({ workers: [], standbyNodes: [], cloudMachines })) as unknown as typeof fetch,
+      Response.json({ workers: [], standbyNodes: [], ...parts })) as unknown as typeof fetch,
     configPath: join(tmpdir(), "ngpu-cli-without-config", "config.json"),
     env: {},
     stdout: (line) => out.push(line),
@@ -36,6 +36,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
         providerId: "runpod-prod",
         providerKind: "runpod",
         providerInstanceId: "pod-1",
+        instanceType: "NVIDIA L40S",
         state: "ready",
       },
       { workerId: "wrk-2", modelId: "qwen", providerId: "aws-prod", state: "starting" },
@@ -48,13 +49,13 @@ describe("@neargpu/cli (`ngpu`)", () => {
         deletionError: "RunPod answered:\n500 Internal Server Error",
       },
     ];
-    expect(await fleetOf(cloudMachines)).toEqual([
+    expect(await fleetOf({ cloudMachines })).toEqual([
       "Warm workers: 0 | Standby nodes: 0 | Cloud machines: 3",
-      "  [cloud]   pod-1 provider=runpod-prod state=ready model=qwen worker=wrk-1",
+      '  [cloud]   pod-1 provider=runpod-prod instanceType="NVIDIA L40S" state=ready model=qwen worker=wrk-1',
       "  [cloud]   (no ID yet) provider=aws-prod state=starting model=qwen worker=wrk-2",
       '  [cloud]   pod-3 provider=runpod-prod state=deleting model=qwen worker=wrk-3 error="RunPod answered:\\n500 Internal Server Error"',
     ]);
-    const [json] = await fleetOf(cloudMachines, "--json");
+    const [json] = await fleetOf({ cloudMachines }, "--json");
     expect(JSON.parse(json!).cloudMachines).toEqual(cloudMachines);
   });
 
@@ -69,14 +70,85 @@ describe("@neargpu/cli (`ngpu`)", () => {
       // A colour, and the rest of the line from right to left
       deletionError: "\u009b31mno \u202elive\u2028",
     };
-    const [, line, ...rest] = await fleetOf([machine]);
+    const [, line, ...rest] = await fleetOf({ cloudMachines: [machine] });
     expect(line).toBe(
       '  [cloud]   pod-1U+001B]0;xU+0007U+000AWarm workers: 0 provider=runpod-prod state=deleting model=qwen worker=wrk-1 error="U+009B31mno U+202EliveU+2028"',
     );
     expect(rest).toEqual([]);
     // What a program reads stays as it is
-    const [json] = await fleetOf([machine], "--json");
+    const [json] = await fleetOf({ cloudMachines: [machine] }, "--json");
     expect(JSON.parse(json!).cloudMachines).toEqual([machine]);
+  });
+
+  test("explains why the last start of a model has not worked at once", async () => {
+    const attempt = { modelId: "qwen", providerId: "runpod-prod", providerKind: "runpod" };
+    const failedAttempts = [
+      {
+        ...attempt,
+        instanceType: "NVIDIA L40S",
+        agoMs: 59_999,
+        reason: "400 Bad Request: sold out",
+      },
+      { ...attempt, instanceType: "g6.xlarge", agoMs: 60_000, reason: "404 Not Found" },
+      { modelId: "qwen", providerId: "mac-pool", agoMs: 7_200_000, reason: "no idle standby node" },
+      // A colour, and a line that looks like one of ours
+      { ...attempt, instanceType: "x", agoMs: 172_800_000, reason: "\u001b[31mno\n  [cloud]" },
+    ];
+    expect((await fleetOf({ failedAttempts })).slice(1)).toEqual([
+      '  [failed]  model=qwen provider=runpod-prod instanceType="NVIDIA L40S" 59s ago: 400 Bad Request: sold out',
+      '  [failed]  model=qwen provider=runpod-prod instanceType="g6.xlarge" 1m ago: 404 Not Found',
+      "  [failed]  model=qwen provider=mac-pool 2h ago: no idle standby node",
+      '  [failed]  model=qwen provider=runpod-prod instanceType="x" 2d ago: U+001B[31mnoU+000A  [cloud]',
+    ]);
+    const [json] = await fleetOf({ failedAttempts }, "--json");
+    expect(JSON.parse(json!).failedAttempts).toEqual(failedAttempts);
+  });
+
+  test("shows the fleet of a Gateway that doesn't know failed attempts yet", async () => {
+    expect(await fleetOf({ cloudMachines: [] })).toEqual([
+      "Warm workers: 0 | Standby nodes: 0 | Cloud machines: 0",
+    ]);
+    const [json] = await fleetOf({ cloudMachines: [] }, "--json");
+    expect(JSON.parse(json!).failedAttempts).toEqual([]);
+  });
+
+  test("creates a deployment with several instance types and lists them in their order", async () => {
+    const deployments: Array<Record<string, unknown>> = [];
+    const run = async (...args: string[]) => {
+      const out: string[] = [];
+      const code = await runNgpuCli(["deployments", ...args, "--token", "session"], {
+        fetchImpl: (async (_url: string, init?: RequestInit) => {
+          if (init?.method !== "POST") return Response.json({ deployments });
+          deployments.push(JSON.parse(String(init.body)));
+          return Response.json({ id: "dep-qwen" }, { status: 201 });
+        }) as typeof fetch,
+        configPath: join(tmpdir(), "ngpu-cli-without-config", "config.json"),
+        env: {},
+        stdout: (line) => out.push(line),
+        stderr: (line) => out.push(line),
+      });
+      return { code, out: out.join("\n") };
+    };
+    const create = ["create", "--model", "qwen", "--provider", "runpod-prod"];
+    const others = ["--fallback-instance-types", "NVIDIA GeForce RTX 4090, NVIDIA L40S"];
+
+    // Without a first choice, the default type would come first
+    const refused = await run(...create, ...others);
+    expect(refused.code).toBe(1);
+    expect(refused.out).toContain("--instance-type");
+    expect(deployments).toEqual([]);
+
+    const created = await run(...create, "--instance-type", "NVIDIA RTX A5000", ...others);
+    expect(created.code).toBe(0);
+    expect(deployments).toMatchObject([
+      {
+        instanceType: "NVIDIA RTX A5000",
+        fallbackInstanceTypes: ["NVIDIA GeForce RTX 4090", "NVIDIA L40S"],
+      },
+    ]);
+    expect((await run("list")).out).toContain(
+      "\tprovider=runpod-prod\tinstanceType=NVIDIA RTX A5000(+NVIDIA GeForce RTX 4090,NVIDIA L40S)\t",
+    );
   });
 
   test("authenticates via email & Better Auth deviceAuthorization flow and saves 0600 config", async () => {

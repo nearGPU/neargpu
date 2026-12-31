@@ -140,7 +140,7 @@ function usageText(): string {
     "  ngpu adapters push --id <id> --s3-uri <s3://bucket/key> [--base-model <modelId>] [--file <lora.gguf> | --skip-seed] [options]",
     "  ngpu adapters delete <adapterId> [--json]",
     "  ngpu deployments list [--json]",
-    "  ngpu deployments create --id <id> --model <modelId> --provider <providerId> [--fallback-providers <id1,id2>] [--adapters <id[:scale],...>] [options]",
+    "  ngpu deployments create --id <id> --model <modelId> --provider <providerId> [--fallback-providers <id1,id2>] [--instance-type <type> [--fallback-instance-types <type1,type2>]] [--adapters <id[:scale],...>] [options]",
     "  ngpu deployments delete <deploymentId> [--json]",
     "  ngpu adapt quantize --base-model <modelId> --dataset <uri_or_path> --output-s3-uri <s3://bucket/key> --target-quant <Q4_K_M> [options]",
     "  ngpu adapt finetune --base-model <modelId> --dataset <uri_or_path> --output-s3-uri <s3://bucket/key> [--epochs <n>] [options]",
@@ -248,6 +248,23 @@ function printable(line: string): string {
     /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu,
     (char) => `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`,
   );
+}
+
+/** Rounds a time span down to its largest unit, such as `40s`, `12m`, `3h` or `2d`. */
+function roughly(ms: number): string {
+  const units = [
+    ["d", 86_400_000],
+    ["h", 3_600_000],
+    ["m", 60_000],
+  ] as const;
+  const [unit, length] = units.find(([, length]) => ms >= length) ?? (["s", 1000] as const);
+  return `${Math.floor(ms / length)}${unit}`;
+}
+
+/** The first choice and what comes after it, such as `mac-pool(+runpod-prod,aws-prod)`. */
+function withFallbacks(first: unknown, fallbacks: unknown): string {
+  const others = Array.isArray(fallbacks) ? fallbacks.join(",") : "";
+  return `${String(first)}${others ? `(+${others})` : ""}`;
 }
 
 async function readJsonSafe(res: Response): Promise<Record<string, unknown>> {
@@ -407,6 +424,7 @@ export async function runNgpuCli(
       "provider-id": { type: "string" },
       "fallback-providers": { type: "string" },
       "instance-type": { type: "string" },
+      "fallback-instance-types": { type: "string" },
       "min-replicas": { type: "string" },
       "max-replicas": { type: "string" },
       "max-concurrent": { type: "string" },
@@ -1180,11 +1198,8 @@ export async function runNgpuCli(
           deps.stdout("No deployments configured.");
         } else {
           for (const d of deployments) {
-            const fallbacks = Array.isArray(d.fallbackProviderIds)
-              ? (d.fallbackProviderIds as string[]).join(",")
-              : "";
             deps.stdout(
-              `${String(d.id)}\tmodel=${String(d.modelId)}\tprovider=${String(d.providerId)}${fallbacks ? `(+${fallbacks})` : ""}\treplicas=${String(d.minReplicas)}..${String(d.maxReplicas)}\tmaxConc=${String(d.maxConcurrentPerWorker ?? 4)}\tidle=${String(d.idleTimeoutSec)}s`,
+              `${String(d.id)}\tmodel=${String(d.modelId)}\tprovider=${withFallbacks(d.providerId, d.fallbackProviderIds)}\tinstanceType=${withFallbacks(d.instanceType, d.fallbackInstanceTypes)}\treplicas=${String(d.minReplicas)}..${String(d.maxReplicas)}\tmaxConc=${String(d.maxConcurrentPerWorker ?? 4)}\tidle=${String(d.idleTimeoutSec)}s`,
             );
           }
         }
@@ -1204,7 +1219,14 @@ export async function runNgpuCli(
 
         const fallbackProviderIds = splitCsv(opts["fallback-providers"]);
         const loraAdapters = parseAdapterBindings(opts.adapters);
-        const instanceType = asString(opts["instance-type"]) ?? "g6e.xlarge";
+        const firstInstanceType = asString(opts["instance-type"]);
+        const fallbackInstanceTypes = splitCsv(opts["fallback-instance-types"]);
+        if (fallbackInstanceTypes.length > 0 && !firstInstanceType) {
+          throw new Error(
+            "--fallback-instance-types needs --instance-type, which names the type to try first",
+          );
+        }
+        const instanceType = firstInstanceType ?? "g6e.xlarge";
         const minReplicas = asInt(opts["min-replicas"], "min-replicas") ?? 0;
         const maxReplicas = asInt(opts["max-replicas"], "max-replicas") ?? 2;
         const maxConcurrentPerWorker =
@@ -1229,6 +1251,7 @@ export async function runNgpuCli(
             fallbackProviderIds,
             ...(loraAdapters.length > 0 ? { loraAdapters } : {}),
             instanceType,
+            fallbackInstanceTypes,
             minReplicas,
             maxReplicas,
             maxConcurrentPerWorker,
@@ -1733,9 +1756,14 @@ export async function runNgpuCli(
       const cloudMachines = Array.isArray(body.cloudMachines)
         ? (body.cloudMachines as Array<Record<string, unknown>>)
         : [];
+      const failedAttempts = Array.isArray(body.failedAttempts)
+        ? (body.failedAttempts as Array<Record<string, unknown>>)
+        : [];
 
       if (emitJson) {
-        deps.stdout(JSON.stringify({ workers, standbyNodes, cloudMachines }, null, 2));
+        deps.stdout(
+          JSON.stringify({ workers, standbyNodes, cloudMachines, failedAttempts }, null, 2),
+        );
       } else {
         deps.stdout(
           `Warm workers: ${workers.length} | Standby nodes: ${standbyNodes.length} | Cloud machines: ${cloudMachines.length}`,
@@ -1762,13 +1790,25 @@ export async function runNgpuCli(
             `  [standby] ${String(n.nodeId)} host=${String(n.hostname)} vram=${String(n.vramMb)}MiB busy=${Boolean(n.busy)}${peer}${rdma}${workerTag}`,
           );
         }
+        const typeOf = (ordered: Record<string, unknown>) =>
+          typeof ordered.instanceType === "string"
+            ? ` instanceType=${JSON.stringify(ordered.instanceType)}`
+            : "";
         for (const m of cloudMachines) {
           const error =
             typeof m.deletionError === "string" ? ` error=${JSON.stringify(m.deletionError)}` : "";
           // The ID and the error come from the provider
           deps.stdout(
             printable(
-              `  [cloud]   ${String(m.providerInstanceId ?? "(no ID yet)")} provider=${String(m.providerId)} state=${String(m.state)} model=${String(m.modelId)} worker=${String(m.workerId)}${error}`,
+              `  [cloud]   ${String(m.providerInstanceId ?? "(no ID yet)")} provider=${String(m.providerId)}${typeOf(m)} state=${String(m.state)} model=${String(m.modelId)} worker=${String(m.workerId)}${error}`,
+            ),
+          );
+        }
+        for (const a of failedAttempts) {
+          // The reason can be the provider's own words, or those of an engine on a node
+          deps.stdout(
+            printable(
+              `  [failed]  model=${String(a.modelId)} provider=${String(a.providerId)}${typeOf(a)} ${roughly(Number(a.agoMs))} ago: ${String(a.reason)}`,
             ),
           );
         }
