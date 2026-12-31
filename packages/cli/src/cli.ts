@@ -15,6 +15,7 @@ import {
   saveConfig,
 } from "./config.ts";
 import { type Options, type StorageOptions, readCommandLine } from "./flags.ts";
+import { plain } from "./terminal.ts";
 
 export interface SpawnCommandRequest {
   cmd: string[];
@@ -212,14 +213,6 @@ function buildS3SpawnEnv(
   };
 }
 
-/** Shows each character that a terminal obeys instead of printing by its number, such as `U+001B`. */
-function printable(line: string): string {
-  return line.replace(
-    /[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu,
-    (char) => `U+${char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`,
-  );
-}
-
 /** Rounds a time span down to its largest unit, such as `40s`, `12m`, `3h` or `2d`. */
 function roughly(ms: number): string {
   const units = [
@@ -295,7 +288,7 @@ export async function runNgpuCli(
     const catalog = (method: string, path: string, payload?: object) =>
       callCatalog(deps.fetchImpl, cfg, method, path, payload);
     const note = (text: string | undefined) => {
-      if (text) deps.stderr(text);
+      if (text) deps.stderr(plain`${text}`);
     };
     const emitJson = line.opts.json === true;
 
@@ -353,7 +346,7 @@ export async function runNgpuCli(
               : `${cfg.controlPlaneUrl}${verificationUri}?user_code=${encodeURIComponent(userCode)}`);
 
           deps.stderr(
-            `Approve this CLI session in your browser:\n  URL:  ${displayUrl}\n  Code: ${userCode}`,
+            plain`Approve this CLI session in your browser:\n  URL:  ${displayUrl}\n  Code: ${userCode}`,
           );
 
           if (deps.onDeviceCode) {
@@ -436,7 +429,7 @@ export async function runNgpuCli(
               }),
             );
           } else {
-            deps.stdout(`Authenticated via device flow. Saved config to ${savedPath}`);
+            deps.stdout(plain`Authenticated via device flow. Saved config to ${savedPath}`);
           }
           return 0;
         }
@@ -518,7 +511,7 @@ export async function runNgpuCli(
           );
         } else {
           deps.stdout(
-            `Logged in as ${email} (${nextCfg.controlPlaneUrl}). Saved credentials to ${savedPath}`,
+            plain`Logged in as ${email} (${nextCfg.controlPlaneUrl}). Saved credentials to ${savedPath}`,
           );
         }
         return 0;
@@ -539,7 +532,7 @@ export async function runNgpuCli(
         } else {
           for (const p of providers) {
             deps.stdout(
-              `${String(p.id)}\t${String(p.kind)}\t${String(p.region)}\tcreds=${Boolean(p.hasCredentials)}\t${String(p.name)}`,
+              plain`${p.id}\t${p.kind}\t${p.region}\tcreds=${Boolean(p.hasCredentials)}\t${p.name}`,
             );
           }
         }
@@ -586,7 +579,7 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
-          deps.stdout(`Registered compute provider '${id}' (${kind}).`);
+          deps.stdout(plain`Registered compute provider '${id}' (${kind}).`);
         }
         return 0;
       }
@@ -605,9 +598,7 @@ export async function runNgpuCli(
           deps.stdout("No models registered.");
         } else {
           for (const m of models) {
-            deps.stdout(
-              `${String(m.id)}\t${String(m.engine)}\t${String(m.vramRequiredMb)}MiB\t${String(m.s3Uri)}`,
-            );
+            deps.stdout(plain`${m.id}\t${m.engine}\t${m.vramRequiredMb}MiB\t${m.s3Uri}`);
           }
         }
         return 0;
@@ -690,7 +681,7 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
-          deps.stdout(`Pushed and registered model '${id}' -> ${s3Uri}`);
+          deps.stdout(plain`Pushed and registered model '${id}' -> ${s3Uri}`);
         }
         return 0;
       }
@@ -790,7 +781,7 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
-          deps.stdout(`Updated model '${modelId}'.`);
+          deps.stdout(plain`Updated model '${modelId}'.`);
         }
         return 0;
       }
@@ -805,7 +796,7 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
-          deps.stdout(`Deleted model '${modelId}'.`);
+          deps.stdout(plain`Deleted model '${modelId}'.`);
         }
         return 0;
       }
@@ -828,7 +819,7 @@ export async function runNgpuCli(
         } else {
           for (const a of adapters) {
             deps.stdout(
-              `${String(a.id)}\tbase=${String(a.baseModelId ?? "*")}\tscale=${String(a.defaultScale ?? 1)}\t${String(a.s3Uri)}`,
+              plain`${a.id}\tbase=${a.baseModelId ?? "*"}\tscale=${a.defaultScale ?? 1}\t${a.s3Uri}`,
             );
           }
         }
@@ -881,7 +872,7 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
-          deps.stdout(`Pushed and registered LoRA adapter '${id}' -> ${s3Uri}`);
+          deps.stdout(plain`Pushed and registered LoRA adapter '${id}' -> ${s3Uri}`);
         }
         return 0;
       }
@@ -896,7 +887,7 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
-          deps.stdout(`Deleted LoRA adapter '${adapterId}'.`);
+          deps.stdout(plain`Deleted LoRA adapter '${adapterId}'.`);
         }
         return 0;
       }
@@ -916,7 +907,7 @@ export async function runNgpuCli(
         } else {
           for (const d of deployments) {
             deps.stdout(
-              `${String(d.id)}\tmodel=${String(d.modelId)}\tprovider=${withFallbacks(d.providerId, d.fallbackProviderIds)}\tinstanceType=${withFallbacks(d.instanceType, d.fallbackInstanceTypes)}\treplicas=${String(d.minReplicas)}..${String(d.maxReplicas)}\tmaxConc=${String(d.maxConcurrentPerWorker ?? 4)}\tidle=${String(d.idleTimeoutSec)}s`,
+              plain`${d.id}\tmodel=${d.modelId}\tprovider=${withFallbacks(d.providerId, d.fallbackProviderIds)}\tinstanceType=${withFallbacks(d.instanceType, d.fallbackInstanceTypes)}\treplicas=${d.minReplicas}..${d.maxReplicas}\tmaxConc=${d.maxConcurrentPerWorker ?? 4}\tidle=${d.idleTimeoutSec}s`,
             );
           }
         }
@@ -967,7 +958,7 @@ export async function runNgpuCli(
           deps.stdout(JSON.stringify(body));
         } else {
           deps.stdout(
-            `Created deployment '${id}' (${modelId} -> ${providerId}${fallbackProviderIds.length > 0 ? `, fallbacks: ${fallbackProviderIds.join(", ")}` : ""}).`,
+            plain`Created deployment '${id}' (${modelId} -> ${providerId}${fallbackProviderIds.length > 0 ? `, fallbacks: ${fallbackProviderIds.join(", ")}` : ""}).`,
           );
         }
         return 0;
@@ -986,7 +977,7 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
-          deps.stdout(`Deleted deployment '${deploymentId}'.`);
+          deps.stdout(plain`Deleted deployment '${deploymentId}'.`);
         }
         return 0;
       }
@@ -1014,7 +1005,7 @@ export async function runNgpuCli(
         } else {
           for (const j of jobs) {
             deps.stdout(
-              `${String(j.id)}\t${String(j.kind)}\tstatus=${String(j.status)}\tbase=${String(j.baseModelId ?? j.baseS3Uri)}\tout=${String(j.outputS3Uri)}`,
+              plain`${j.id}\t${j.kind}\tstatus=${j.status}\tbase=${j.baseModelId ?? j.baseS3Uri}\tout=${j.outputS3Uri}`,
             );
           }
         }
@@ -1156,7 +1147,7 @@ export async function runNgpuCli(
             }),
           );
         } else {
-          deps.stdout(`Completed adaptation job '${jobId}' (${kind}) -> ${outputS3Uri}`);
+          deps.stdout(plain`Completed adaptation job '${jobId}' (${kind}) -> ${outputS3Uri}`);
         }
         return 0;
       }
@@ -1199,7 +1190,7 @@ export async function runNgpuCli(
           );
         } else {
           deps.stdout(
-            `Promotion gate ${comparison.passed ? "PASSED (promoted)" : "FAILED (rejected)"}: ${comparison.baselinePassRatePct.toFixed(2)}% -> ${comparison.candidatePassRatePct.toFixed(2)}% (delta ${comparison.passRateDeltaPct >= 0 ? "+" : ""}${comparison.passRateDeltaPct.toFixed(2)}%, ttftDelta ${comparison.ttftDeltaMs}ms)`,
+            plain`Promotion gate ${comparison.passed ? "PASSED (promoted)" : "FAILED (rejected)"}: ${comparison.baselinePassRatePct.toFixed(2)}% -> ${comparison.candidatePassRatePct.toFixed(2)}% (delta ${comparison.passRateDeltaPct >= 0 ? "+" : ""}${comparison.passRateDeltaPct.toFixed(2)}%, ttftDelta ${comparison.ttftDeltaMs}ms)`,
           );
         }
         return comparison.passed ? 0 : 1;
@@ -1226,7 +1217,7 @@ export async function runNgpuCli(
                 ? k.providerId
                 : "default";
             deps.stdout(
-              `${String(k.id)}\t${String(k.prefix)}...\t${status}\tmodels=${allowed}\tprovider=${pinnedProv}\t${String(k.name)}`,
+              plain`${k.id}\t${k.prefix}...\t${status}\tmodels=${allowed}\tprovider=${pinnedProv}\t${k.name}`,
             );
           }
         }
@@ -1251,7 +1242,7 @@ export async function runNgpuCli(
             typeof body.providerId === "string" && body.providerId.length > 0
               ? ` [provider=${body.providerId}]`
               : "";
-          deps.stdout(`Created API key (${String(body.id)})${pinNote}:\n${String(body.rawKey)}`);
+          deps.stdout(plain`Created API key (${body.id})${pinNote}:\n${body.rawKey}`);
         }
         return 0;
       }
@@ -1266,7 +1257,7 @@ export async function runNgpuCli(
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
-          deps.stdout(`Revoked API key '${keyId}'.`);
+          deps.stdout(plain`Revoked API key '${keyId}'.`);
         }
         return 0;
       }
@@ -1342,11 +1333,11 @@ export async function runNgpuCli(
           );
         } else {
           deps.stdout(
-            `Warm workers: ${workers.length} | Standby nodes: ${standbyNodes.length} | Cloud machines: ${cloudMachines.length}`,
+            plain`Warm workers: ${workers.length} | Standby nodes: ${standbyNodes.length} | Cloud machines: ${cloudMachines.length}`,
           );
           for (const w of workers) {
             deps.stdout(
-              `  [worker]  ${String(w.workerId)} model=${String(w.modelId)} inFlight=${String(w.inFlight)} idleMs=${String(w.idleMs)} url=${String(w.inferenceBaseUrl)}`,
+              plain`  [worker]  ${w.workerId} model=${w.modelId} inFlight=${w.inFlight} idleMs=${w.idleMs} url=${w.inferenceBaseUrl}`,
             );
           }
           for (const n of standbyNodes) {
@@ -1363,7 +1354,7 @@ export async function runNgpuCli(
                 ? ` worker=${n.activeWorkerId}`
                 : "";
             deps.stdout(
-              `  [standby] ${String(n.nodeId)} host=${String(n.hostname)} vram=${String(n.vramMb)}MiB busy=${Boolean(n.busy)}${peer}${rdma}${workerTag}`,
+              plain`  [standby] ${n.nodeId} host=${n.hostname} vram=${n.vramMb}MiB busy=${Boolean(n.busy)}${peer}${rdma}${workerTag}`,
             );
           }
           const typeOf = (ordered: Record<string, unknown>) =>
@@ -1375,19 +1366,13 @@ export async function runNgpuCli(
               typeof m.deletionError === "string"
                 ? ` error=${JSON.stringify(m.deletionError)}`
                 : "";
-            // The ID and the error come from the provider
             deps.stdout(
-              printable(
-                `  [cloud]   ${String(m.providerInstanceId ?? "(no ID yet)")} provider=${String(m.providerId)}${typeOf(m)} state=${String(m.state)} model=${String(m.modelId)} worker=${String(m.workerId)}${error}`,
-              ),
+              plain`  [cloud]   ${m.providerInstanceId ?? "(no ID yet)"} provider=${m.providerId}${typeOf(m)} state=${m.state} model=${m.modelId} worker=${m.workerId}${error}`,
             );
           }
           for (const a of failedAttempts) {
-            // The reason can be the provider's own words, or those of an engine on a node
             deps.stdout(
-              printable(
-                `  [failed]  model=${String(a.modelId)} provider=${String(a.providerId)}${typeOf(a)} ${roughly(Number(a.agoMs))} ago: ${String(a.reason)}`,
-              ),
+              plain`  [failed]  model=${a.modelId} provider=${a.providerId}${typeOf(a)} ${roughly(Number(a.agoMs))} ago: ${a.reason}`,
             );
           }
         }
@@ -1494,7 +1479,7 @@ export async function runNgpuCli(
           if (engines.length > 0) {
             parts.push(`Engines: ${engines.join(",")}`);
           }
-          deps.stdout(parts.join(" | "));
+          deps.stdout(plain`${parts.join(" | ")}`);
         }
         return 0;
       }
@@ -1516,14 +1501,14 @@ export async function runNgpuCli(
           );
         } else {
           deps.stdout(
-            `Config: ${path}\nControl Plane: ${cfg.controlPlaneUrl}\nGateway: ${cfg.gatewayUrl}\nAuthenticated: ${Boolean(cfg.token)}`,
+            plain`Config: ${path}\nControl Plane: ${cfg.controlPlaneUrl}\nGateway: ${cfg.gatewayUrl}\nAuthenticated: ${Boolean(cfg.token)}`,
           );
         }
         return 0;
       }
     }
   } catch (err) {
-    deps.stderr(`Error: ${messageOf(err)}`);
+    deps.stderr(plain`Error: ${messageOf(err)}`);
     return 1;
   }
 }
