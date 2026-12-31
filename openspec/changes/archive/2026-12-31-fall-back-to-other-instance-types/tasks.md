@@ -20,5 +20,5 @@
 ## Workflow follow-up
 
 - Tell operators in the notes of the next release that RunPod and EC2 now work in one deployment, and users of the crates about the new error type of `spawn` and the new field of `DeploymentRecord`.
-- Before the release, and only after the maintainer has agreed, start a deployment at RunPod with two names that it doesn't know, which can't rent a machine. Check that the first refusal leads to the second order, and that RunPod's messages are readable in `ngpu fleet`.
+- Before the release, and only after the maintainer has agreed, start a deployment at RunPod with two names that it doesn't know, which can't rent a machine. Check that the first refusal leads to the second order, and that RunPod's messages are readable in `ngpu fleet`. Done on 2026-12-31, both are true; the last risk in `design.md` has the answers.
 - Sync delta specifications to `openspec/specs/` and archive `fall-back-to-other-instance-types` once all task commits are reviewed and verified.

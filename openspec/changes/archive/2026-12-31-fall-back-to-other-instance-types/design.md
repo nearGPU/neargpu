@@ -106,7 +106,7 @@ _Alternative:_ keep `anyhow::Error` and let the Gateway look for the case inside
 - **The replicas of a deployment can run on different GPUs,** while `--max-concurrent` is the same for all of them. → The guide says to choose it for the slowest GPU in the list.
 - **A long list delays the next provider.** RunPod's refusal took half a second. EC2's takes longer, because the AWS library repeats the call up to twice before, with pauses of up to three seconds in all. → The list has at most 32 further types, as many as a deployment can have fallback providers.
 - **Two OpenStack clouds can use one name for different machines.** → Such a pair needs types for each provider, see decision 1. Until then, each cloud needs a deployment of its own.
-- **Two things are known only from the providers' descriptions:** what their messages look like, since RunPod's was lost in the first test, and how they answer a name that they don't know. → The rule in decision 3 doesn't depend on the text. Orders with unknown names show both at RunPod and can't rent a machine, so two of them are sent before the release.
+- **Two things were known only from the providers' descriptions:** what their messages look like, since RunPod's was lost in the first test, and how they answer a name that they don't know. → The rule in decision 3 doesn't depend on the text. Two orders with made-up names at the real RunPod showed both on 2026-12-31: it answers with status `422` and the message `Unknown GPU type: NVIDIA RTX A0001`, each time in less than half a second, and rents nothing. A GPU that was sold out got status `400` on the same day.
 
 ## Migration Plan
 
