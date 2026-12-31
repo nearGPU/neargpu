@@ -9,7 +9,7 @@ use machines::{CloudMachine, FleetMachineSnapshot, MachineState};
 use neargpu_protocol::{
     EngineKind, ProviderKind, ProviderRecord, ResolvedDeploymentTopology, WorkerBootstrapPayload,
 };
-use neargpu_provisioner::{SpawnWorkerRequest, build_provider_from_record};
+use neargpu_provisioner::{SpawnFailure, SpawnWorkerRequest, build_provider_from_record};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -728,6 +728,13 @@ impl ScaleToZeroCoordinator {
                 || (p.kind == ProviderKind::AwsEc2 && p.endpoint_url.is_some())
         });
 
+        // A name that appears twice is ordered once
+        let mut seen_types = HashSet::new();
+        let instance_types: Vec<String> = std::iter::once(topo.deployment.instance_type)
+            .chain(topo.deployment.fallback_instance_types)
+            .filter(|name| seen_types.insert(name.clone()))
+            .collect();
+
         let mut attempt_errors: Vec<String> = Vec::new();
 
         for candidate in ordered_candidates {
@@ -780,7 +787,6 @@ impl ScaleToZeroCoordinator {
                 .and_then(|c| c.s3_secret_access_key.clone())
                 .or_else(|| fb_creds.and_then(|c| c.s3_secret_access_key.clone()));
 
-            let worker_id = format!("wrk-{}", Uuid::new_v4());
             let bootstrap = WorkerBootstrapPayload {
                 deployment_id: topo.deployment.id.clone(),
                 model_id: topo.model.id.clone(),
@@ -796,7 +802,7 @@ impl ScaleToZeroCoordinator {
                 gang: None,
                 gateway_control_url: self.gateway_control_url.clone(),
                 join_token: Uuid::new_v4().to_string(),
-                worker_id: Some(worker_id.clone()),
+                worker_id: None,
                 idle_timeout_sec: Some(idle_override),
                 cluster_token: Some(self.cluster_token.clone()),
             };
@@ -873,20 +879,6 @@ impl ScaleToZeroCoordinator {
                 ));
                 break;
             }
-            {
-                // This start was decided a while ago. Since then, the gateway may have found a machine of
-                // an earlier run, or a worker that another request has started may have joined.
-                let slot = self.slot_for(&topo.model.id);
-                let mut guard = slot.lock().await;
-                let workers = guard.matching_workers(target_provider).len();
-                let starting = guard.target_state_mut(&target_key).provisioning_count;
-                let most = if scale_out { max_replicas } else { 1 };
-                if workers + starting > most {
-                    guard.end_provisioning(&target_key, None);
-                    return Ok(());
-                }
-            }
-
             let provider = match build_provider_from_record(&candidate).await {
                 Ok(p) => p,
                 Err(err) => {
@@ -900,51 +892,79 @@ impl ScaleToZeroCoordinator {
                 }
             };
 
-            let machine = CloudMachine::new(
-                worker_id.clone(),
-                bootstrap.clone(),
-                candidate.clone(),
-                target_key.clone(),
-                max_concurrent,
-                idle_override,
-            );
-            self.machines
-                .insert(worker_id.clone(), Arc::clone(&machine));
-
-            match provider
-                .spawn(&SpawnWorkerRequest {
-                    worker_id,
-                    instance_type: topo.deployment.instance_type.clone(),
-                    vram_required_mb: topo.model.vram_required_mb,
-                    container_image: self.worker_image.clone(),
-                    bootstrap,
-                })
-                .await
-            {
-                Ok(handle) => {
-                    info!(
-                        model_id = %topo.model.id,
-                        provider_id = %candidate.id,
-                        instance_id = %handle.instance_id,
-                        "spawned cloud GPU replica; awaiting worker registration"
-                    );
-                    self.machine_exists(&machine, handle.instance_id);
-                    return Ok(());
+            for instance_type in &instance_types {
+                {
+                    // This start was decided a while ago. Since then, the gateway may have found a machine
+                    // of an earlier run, or a worker that another request has started may have joined.
+                    let slot = self.slot_for(&topo.model.id);
+                    let mut guard = slot.lock().await;
+                    let workers = guard.matching_workers(target_provider).len();
+                    let starting = guard.target_state_mut(&target_key).provisioning_count;
+                    let most = if scale_out { max_replicas } else { 1 };
+                    if workers + starting > most {
+                        guard.end_provisioning(&target_key, None);
+                        return Ok(());
+                    }
                 }
-                Err(err) => {
-                    self.machine_not_created(&machine).await;
-                    warn!(
-                        model_id = %topo.model.id,
-                        provider_id = %candidate.id,
-                        error = %format!("{err:#}"),
-                        "the provider has not created a machine"
-                    );
-                    // Clients get to see this, so it leaves out what the provider says about the account
-                    attempt_errors.push(format!(
-                        "provider '{}' ({:?}) spawn failed: {err}",
-                        candidate.id, candidate.kind
-                    ));
-                    continue;
+
+                // Each order has an ID of its own, because the provider takes the same one for a repeated
+                // order. The token goes with it, so that only the worker of this machine can join.
+                let worker_id = format!("wrk-{}", Uuid::new_v4());
+                let bootstrap = WorkerBootstrapPayload {
+                    worker_id: Some(worker_id.clone()),
+                    join_token: Uuid::new_v4().to_string(),
+                    ..bootstrap.clone()
+                };
+                let machine = CloudMachine::new(
+                    worker_id.clone(),
+                    bootstrap.clone(),
+                    candidate.clone(),
+                    target_key.clone(),
+                    max_concurrent,
+                    idle_override,
+                );
+                self.machines
+                    .insert(worker_id.clone(), Arc::clone(&machine));
+
+                let err = match provider
+                    .spawn(&SpawnWorkerRequest {
+                        worker_id,
+                        instance_type: instance_type.clone(),
+                        vram_required_mb: topo.model.vram_required_mb,
+                        container_image: self.worker_image.clone(),
+                        bootstrap,
+                    })
+                    .await
+                {
+                    Ok(handle) => {
+                        info!(
+                            model_id = %topo.model.id,
+                            provider_id = %candidate.id,
+                            instance_type = %instance_type,
+                            instance_id = %handle.instance_id,
+                            "spawned cloud GPU replica; awaiting worker registration"
+                        );
+                        self.machine_exists(&machine, handle.instance_id);
+                        return Ok(());
+                    }
+                    Err(err) => err,
+                };
+                self.machine_not_created(&machine).await;
+                warn!(
+                    model_id = %topo.model.id,
+                    provider_id = %candidate.id,
+                    instance_type = %instance_type,
+                    error = %format!("{err:#}"),
+                    "the provider has not created a machine"
+                );
+                // Clients get to see this, so it leaves out what the provider says about the account
+                attempt_errors.push(format!(
+                    "provider '{}' ({:?}), '{instance_type}': {err}",
+                    candidate.id, candidate.kind
+                ));
+                // Otherwise the next type would get the same answer, or there may be a machine already
+                if err.failure != SpawnFailure::InstanceTypeRefused {
+                    break;
                 }
             }
         }

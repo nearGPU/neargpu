@@ -259,7 +259,15 @@ Lists (`GET`), creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`
 }
 ```
 
-`instanceType` is the name of a machine or GPU at the provider. `fallbackInstanceTypes` lists up to 32 others in the order in which they are to be tried after it. Without it, the list is empty.
+`instanceType` is the name of a machine or GPU at the provider. `fallbackInstanceTypes` lists up to 32 others in the order in which the Gateway tries them after it. Without it, the list is empty. The answer to each order decides what the Gateway orders next:
+
+| Answer of the provider                                                           | Next order                                                                     |
+| :------------------------------------------------------------------------------- | :----------------------------------------------------------------------------- |
+| `401`, `402` or `429`                                                            | `instanceType` at the next provider, because all types would get this answer   |
+| Any other status from `400` to `499`, or `InsufficientInstanceCapacity` from EC2 | The next type at the same provider, or after the last one at the next provider |
+| None in time, one that the Gateway can't read, or any other status               | `instanceType` at the next provider, because there may already be a machine    |
+
+So one list can name the types of two clouds, such as `"NVIDIA RTX A5000"` for RunPod and `"g6.xlarge"` for EC2: each cloud refuses the names that it doesn't know. Every start begins with `instanceType` again.
 
 **Response (`201 Created` on `POST`):** `{"id": "dep-qwen-coder"}` (`DELETE /api/v1/deployments/:id` returns `{"id": "<id>", "deleted": true}` or `404`).
 
@@ -374,6 +382,8 @@ OpenAI Chat Completions endpoint supporting both JSON (`"stream": false`) and Se
 - **Concurrent requests during cold start:** Coalesced onto a single `Notify` wake barrier so only one GPU instance is spawned per cold burst.
 
 **Errors in a stream:** A streamed request can fail after its `200 OK`, because the engine does not start, refuses the request, or stops in the middle of the reply. The stream then ends with `data: {"error": {"message": "...", "type": "neargpu_gateway_error"}}` and without `data: [DONE]`.
+
+**When no provider starts a worker:** The error message names each provider and instance type that the Gateway has tried, with the status of the answer, such as `400 Bad Request`, or with EC2's error code. Without streaming, the reply has the status `503`.
 
 ```bash
 curl -N http://127.0.0.1:8080/v1/chat/completions \

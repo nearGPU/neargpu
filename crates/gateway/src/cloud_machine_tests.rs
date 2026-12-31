@@ -10,21 +10,24 @@ use crate::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Request},
+    extract::{Form, Path, Request},
     http::StatusCode,
     middleware::{Next, from_fn},
     routing::{delete, get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use neargpu_protocol::{
     NodeRegistrationRequest, NodeToGatewayFrame, ProviderKind, ProviderRecord,
     WorkerBootstrapPayload,
 };
+use neargpu_provisioner::aws_ec2::decode_bootstrap_from_user_data_bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     future::pending,
     io,
+    net::SocketAddr,
     sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
@@ -42,14 +45,17 @@ const NOT_YET: u16 = 1013;
 /// What the provider and the Control Plane have got to see, and how they are to answer.
 #[derive(Default)]
 struct Outside {
-    /// What each machine was started with. The provider calls the first one `pod-1`.
+    /// What each machine was started with, or would have been if the provider had not refused the order.
+    /// The machine of the first order is called `pod-1`.
     machines: Vec<WorkerBootstrapPayload>,
+    /// The provider and the instance type of each order, such as `cloud: gpu`
+    orders: Vec<String>,
     /// The container image that each machine was started from
     images: Vec<String>,
     /// The provider creates machines, but doesn't answer as long as this is set
     provider_is_slow: bool,
-    /// The provider answers create calls with an error
-    provider_refuses: bool,
+    /// The orders that a provider doesn't accept, such as `cloud: gpu`, and the status of its answer
+    refusals: BTreeMap<&'static str, u16>,
     /// Each time that the provider was asked to delete a machine: which one, and whether the Control
     /// Plane still had its lease
     deletions: Vec<(String, bool)>,
@@ -71,6 +77,23 @@ struct Outside {
     deployment_waits_for: Option<oneshot::Receiver<()>>,
     /// How many machines a model can have side by side, at least one
     replicas: u32,
+    /// The instance types of the deployment in their order. Without any here, there is only `gpu`.
+    instance_types: Vec<&'static str>,
+    /// What kind of provider the deployment has besides `cloud`, if any. It is called `other`.
+    fallback: Option<ProviderKind>,
+}
+
+/// A provider whose API is at this address.
+fn provider_at(address: SocketAddr, id: &str, kind: ProviderKind) -> ProviderRecord {
+    ProviderRecord {
+        id: id.to_string(),
+        name: id.to_string(),
+        kind,
+        endpoint_url: Some(format!("http://{address}")),
+        region: "us-east-1".to_string(),
+        credentials: None,
+        s3_endpoint_url: None,
+    }
 }
 
 /// A lease that an earlier run of the Gateway has left behind.
@@ -184,19 +207,25 @@ impl Cloud {
 
     async fn start_with(outside: Outside, timing: MachineTiming) -> Self {
         let replicas = outside.replicas.max(1);
+        let types = outside.instance_types.iter().map(|name| name.to_string());
+        let mut types: Vec<String> = types.collect();
+        let fallback = outside.fallback.clone();
         let outside = Arc::new(Mutex::new(outside));
-        let address = serve(provider(&outside)).await;
-        let record = ProviderRecord {
-            id: "cloud".to_string(),
-            name: "Cloud".to_string(),
-            kind: ProviderKind::Runpod,
-            endpoint_url: Some(format!("http://{address}")),
-            region: "global".to_string(),
-            credentials: None,
-            s3_endpoint_url: None,
-        };
+        let address = serve(runpod("cloud", &outside)).await;
+        let record = provider_at(address, "cloud", ProviderKind::Runpod);
         let mut topology = deployment_on(record.clone());
         topology.deployment.max_replicas = replicas;
+        if !types.is_empty() {
+            topology.deployment.instance_type = types.remove(0);
+            topology.deployment.fallback_instance_types = types;
+        }
+        if let Some(kind) = fallback {
+            let api = match kind {
+                ProviderKind::AwsEc2 => ec2("other", &outside),
+                _ => runpod("other", &outside),
+            };
+            topology.fallback_providers = vec![provider_at(serve(api).await, "other", kind)];
+        }
         let control_plane = control_plane_with(topology).merge(lease_routes(&outside, record));
         let asked = Arc::clone(&outside);
         let control_plane = control_plane.layer(from_fn(move |request: Request, next: Next| {
@@ -231,7 +260,11 @@ impl Cloud {
         }
     }
 
-    /// Waits until the provider has created `pod-<number>`, and returns what it was started with.
+    fn orders(&self) -> Vec<String> {
+        self.outside.lock().unwrap().orders.clone()
+    }
+
+    /// Waits until `pod-<number>` was ordered, and returns what it is to start with.
     async fn machine(&self, number: usize) -> WorkerBootstrapPayload {
         let what = format!("pod-{number}");
         self.find(&what, |outside| outside.machines.get(number - 1).cloned())
@@ -391,29 +424,72 @@ impl Cloud {
     }
 }
 
-fn provider(outside: &Arc<Mutex<Outside>>) -> Router {
+/// Notes an order and decides about it. Returns the ID of the new machine, or the status with which the
+/// provider refuses the order.
+async fn take_order(
+    outside: &Mutex<Outside>,
+    provider: &str,
+    instance_type: &str,
+    bootstrap: WorkerBootstrapPayload,
+) -> Result<String, StatusCode> {
+    let order = format!("{provider}: {instance_type}");
+    let id = {
+        let mut outside = outside.lock().unwrap();
+        outside.orders.push(order.clone());
+        outside.machines.push(bootstrap);
+        format!("pod-{}", outside.machines.len())
+    };
+    while outside.lock().unwrap().provider_is_slow {
+        sleep(Duration::from_millis(10)).await;
+    }
+    match outside.lock().unwrap().refusals.get(order.as_str()) {
+        Some(status) => Err(StatusCode::from_u16(*status).unwrap()),
+        None => Ok(id),
+    }
+}
+
+/// Plays EC2 as far as a start needs it.
+fn ec2(name: &'static str, outside: &Arc<Mutex<Outside>>) -> Router {
+    let outside = Arc::clone(outside);
+    let create = async move |Form(call): Form<HashMap<String, String>>| {
+        let script = BASE64.decode(&call["UserData"]).unwrap();
+        let bootstrap = decode_bootstrap_from_user_data_bytes(&script).unwrap();
+        match take_order(&outside, name, &call["InstanceType"], bootstrap).await {
+            Ok(id) => {
+                let instance = format!("<item><instanceId>{id}</instanceId></item>");
+                let answer = format!("<instancesSet>{instance}</instancesSet>");
+                let answer = format!("<RunInstancesResponse>{answer}</RunInstancesResponse>");
+                (StatusCode::OK, answer)
+            }
+            Err(status) => {
+                let error = "<Code>InvalidParameterValue</Code><Message>no such type</Message>";
+                let answer = format!("<Errors><Error>{error}</Error></Errors>");
+                (status, format!("<Response>{answer}</Response>"))
+            }
+        }
+    };
+    Router::new().route("/", post(create))
+}
+
+/// Plays RunPod.
+fn runpod(name: &'static str, outside: &Arc<Mutex<Outside>>) -> Router {
     let (created, deleted) = (Arc::clone(outside), Arc::clone(outside));
     Router::new()
         .route(
             "/pods",
             post(async move |Json(pod): Json<Value>| {
+                let image = pod["image"].as_str().unwrap().to_string();
+                created.lock().unwrap().images.push(image);
                 let bootstrap = pod["env"]["WORKER_BOOTSTRAP_JSON"].as_str().unwrap();
-                let id = {
-                    let mut outside = created.lock().unwrap();
-                    outside.images.push(pod["image"].as_str().unwrap().into());
-                    outside
-                        .machines
-                        .push(serde_json::from_str(bootstrap).unwrap());
-                    format!("pod-{}", outside.machines.len())
-                };
-                while created.lock().unwrap().provider_is_slow {
-                    sleep(Duration::from_millis(10)).await;
+                let bootstrap = serde_json::from_str(bootstrap).unwrap();
+                let gpu = pod["gpu"]["id"].as_str().unwrap();
+                match take_order(&created, name, gpu, bootstrap).await {
+                    Ok(id) => (StatusCode::CREATED, Json(json!({ "id": id }))),
+                    Err(status) => {
+                        let reason = json!({ "detail": "no capacity for account-1" });
+                        (status, Json(reason))
+                    }
                 }
-                if created.lock().unwrap().provider_refuses {
-                    let reason = json!({ "detail": "no capacity for account-1" });
-                    return (StatusCode::BAD_REQUEST, Json(reason));
-                }
-                (StatusCode::CREATED, Json(json!({ "id": id })))
             }),
         )
         .route(
@@ -558,7 +634,7 @@ async fn a_worker_on_a_machine_without_an_id_gets_no_more_requests() {
     assert_eq!(finished(reply).await.0, 200);
 
     cloud.set(|outside| {
-        outside.provider_refuses = true;
+        outside.refusals = [("cloud: gpu", 400)].into();
         outside.provider_is_slow = false;
     });
     let deadline = Instant::now() + PATIENCE;
@@ -837,24 +913,143 @@ async fn a_machine_that_is_found_counts_as_a_replica_before_another_one_is_rente
 }
 
 #[tokio::test]
-async fn a_client_learns_with_which_status_a_provider_has_refused_to_create_a_machine() {
+async fn a_sold_out_instance_type_leads_to_the_next_one() {
+    let outside = Outside {
+        instance_types: vec!["gpu-a", "gpu-b"],
+        refusals: [("cloud: gpu-a", 400)].into(),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let reply = cloud.gateway.ask(false);
+    let refused = cloud.machine(1).await;
+    let machine = cloud.machine(2).await;
+    assert_ne!(refused.worker_id, machine.worker_id);
+    assert_ne!(refused.join_token, machine.join_token);
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    assert_eq!(cloud.orders(), ["cloud: gpu-a", "cloud: gpu-b"]);
+
+    // Perhaps the first one is free again
+    cloud.set(|outside| outside.refusals.clear());
+    cloud.let_idle("model-1").await;
+    cloud.lease_gone(&machine).await;
+    let _reply = cloud.gateway.ask(false);
+    cloud.machine(3).await;
+    assert_eq!(cloud.orders()[2], "cloud: gpu-a");
+}
+
+#[tokio::test]
+async fn a_client_learns_with_which_status_a_provider_has_refused_each_instance_type() {
     let log = Log::of_this_test();
     let outside = Outside {
-        provider_refuses: true,
+        instance_types: vec!["gpu-a", "gpu-b", "gpu-a"],
+        refusals: [("cloud: gpu-a", 400), ("cloud: gpu-b", 409)].into(),
         ..Outside::default()
     };
     let cloud = Cloud::start_with(outside, quick()).await;
     let (status, body) = finished(cloud.gateway.ask(false)).await;
     assert_eq!(status, 503, "{body}");
-    assert!(body.contains("400 Bad Request"), "{body}");
+    // The first type is in the list twice, but one order is enough
+    assert_eq!(cloud.orders(), ["cloud: gpu-a", "cloud: gpu-b"]);
+    let log = log.text();
+    for (name, status) in [("gpu-a", "400 Bad Request"), ("gpu-b", "409 Conflict")] {
+        let answer = format!("'{name}': {status}");
+        assert_eq!(body.matches(&answer).count(), 1, "{body}");
+        let explained = |line: &str| {
+            line.contains(&format!("instance_type={name}"))
+                && line.contains(&format!("{status}: no capacity for account-1"))
+        };
+        assert!(log.lines().any(explained), "{log}");
+    }
     // The provider's own words and its address are only for the operator
     assert!(!body.contains("account-1"), "{body}");
     assert!(!body.contains("http://"), "{body}");
-    let log = log.text();
-    assert!(
-        log.contains("400 Bad Request: no capacity for account-1"),
-        "{log}"
-    );
+}
+
+#[tokio::test]
+async fn only_a_refused_type_leads_to_another_one_at_the_same_provider() {
+    // The credit is used up, or nobody knows whether there is a machine. Then the driver has asked
+    // again twice.
+    for (status, calls) in [(402, 1), (502, 3)] {
+        let outside = Outside {
+            instance_types: vec!["gpu-a", "gpu-b"],
+            fallback: Some(ProviderKind::Runpod),
+            refusals: [("cloud: gpu-a", status)].into(),
+            ..Outside::default()
+        };
+        let cloud = Cloud::start_with(outside, quick()).await;
+        let reply = cloud.gateway.ask(false);
+        let machine = cloud.machine(calls + 1).await;
+        let mut worker = cloud.join(&machine).await;
+        worker.answer_request().await;
+        assert_eq!(finished(reply).await.0, 200, "{status}");
+        let mut expected = vec!["cloud: gpu-a"; calls];
+        expected.push("other: gpu-a");
+        assert_eq!(cloud.orders(), expected, "{status}");
+    }
+}
+
+#[tokio::test]
+async fn one_list_can_name_the_types_of_two_clouds() {
+    let outside = Outside {
+        instance_types: vec!["NVIDIA RTX A5000", "g6.xlarge"],
+        fallback: Some(ProviderKind::AwsEc2),
+        // The first one is sold out, and the other two belong to the other cloud
+        refusals: [
+            ("cloud: NVIDIA RTX A5000", 400),
+            ("cloud: g6.xlarge", 400),
+            ("other: NVIDIA RTX A5000", 400),
+        ]
+        .into(),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(4).await;
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    let expected = [
+        "cloud: NVIDIA RTX A5000",
+        "cloud: g6.xlarge",
+        "other: NVIDIA RTX A5000",
+        "other: g6.xlarge",
+    ];
+    assert_eq!(cloud.orders(), expected);
+}
+
+#[tokio::test]
+async fn no_further_type_is_ordered_once_another_worker_has_joined() {
+    let outside = Outside {
+        instance_types: vec!["gpu-a", "gpu-b"],
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    // Whoever names the provider gets a machine of their own
+    let coordinator = Arc::clone(&cloud.gateway.coordinator);
+    let named = tokio::spawn(async move {
+        let worker = coordinator.acquire_worker_for_target("model-1", Some("cloud"), 0);
+        worker.await.map(drop)
+    });
+    let machine = cloud.machine(1).await;
+    cloud.lease(&machine, "").await;
+    cloud.set(|outside| {
+        outside.provider_is_slow = true;
+        outside.refusals = [("cloud: gpu-a", 400)].into();
+    });
+    let reply = cloud.gateway.ask(false);
+    cloud.machine(2).await;
+
+    // The first machine can answer both requests, and only then the second order is refused
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    named.await.unwrap().unwrap();
+    cloud.set(|outside| outside.provider_is_slow = false);
+    cloud.shown("ready").await;
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(cloud.orders(), ["cloud: gpu-a", "cloud: gpu-a"]);
 }
 
 #[tokio::test]
@@ -864,15 +1059,7 @@ async fn a_client_does_not_learn_what_a_provider_says_about_the_account() {
         arn:aws:iam::123456789012:user/gateway is not authorized to perform: ec2:RunInstances\
         </Message></Error></Errors><RequestID>request-1</RequestID></Response>";
     let ec2 = serve(Router::new().fallback(async move || (StatusCode::FORBIDDEN, answer))).await;
-    let record = ProviderRecord {
-        id: "cloud".to_string(),
-        name: "Cloud".to_string(),
-        kind: ProviderKind::AwsEc2,
-        endpoint_url: Some(format!("http://{ec2}")),
-        region: "us-east-1".to_string(),
-        credentials: None,
-        s3_endpoint_url: None,
-    };
+    let record = provider_at(ec2, "cloud", ProviderKind::AwsEc2);
     let outside = Arc::default();
     let control_plane = control_plane_with(deployment_on(record.clone()));
     let control_plane = control_plane.merge(lease_routes(&outside, record));
@@ -1061,14 +1248,14 @@ async fn an_older_error_does_not_fail_a_request_that_has_waited_for_a_lost_worke
     let cloud = Cloud::start_with(outside, timing).await;
     let (_machine, worker) = cloud.warm_worker("model-1").await;
     // The Gateway wants a second machine because the first one has all the requests that it can take
-    cloud.set(|outside| outside.provider_refuses = true);
+    cloud.set(|outside| outside.refusals = [("cloud: gpu", 400)].into());
     let record = cloud.warm("model-1").await;
     record.in_flight.store(4, Ordering::SeqCst);
     cloud.warm("model-1").await;
     record.in_flight.store(0, Ordering::SeqCst);
     cloud.machine(2).await;
     cloud.shown("ready").await;
-    cloud.set(|outside| outside.provider_refuses = false);
+    cloud.set(|outside| outside.refusals.clear());
 
     drop(worker);
     cloud.shown("reconnecting").await;
