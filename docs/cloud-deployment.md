@@ -107,15 +107,25 @@ Run with `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `INTERNAL_CONT
 
 ## 4. Build & Push the CUDA GPU Worker Image
 
-Build the worker image (`neargpu-node-agent` + pinned CUDA `llama-server` `ARG LLAMA_CPP_TAG=b13597`, zero inbound ports, `WORKER_USE_TUNNEL=1`) for `linux/amd64` GPU hosts and push it to a container registry reachable by your GPU providers:
+Build the worker image (`neargpu-node-agent` on `llama.cpp`'s CUDA server image, zero inbound ports, `WORKER_USE_TUNNEL=1`) for `linux/amd64` GPU hosts and push it to a container registry reachable by your GPU providers. It has to be public, because the Gateway can't pass a registry login to them:
 
 ```bash
 docker buildx build --platform linux/amd64 \
-  --build-arg LLAMA_CPP_TAG=b13597 \
   -f infra/containers/worker-cuda.Dockerfile \
   -t ghcr.io/<org>/neargpu-worker-cuda:latest \
   --push .
 ```
+
+The Dockerfile names its base images by digest, so the same commit always gives you the same `llama.cpp` and CUDA versions. To build on another `llama.cpp`, add its two images in full. `docker buildx imagetools inspect <image>` shows the digest:
+
+```bash
+  --build-arg LLAMA_SERVER_IMAGE=ghcr.io/ggml-org/llama.cpp:server-cuda-<build>@sha256:<digest> \
+  --build-arg LLAMA_TOOLS_IMAGE=ghcr.io/ggml-org/llama.cpp:full-cuda-<build>@sha256:<digest> \
+```
+
+They replace the argument `LLAMA_CPP_TAG`, which no longer has an effect.
+
+The image contains NVIDIA's CUDA software. Whoever uses the image or passes it on accepts the [NVIDIA Deep Learning Container License](https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license) for that part. nearGPU's own part is under the Apache License 2.0, `llama.cpp` is under the MIT License, and Ubuntu's packages have their own licenses.
 
 Build and push it again whenever you update the Gateway. An older worker still runs, but it does not come back after a broken connection, and it does not report an engine that has crashed.
 
