@@ -1,17 +1,20 @@
 name: Release
-run-name: Release v${{ inputs.version }}${{ inputs.dry_run && ' (dry run)' || '' }}
+run-name: Release v${{ inputs.version }}${{ inputs.dry_run && (inputs.trial_image && ' (trial image)' || ' (dry run)') || '' }}
 
-# Publishes one version: the crates on crates.io, the command line packages on npm, and
-# the macOS programs in a GitHub release. docs/releasing.md says how to prepare a
-# version, what to set up once, and what is left to do by hand.
+# Publishes one version: the crates on crates.io, the command line packages on npm, the
+# worker image in GitHub's registry, and the macOS programs in a GitHub release.
+# docs/releasing.md says how to prepare a version, what to set up once, and what is left to
+# do by hand.
 #
-#               ┌─ check ───┐               ┌─ publish-crates ─┐
-#   version ────┼─ crates ──┼── approval ───┼─ publish-npm ────┼─── github-release
-#               ├─ npm ─────┤               └─ attest ─────────┘
-#               └─ archive ─┘
+#               ┌─ check ────────┐               ┌─ publish-crates ─┐
+#               ├─ crates ───────┤               ├─ publish-npm ────┤
+#   version ────┼─ npm ──────────┼── approval ───┼─ publish-image ──┼─── github-release
+#               ├─ archive ──────┤               └─ attest ─────────┘
+#               └─ worker-image ─┘
 #
-# A dry run, which is the default, ends before the approval. No job has a stored token:
-# crates.io and npm trust this file in this repository, in the environment `release`.
+# A dry run, which is the default, ends before the approval. With `trial_image` it waits for
+# the approval as well, and then publishes the worker image alone. No job has a stored
+# token: crates.io and npm trust this file in this repository, in the environment `release`.
 # The jobs that publish run nothing from the dependencies, and no job uses a cache.
 on:
   workflow_dispatch:
@@ -21,9 +24,13 @@ on:
         type: string
         required: true
       dry_run:
-        description: Build and test everything, but publish nothing
+        description: Build and test everything, but release nothing
         type: boolean
         default: true
+      trial_image:
+        description: In a dry run, publish the worker image under the name of its commit
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -85,16 +92,30 @@ jobs:
             echo "::error::docs/releases/v$VERSION.md is missing"
             exit 1
           fi
-      - name: Refuse another branch, and a version that has a tag
-        if: ${{ !inputs.dry_run }}
+      - name: Refuse to publish from another branch
+        if: ${{ !inputs.dry_run || inputs.trial_image }}
         run: |
           if [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "::error::A release starts from main, not from $GITHUB_REF_NAME"
+            echo "::error::Only main can publish, not $GITHUB_REF_NAME"
             exit 1
           fi
+      - name: Refuse a version that has a tag or an image
+        # A run that stopped halfway can have published the image. The crates of this run
+        # would belong to another commit.
+        if: ${{ !inputs.dry_run }}
+        run: |
           tag=$(git ls-remote --tags origin "refs/tags/v$VERSION")
           if [ -n "$tag" ]; then
             echo "::error::The tag v$VERSION exists already"
+            exit 1
+          fi
+          image=ghcr.io/neargpu/worker-cuda:$VERSION
+          if answer=$(skopeo inspect --no-creds --no-tags --retry-times 3 "docker://$image" 2>&1); then
+            echo "::error::$image is published already. Re-run the failed jobs of its run, or release the next version"
+            exit 1
+          elif ! grep -Eiq 'manifest unknown|name unknown|denied|forbidden|unauthorized|authentication required' <<< "$answer"; then
+            echo "$answer"
+            echo "::error::The registry doesn't say whether $image exists"
             exit 1
           fi
 
@@ -239,12 +260,93 @@ jobs:
           path: ${{ runner.temp }}/archive/${{ env.ARCHIVE }}
           if-no-files-found: error
 
-  # The three jobs below wait for the approval at the same time, so one approval starts
+  worker-image:
+    name: Build the worker image
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read # the checkout
+    outputs:
+      tag: ${{ steps.build.outputs.tag }}
+      digest: ${{ steps.save.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Make room
+        # The build takes about 17 GB, most of it for the base images. GitHub promises 14 GB,
+        # so the tools for Android, .NET, Haskell and Swift have to go.
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /usr/share/swift
+          df -h /
+      - name: Let Docker store images as a registry does
+        # Its older store keeps only their unpacked files. Then the digest changes on the way
+        # to the registry, and nobody can tell whether the published image is the tested one.
+        run: |
+          echo '{ "features": { "containerd-snapshotter": true } }' | sudo tee /etc/docker/daemon.json
+          sudo systemctl restart docker
+      - name: Build the image
+        id: build
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          tag=$VERSION
+          if [ "$DRY_RUN" = true ]; then tag="trial-${GITHUB_SHA::12}"; fi
+          docker buildx build --platform linux/amd64 --provenance=false \
+            --file infra/containers/worker-cuda.Dockerfile \
+            --build-arg VERSION="$tag" \
+            --build-arg REVISION="$GITHUB_SHA" \
+            --build-arg CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --tag worker-cuda .
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Compare its CUDA version with the one that RunPod is asked for
+        run: |
+          image=$(docker image inspect worker-cuda | jq -r '.[0].Config.Env[]
+            | capture("^NVIDIA_REQUIRE_CUDA=cuda>=(?<version>[0-9.]+)").version')
+          driver=$(sed -n 's/^const DEFAULT_MIN_CUDA_VERSION: &str = "\(.*\)";$/\1/p' \
+            crates/provisioner/src/runpod.rs)
+          if [ -z "$image" ] || [ "$image" != "$driver" ]; then
+            echo "::error::The image needs CUDA '$image', but crates/provisioner/src/runpod.rs asks for '$driver'"
+            exit 1
+          fi
+      - name: Start its programs
+        # Without a GPU this only shows that each one finds its libraries.
+        timeout-minutes: 5
+        run: |
+          { docker run --rm worker-cuda 2>&1 || true; } | grep 'missing WORKER_BOOTSTRAP_JSON'
+          for program in llama-server llama-imatrix llama-finetune; do
+            docker run --rm --entrypoint "/app/$program" worker-cuda --version
+          done
+          # This one knows no --version, and fails even after it has shown its help
+          { docker run --rm --entrypoint /app/llama-quantize worker-cuda --help 2>&1 || true; } |
+            grep 'usage: /app/llama-quantize'
+      - name: Save it in a file
+        id: save
+        run: |
+          docker image save --output "$RUNNER_TEMP/worker-cuda.tar" worker-cuda
+          tested=$(docker image inspect --format '{{.Id}}' worker-cuda)
+          saved=$(skopeo inspect --format '{{.Digest}}' "oci-archive:$RUNNER_TEMP/worker-cuda.tar")
+          if [ "$saved" != "$tested" ]; then
+            echo "::error::The file holds $saved, but $tested was tested"
+            exit 1
+          fi
+          echo "digest=$saved" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: worker-image
+          path: ${{ runner.temp }}/worker-cuda.tar
+          if-no-files-found: error
+          compression-level: 0 # its layers are packed already
+          # Only a run that publishes needs it again, and GitHub lets that wait for 30 days
+          retention-days: ${{ inputs.dry_run && !inputs.trial_image && 1 || 30 }}
+
+  # The four jobs below wait for the approval at the same time, so one approval starts
   # them all. If one fails, "Re-run failed jobs" repeats that one alone.
 
   publish-crates:
     name: Publish to crates.io
-    needs: [check, crates, npm, archive]
+    needs: [check, crates, npm, archive, worker-image]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -293,7 +395,7 @@ jobs:
 
   publish-npm:
     name: Stage on npm
-    needs: [check, crates, npm, archive]
+    needs: [check, crates, npm, archive, worker-image]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -317,9 +419,66 @@ jobs:
           PACKAGE: ${{ matrix.package }}
         run: npm stage publish "./$PACKAGE-$VERSION.tgz"
 
+  publish-image:
+    name: Publish the worker image
+    needs: [check, crates, npm, archive, worker-image]
+    if: ${{ !inputs.dry_run || inputs.trial_image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      packages: write # pushes the image
+      attestations: write # stores the attestation
+      id-token: write # signs it
+    env:
+      IMAGE: ghcr.io/neargpu/worker-cuda
+      TAG: ${{ needs.worker-image.outputs.tag }}
+      DIGEST: ${{ needs.worker-image.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: worker-image
+          path: ${{ runner.temp }}/image
+      - name: Push it, unless the tag is taken
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          if there=$(skopeo inspect --no-tags --retry-times 3 --format '{{.Digest}}' "docker://$IMAGE:$TAG" 2> "$RUNNER_TEMP/answer"); then
+            if [ "$there" != "$DIGEST" ]; then
+              echo "::error::$IMAGE:$TAG exists already and is another image: $there"
+              exit 1
+            fi
+            echo "$IMAGE:$TAG is there already"
+          # What can't be read can't be overwritten either, so a refusal means a new package
+          elif grep -Eiq 'manifest unknown|name unknown|denied|forbidden|unauthorized|authentication required' "$RUNNER_TEMP/answer"; then
+            skopeo copy --preserve-digests --retry-times 3 \
+              "oci-archive:$RUNNER_TEMP/image/worker-cuda.tar" "docker://$IMAGE:$TAG"
+          else
+            cat "$RUNNER_TEMP/answer"
+            exit 1
+          fi
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+      - name: Load it as anyone would, without a login
+        run: |
+          if ! skopeo inspect --no-creds --no-tags --retry-times 3 "docker://$IMAGE@$DIGEST" > /dev/null; then
+            echo "::error::The image is published, but it can't be loaded without a login. Make the package public under https://github.com/orgs/nearGPU/packages/container/worker-cuda/settings, then re-run this job"
+            exit 1
+          fi
+          {
+            echo "## The worker image \`$TAG\`"
+            echo
+            echo "\`\`\`"
+            echo "WORKER_CONTAINER_IMAGE=$IMAGE:$TAG"
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   attest:
     name: Attest the macOS archive
-    needs: [check, crates, npm, archive]
+    needs: [check, crates, npm, archive, worker-image]
     if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -339,7 +498,7 @@ jobs:
     name: Create the tag and the GitHub release
     # Not in the environment: a rule that allows a tag only on a released commit refuses it
     # while a deployment to `release` is still running.
-    needs: [publish-crates, publish-npm, attest]
+    needs: [publish-crates, publish-npm, publish-image, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

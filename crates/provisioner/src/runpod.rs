@@ -9,7 +9,8 @@ use serde_json::json;
 use std::time::Duration;
 use tracing::warn;
 
-/// The CUDA version that the worker image needs.
+/// The CUDA version that the worker image needs. The release workflow reads this line, and
+/// stops if the image asks for another one.
 const DEFAULT_MIN_CUDA_VERSION: &str = "12.8";
 
 /// Dedicated RunPod GPU Pod REST v2 Provider (`https://api.runpod.io/v2`).

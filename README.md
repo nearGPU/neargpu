@@ -20,7 +20,7 @@
 | [**Coding Harness Integration**](./docs/harnesses.md)                    | Step-by-step setup for **OpenCode**, **Pi**, **`fx`**, and `/v1/messages` clients, explicit provider targeting (`model@provider`, `x-ngpu-provider`, key pinning), and context/streaming tuning.                                                            |
 | [**Agentic & SWE-bench Evaluation**](./docs/benchmarks.md)               | Evaluating models, engines, quantizations, and harnesses offline (`local-polyglot`), under multi-stream concurrency (`session-replay` `1,2,4` streams), or on **SWE-bench** (`--docker-eval`, cached-token/`tok/s` scorecards, `--baseline`).               |
 | [**API & Environment Reference**](./docs/api-reference.md)               | Full HTTP reference for Control Plane (`/api/v1/*`, `/internal/*`), Rust Gateway (`/v1/*`, `/internal/*`), `ngpu` CLI subcommands, and all environment variables.                                                                                           |
-| [**Releasing**](./docs/releasing.md)                                     | Publishing the Rust crates to crates.io, `@neargpu/cli` to npm, and the prebuilt Apple Silicon archive to `neargpu/tap/ngpu`.                                                                                                                               |
+| [**Releasing**](./docs/releasing.md)                                     | Publishing the Rust crates to crates.io, `@neargpu/cli` to npm, the worker image to GitHub's registry, and the prebuilt Apple Silicon archive to `neargpu/tap/ngpu`.                                                                                        |
 
 ---
 
