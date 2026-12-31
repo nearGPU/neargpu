@@ -24,7 +24,9 @@ ngpu deployments list
 ngpu fleet
 ```
 
-The config file lives at `~/.config/neargpu/config.json` and is written with mode `0600`.
+The config file lives at `~/.config/neargpu/config.json` and is written with mode `0600`. It holds the addresses of the Control Plane and the Gateway, your login and the cluster token. `ngpu` sends the login only to that Control Plane, and the token only to that Gateway. If you work with several installations, keep one file for each, with `--config <path>` or `NGPU_CONFIG_PATH`.
+
+A login ends after seven days without use. `ngpu` then asks you to run `ngpu login` again.
 
 ## Commands
 

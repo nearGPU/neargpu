@@ -480,7 +480,11 @@ The next start of the model replaces them. The Gateway keeps them in memory, so 
 
 ### Operator CLI (`ngpu` / `bun run ngpu`) Subcommands & Catalog Flags
 
-- **`ngpu login`**: Authenticates via Better Auth email/password (`--email`, `--password`, optional `--name`, `--sign-up`) or browser device authorization (`--device`), saving credentials to `~/.config/neargpu/config.json` (`0600` permissions; override with `--config` or `NGPU_CONFIG_PATH`).
+Every command that reads or changes the catalog needs a login, the lists and `ngpu usage` included. `ngpu login` stores one. It ends after seven days without use, and `ngpu` then asks you to log in again.
+
+The configuration file holds the addresses of the Control Plane and the Gateway, the login and the cluster token. `ngpu` sends the stored login only to the Control Plane in the file, and the stored cluster token only to the Gateway in the file. Scheme, host and port have to be the same, so `localhost` doesn't stand for `127.0.0.1`. With another address, for example from `--control-plane-url`, it leaves the stored secret out and says where that one belongs. A login from `--token` or `NGPU_TOKEN`, and a cluster token from `--cluster-token` or `NGPU_CLUSTER_TOKEN`, go to the address in use. If you work with several installations, keep one file for each, with `--config` or `NGPU_CONFIG_PATH`.
+
+- **`ngpu login`**: Authenticates via Better Auth email/password (`--email`, `--password`, optional `--name`, `--sign-up`) or browser device authorization (`--device`), saving credentials to `~/.config/neargpu/config.json` (`0600` permissions; override with `--config` or `NGPU_CONFIG_PATH`). With another Gateway address, it removes the stored cluster token, unless you pass the new one with `--cluster-token`.
 - **`ngpu providers list | add`**: Lists registered compute providers or adds a provider (`--id`, `--name`, `--kind <aws-ec2|akash|openstack|prime-intellect|runpod|remote-node>`, optional `--endpoint-url`, `--region`, `--api-key`, `--aws-access-key-id`, `--aws-secret-access-key`, `--aws-session-token`, `--s3-endpoint-url`, `--s3-region`, `--s3-access-key-id`, `--s3-secret-access-key`).
 - **`ngpu models list | push`**: Lists catalog models or uploads/registers a model, accepting `--id <id>`, `--s3-uri <s3://bucket/key>`, `--file <local_file_or_dir>` (or `--skip-seed`), `--engine <llama-server|mistral-rs|mlx|splash>`, `--format <gguf|safetensors>`, `--vram-mb <mb>`, `--context-length <tokens>`, `--cache-reuse-tokens <tokens>`, repeatable `--extra-arg <arg>`, and speculative flags `--spec-type <ngram-mod|ngram-simple|ngram-cache|draft-simple|draft-eagle3|draft-dflash2>`, `--spec-ngram-min`, `--spec-ngram-max`, `--spec-ngram-match`, `--spec-draft-file`, `--spec-draft-s3-uri`, `--spec-draft-min`, `--spec-draft-max`, and `--spec-draft-sampling <greedy|probabilistic>`.
 - **`ngpu models update <modelId>`**: Updates an existing catalog model in place (`PATCH /api/v1/models/:id`), accepting any subset of `--name`, `--hf-repo`, `--file` + `--s3-uri`, `--engine`, `--format`, `--vram-mb`, `--context-length`, `--cache-reuse-tokens`, `--spec-type ...` (or `--clear-spec` to remove speculative decoding), and repeatable `--extra-arg <arg>` (or `--clear-extra-args` to clear extra engine arguments). Changes take effect on the next worker wake.
@@ -576,7 +580,18 @@ The defaults of the secrets are in the source code, so they only apply to a stan
 | `NODE_PEER_ADDR`                   | unset                                                       | Thunderbolt Bridge or LAN peer IP advertised by `neargpu-node-agent standby` for `gang://` collectives (same as `--peer-addr`).                |
 | `NODE_RDMA_DEVICE`                 | unset                                                       | Thunderbolt 5 RDMA interface name (for example, `rdma_en2`) advertised by `neargpu-node-agent standby` (same as `--rdma-device`).              |
 | `STANDBY_CONNECT_ONCE`             | unset                                                       | Set to `"1"` to exit instead of reconnecting when the standby tunnel closes (same as `--once`).                                                |
-| `NGPU_CONFIG_PATH`                 | `~/.config/neargpu/config.json`                             | Credentials file read and written by the `ngpu` CLI.                                                                                           |
+
+### Operator CLI (`packages/cli`)
+
+A flag comes before its variable, and the variable before the configuration file.
+
+| Variable                 | Default                                                    | Description                                                            |
+| :----------------------- | :--------------------------------------------------------- | :--------------------------------------------------------------------- |
+| `NGPU_CONFIG_PATH`       | `~/.config/neargpu/config.json`                            | Configuration file, which `ngpu login` writes (same as `--config`).    |
+| `NGPU_CONTROL_PLANE_URL` | the one in the file, or `http://127.0.0.1:3001`            | Address of the Control Plane (same as `--control-plane-url`).          |
+| `NGPU_GATEWAY_URL`       | the one in the file, or `http://127.0.0.1:8080`            | Address of the Gateway (same as `--gateway-url`).                      |
+| `NGPU_TOKEN`             | the login in the file, if it belongs to this Control Plane | Login, sent to the Control Plane in use (same as `--token`).           |
+| `NGPU_CLUSTER_TOKEN`     | the token in the file, if it belongs to this Gateway       | Cluster token, sent to the Gateway in use (same as `--cluster-token`). |
 
 ### Addresses That Redirect
 
@@ -584,4 +599,6 @@ The Gateway, the workers and the local reconciler follow a redirect only while s
 
 So `CONTROL_PLANE_URL`, `GATEWAY_PUBLIC_CONTROL_URL` and `GATEWAY_CONTROL_URL` have to be the addresses that answer themselves. When a server only redirects from `http://` to `https://`, use its address with `https://`. Never go the other way, because the secrets would then travel unencrypted. To see whether an address redirects, run `curl -sI <address>` and look for a line with `location:`.
 
-The same rule holds for the endpoints of cloud providers. Section 6 of [`cloud-deployment.md`](./cloud-deployment.md) says how to change one.
+`ngpu` follows no redirect at all, and its error names the server too. The advice above also holds for the two addresses that `ngpu config` shows.
+
+The rule of the Gateway also holds for the endpoints of cloud providers. Section 6 of [`cloud-deployment.md`](./cloud-deployment.md) says how to change one.

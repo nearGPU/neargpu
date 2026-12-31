@@ -5,7 +5,16 @@ import { constants as osConstants } from "node:os";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
 import { compareScorecards, loadScorecardFile } from "../../bench/src/compare.ts";
-import { type NgpuConfig, loadConfig, resolveConfigPath, saveConfig } from "./config.ts";
+import { callCatalog, readJsonSafe, send } from "./calls.ts";
+import {
+  type NgpuConfig,
+  aboutOtherClusterToken,
+  aboutOtherLogin,
+  loadConfig,
+  requireToken,
+  resolveConfigPath,
+  saveConfig,
+} from "./config.ts";
 
 export interface SpawnCommandRequest {
   cmd: string[];
@@ -267,24 +276,8 @@ function withFallbacks(first: unknown, fallbacks: unknown): string {
   return `${String(first)}${others ? `(+${others})` : ""}`;
 }
 
-async function readJsonSafe(res: Response): Promise<Record<string, unknown>> {
-  const text = await res.text();
-  if (!text) return {};
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    return parsed && typeof parsed === "object"
-      ? (parsed as Record<string, unknown>)
-      : { raw: text };
-  } catch {
-    return { raw: text };
-  }
-}
-
-function requireToken(cfg: NgpuConfig): string {
-  if (!cfg.token) {
-    throw new Error("Not authenticated. Run `ngpu login` first or pass `--token <bearer>`.");
-  }
-  return cfg.token;
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 function extractExtraArgs(argv: string[]): { extraArgs: string[]; remainingArgv: string[] } {
@@ -352,8 +345,7 @@ export async function runNgpuCli(
     extraArgs = extracted.extraArgs;
     filteredArgv = extracted.remainingArgv;
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    deps.stderr(`Error: ${msg}`);
+    deps.stderr(`Error: ${messageOf(err)}`);
     return 1;
   }
 
@@ -472,17 +464,16 @@ export async function runNgpuCli(
   }
 
   const configOverride = asString(opts.config) ?? deps.configPath;
-  const storedCfg = await loadConfig(configOverride, deps.env);
-
-  const cfg: NgpuConfig = {
-    controlPlaneUrl: (asString(opts["control-plane-url"]) ?? storedCfg.controlPlaneUrl).replace(
-      /\/+$/,
-      "",
-    ),
-    gatewayUrl: (asString(opts["gateway-url"]) ?? storedCfg.gatewayUrl).replace(/\/+$/, ""),
-    token: asString(opts.token) ?? storedCfg.token,
-    clusterToken: asString(opts["cluster-token"]) ?? storedCfg.clusterToken,
-    email: storedCfg.email,
+  const cfg = await loadConfig(configOverride, deps.env, {
+    controlPlaneUrl: asString(opts["control-plane-url"]),
+    gatewayUrl: asString(opts["gateway-url"]),
+    token: asString(opts.token),
+    clusterToken: asString(opts["cluster-token"]),
+  });
+  const catalog = (method: string, path: string, payload?: object) =>
+    callCatalog(deps.fetchImpl, cfg, method, path, payload);
+  const note = (text: string | undefined) => {
+    if (text) deps.stderr(text);
   };
 
   const emitJson = Boolean(opts.json);
@@ -496,7 +487,7 @@ export async function runNgpuCli(
     if (cmd === "login") {
       if (opts.device) {
         const clientId = asString(opts["client-id"]) ?? "ngpu-cli";
-        const codeRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/device/code`, {
+        const codeRes = await send(deps.fetchImpl, `${cfg.controlPlaneUrl}/api/auth/device/code`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -560,15 +551,19 @@ export async function runNgpuCli(
         let accessToken: string | undefined;
         while (Date.now() <= deadline) {
           await deps.sleepMs(pollMs);
-          const tokRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/device/token`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-              device_code: deviceCode,
-              client_id: clientId,
-            }),
-          });
+          const tokRes = await send(
+            deps.fetchImpl,
+            `${cfg.controlPlaneUrl}/api/auth/device/token`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+                device_code: deviceCode,
+                client_id: clientId,
+              }),
+            },
+          );
           const tokBody = await readJsonSafe(tokRes);
           if (tokRes.ok) {
             const candidate =
@@ -605,6 +600,7 @@ export async function runNgpuCli(
           ...cfg,
           token: accessToken,
         };
+        note(aboutOtherClusterToken(cfg));
         const savedPath = await saveConfig(nextCfg, configOverride, deps.env);
         if (emitJson) {
           deps.stdout(
@@ -632,23 +628,27 @@ export async function runNgpuCli(
 
       let authRes: Response;
       if (forceSignUp) {
-        authRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/sign-up/email`, {
+        authRes = await send(deps.fetchImpl, `${cfg.controlPlaneUrl}/api/auth/sign-up/email`, {
           method: "POST",
           headers: loginHeaders(cfg.controlPlaneUrl),
           body: JSON.stringify({ name: displayName, email, password }),
         });
       } else {
-        authRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/sign-in/email`, {
+        authRes = await send(deps.fetchImpl, `${cfg.controlPlaneUrl}/api/auth/sign-in/email`, {
           method: "POST",
           headers: loginHeaders(cfg.controlPlaneUrl),
           body: JSON.stringify({ email, password }),
         });
         if (!authRes.ok && opts.name) {
-          const signUpRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/auth/sign-up/email`, {
-            method: "POST",
-            headers: loginHeaders(cfg.controlPlaneUrl),
-            body: JSON.stringify({ name: displayName, email, password }),
-          });
+          const signUpRes = await send(
+            deps.fetchImpl,
+            `${cfg.controlPlaneUrl}/api/auth/sign-up/email`,
+            {
+              method: "POST",
+              headers: loginHeaders(cfg.controlPlaneUrl),
+              body: JSON.stringify({ name: displayName, email, password }),
+            },
+          );
           if (!signUpRes.ok) {
             // The password may be mistyped or the account may be missing: only both answers tell.
             const signInBody = refusal(await readJsonSafe(authRes));
@@ -678,6 +678,7 @@ export async function runNgpuCli(
         token: bearerToken,
         email,
       };
+      note(aboutOtherClusterToken(cfg));
       const savedPath = await saveConfig(nextCfg, configOverride, deps.env);
       if (emitJson) {
         deps.stdout(
@@ -704,11 +705,7 @@ export async function runNgpuCli(
     if (cmd === "providers") {
       const action = sub ?? "list";
       if (action === "list") {
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/providers`);
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`GET /api/v1/providers failed (${res.status}): ${JSON.stringify(body)}`);
-        }
+        const body = await catalog("GET", "/api/v1/providers");
         const providers = Array.isArray(body.providers)
           ? (body.providers as Array<Record<string, unknown>>)
           : [];
@@ -727,7 +724,6 @@ export async function runNgpuCli(
       }
 
       if (action === "add") {
-        const token = requireToken(cfg);
         const id = asString(opts.id);
         const kind = asString(opts.kind);
         const name = asString(opts.name) ?? id;
@@ -764,18 +760,7 @@ export async function runNgpuCli(
           ...(Object.keys(credentials).length > 0 ? { credentials } : {}),
         };
 
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/providers`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(payload),
-        });
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`POST /api/v1/providers failed (${res.status}): ${JSON.stringify(body)}`);
-        }
+        const body = await catalog("POST", "/api/v1/providers", payload);
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -793,11 +778,7 @@ export async function runNgpuCli(
     if (cmd === "models") {
       const action = sub ?? "list";
       if (action === "list") {
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/models`);
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`GET /api/v1/models failed (${res.status}): ${JSON.stringify(body)}`);
-        }
+        const body = await catalog("GET", "/api/v1/models");
         const models = Array.isArray(body.models)
           ? (body.models as Array<Record<string, unknown>>)
           : [];
@@ -816,7 +797,7 @@ export async function runNgpuCli(
       }
 
       if (action === "push") {
-        const token = requireToken(cfg);
+        requireToken(cfg);
         const id = asString(opts.id);
         const s3Uri = asString(opts["s3-uri"]);
         const localFile = asString(opts.file);
@@ -872,33 +853,22 @@ export async function runNgpuCli(
         const cacheReuseTokens = asInt(opts["cache-reuse-tokens"], "cache-reuse-tokens") ?? 256;
         const speculativeDecoding = buildSpeculativeDecodingFromOpts(opts);
 
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/models`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
+        const body = await catalog("POST", "/api/v1/models", {
+          id,
+          displayName,
+          hfRepo,
+          s3Uri,
+          format,
+          engine,
+          vramRequiredMb,
+          engineConfig: {
+            contextLength,
+            toolCallGrammar: true,
+            cacheReuseTokens,
+            ...(speculativeDecoding ? { speculativeDecoding } : {}),
+            ...(extraArgs.length > 0 ? { extraArgs } : {}),
           },
-          body: JSON.stringify({
-            id,
-            displayName,
-            hfRepo,
-            s3Uri,
-            format,
-            engine,
-            vramRequiredMb,
-            engineConfig: {
-              contextLength,
-              toolCallGrammar: true,
-              cacheReuseTokens,
-              ...(speculativeDecoding ? { speculativeDecoding } : {}),
-              ...(extraArgs.length > 0 ? { extraArgs } : {}),
-            },
-          }),
         });
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`POST /api/v1/models failed (${res.status}): ${JSON.stringify(body)}`);
-        }
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -908,7 +878,7 @@ export async function runNgpuCli(
       }
 
       if (action === "update") {
-        const token = requireToken(cfg);
+        requireToken(cfg);
         const modelId = pos[2] ?? asString(opts.id);
         if (!modelId) {
           throw new Error("Usage: ngpu models update <modelId> [options]");
@@ -995,23 +965,8 @@ export async function runNgpuCli(
           );
         }
 
-        const res = await deps.fetchImpl(
-          `${cfg.controlPlaneUrl}/api/v1/models/${encodeURIComponent(modelId)}`,
-          {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify(patchPayload),
-          },
-        );
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(
-            `PATCH /api/v1/models/${modelId} failed (${res.status}): ${JSON.stringify(body)}`,
-          );
-        }
+        const path = `/api/v1/models/${encodeURIComponent(modelId)}`;
+        const body = await catalog("PATCH", path, patchPayload);
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -1021,24 +976,11 @@ export async function runNgpuCli(
       }
 
       if (action === "delete") {
-        const token = requireToken(cfg);
         const modelId = pos[2] ?? asString(opts.id);
         if (!modelId) {
           throw new Error("Usage: ngpu models delete <modelId>");
         }
-        const res = await deps.fetchImpl(
-          `${cfg.controlPlaneUrl}/api/v1/models/${encodeURIComponent(modelId)}`,
-          {
-            method: "DELETE",
-            headers: { Authorization: `Bearer ${token}` },
-          },
-        );
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(
-            `DELETE /api/v1/models/${modelId} failed (${res.status}): ${JSON.stringify(body)}`,
-          );
-        }
+        const body = await catalog("DELETE", `/api/v1/models/${encodeURIComponent(modelId)}`);
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -1061,11 +1003,7 @@ export async function runNgpuCli(
       if (action === "list") {
         const baseModelId = asString(opts["base-model"]) ?? asString(opts["base-model-id"]);
         const qs = baseModelId ? `?baseModelId=${encodeURIComponent(baseModelId)}` : "";
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/adapters${qs}`);
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`GET /api/v1/adapters failed (${res.status}): ${JSON.stringify(body)}`);
-        }
+        const body = await catalog("GET", `/api/v1/adapters${qs}`);
         const adapters = Array.isArray(body.adapters)
           ? (body.adapters as Array<Record<string, unknown>>)
           : [];
@@ -1084,7 +1022,7 @@ export async function runNgpuCli(
       }
 
       if (action === "push") {
-        const token = requireToken(cfg);
+        requireToken(cfg);
         const id = asString(opts.id);
         const s3Uri = asString(opts["s3-uri"]);
         const localFile = asString(opts.file);
@@ -1118,24 +1056,13 @@ export async function runNgpuCli(
         }
 
         const name = asString(opts.name) ?? (localFile ? basename(localFile) : id);
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/adapters`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            id,
-            name,
-            ...(baseModelId ? { baseModelId } : {}),
-            s3Uri,
-            defaultScale,
-          }),
+        const body = await catalog("POST", "/api/v1/adapters", {
+          id,
+          name,
+          ...(baseModelId ? { baseModelId } : {}),
+          s3Uri,
+          defaultScale,
         });
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`POST /api/v1/adapters failed (${res.status}): ${JSON.stringify(body)}`);
-        }
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -1145,24 +1072,11 @@ export async function runNgpuCli(
       }
 
       if (action === "delete") {
-        const token = requireToken(cfg);
         const adapterId = pos[2] ?? asString(opts.id);
         if (!adapterId) {
           throw new Error("Usage: ngpu adapters delete <adapterId>");
         }
-        const res = await deps.fetchImpl(
-          `${cfg.controlPlaneUrl}/api/v1/adapters/${encodeURIComponent(adapterId)}`,
-          {
-            method: "DELETE",
-            headers: { Authorization: `Bearer ${token}` },
-          },
-        );
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(
-            `DELETE /api/v1/adapters/${adapterId} failed (${res.status}): ${JSON.stringify(body)}`,
-          );
-        }
+        const body = await catalog("DELETE", `/api/v1/adapters/${encodeURIComponent(adapterId)}`);
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -1182,13 +1096,7 @@ export async function runNgpuCli(
     if (cmd === "deployments") {
       const action = sub ?? "list";
       if (action === "list") {
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/deployments`);
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(
-            `GET /api/v1/deployments failed (${res.status}): ${JSON.stringify(body)}`,
-          );
-        }
+        const body = await catalog("GET", "/api/v1/deployments");
         const deployments = Array.isArray(body.deployments)
           ? (body.deployments as Array<Record<string, unknown>>)
           : [];
@@ -1207,7 +1115,6 @@ export async function runNgpuCli(
       }
 
       if (action === "create") {
-        const token = requireToken(cfg);
         const modelId = asString(opts.model) ?? asString(opts["model-id"]);
         const providerId = asString(opts.provider) ?? asString(opts["provider-id"]);
         const id = asString(opts.id) ?? (modelId ? `dep-${modelId}` : undefined);
@@ -1238,32 +1145,19 @@ export async function runNgpuCli(
           asInt(opts["idle-timeout-sec"], "idle-timeout-sec") ??
           600;
 
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/deployments`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            id,
-            modelId,
-            providerId,
-            fallbackProviderIds,
-            ...(loraAdapters.length > 0 ? { loraAdapters } : {}),
-            instanceType,
-            fallbackInstanceTypes,
-            minReplicas,
-            maxReplicas,
-            maxConcurrentPerWorker,
-            idleTimeoutSec,
-          }),
+        const body = await catalog("POST", "/api/v1/deployments", {
+          id,
+          modelId,
+          providerId,
+          fallbackProviderIds,
+          ...(loraAdapters.length > 0 ? { loraAdapters } : {}),
+          instanceType,
+          fallbackInstanceTypes,
+          minReplicas,
+          maxReplicas,
+          maxConcurrentPerWorker,
+          idleTimeoutSec,
         });
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(
-            `POST /api/v1/deployments failed (${res.status}): ${JSON.stringify(body)}`,
-          );
-        }
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -1275,24 +1169,14 @@ export async function runNgpuCli(
       }
 
       if (action === "delete") {
-        const token = requireToken(cfg);
         const deploymentId = pos[2] ?? asString(opts.id);
         if (!deploymentId) {
           throw new Error("Usage: ngpu deployments delete <deploymentId>");
         }
-        const res = await deps.fetchImpl(
-          `${cfg.controlPlaneUrl}/api/v1/deployments/${encodeURIComponent(deploymentId)}`,
-          {
-            method: "DELETE",
-            headers: { Authorization: `Bearer ${token}` },
-          },
+        const body = await catalog(
+          "DELETE",
+          `/api/v1/deployments/${encodeURIComponent(deploymentId)}`,
         );
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(
-            `DELETE /api/v1/deployments/${deploymentId} failed (${res.status}): ${JSON.stringify(body)}`,
-          );
-        }
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -1322,11 +1206,7 @@ export async function runNgpuCli(
         if (limit !== undefined) params.set("limit", String(limit));
 
         const qs = params.toString();
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/jobs${qs ? `?${qs}` : ""}`);
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`GET /api/v1/jobs failed (${res.status}): ${JSON.stringify(body)}`);
-        }
+        const body = await catalog("GET", `/api/v1/jobs${qs ? `?${qs}` : ""}`);
         const jobs = Array.isArray(body.jobs) ? (body.jobs as Array<Record<string, unknown>>) : [];
         if (emitJson) {
           deps.stdout(JSON.stringify({ jobs }, null, 2));
@@ -1343,7 +1223,7 @@ export async function runNgpuCli(
       }
 
       if (action === "quantize" || action === "finetune") {
-        const token = requireToken(cfg);
+        requireToken(cfg);
         const kind = action === "quantize" ? "imatrix-quantize" : "finetune";
         const baseModelId = asString(opts["base-model"]) ?? asString(opts["base-model-id"]);
         const baseS3Uri = asString(opts["base-s3-uri"]);
@@ -1389,41 +1269,23 @@ export async function runNgpuCli(
         const lr = asFloat(opts["learning-rate"], "learning-rate") ?? asFloat(opts.lr, "lr");
         if (lr !== undefined) jobParams.learningRate = lr;
 
-        const createRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/jobs`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            ...(asString(opts.id) ? { id: asString(opts.id) } : {}),
-            kind,
-            ...(baseModelId ? { baseModelId } : {}),
-            ...(baseS3Uri ? { baseS3Uri } : {}),
-            datasetS3Uri,
-            outputS3Uri,
-            ...(targetQuant ? { targetQuant } : {}),
-            params: jobParams,
-          }),
+        const createBody = await catalog("POST", "/api/v1/jobs", {
+          ...(asString(opts.id) ? { id: asString(opts.id) } : {}),
+          kind,
+          ...(baseModelId ? { baseModelId } : {}),
+          ...(baseS3Uri ? { baseS3Uri } : {}),
+          datasetS3Uri,
+          outputS3Uri,
+          ...(targetQuant ? { targetQuant } : {}),
+          params: jobParams,
         });
-        const createBody = await readJsonSafe(createRes);
-        if (!createRes.ok) {
-          throw new Error(
-            `POST /api/v1/jobs failed (${createRes.status}): ${JSON.stringify(createBody)}`,
-          );
-        }
         const jobId = String(createBody.id);
         const createdJob = (createBody.job ?? {}) as Record<string, unknown>;
         const resolvedBaseS3Uri = String(createdJob.baseS3Uri ?? baseS3Uri ?? "");
 
-        await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
-          method: "PATCH",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ status: "running" }),
-        });
+        const report = (change: Record<string, unknown>) =>
+          catalog("PATCH", `/api/v1/jobs/${encodeURIComponent(jobId)}`, change);
+        await report({ status: "running" });
 
         const runSpec: Record<string, unknown> = {
           id: jobId,
@@ -1450,64 +1312,40 @@ export async function runNgpuCli(
           env: jobEnv,
         });
         if (runExit !== 0) {
-          await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`, {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({
-              status: "failed",
-              errorMessage: `${nodeAgentBin} run-job exited with code ${runExit}`,
-            }),
+          const failure = `Adaptation job '${jobId}' failed (${nodeAgentBin} run-job exit ${runExit})`;
+          await report({
+            status: "failed",
+            errorMessage: `${nodeAgentBin} run-job exited with code ${runExit}`,
+          }).catch((err: unknown) => {
+            throw new Error(`${failure}, and ${messageOf(err)}`);
           });
-          throw new Error(
-            `Adaptation job '${jobId}' failed (${nodeAgentBin} run-job exit ${runExit})`,
-          );
+          throw new Error(failure);
         }
 
-        const completeRes = await deps.fetchImpl(
-          `${cfg.controlPlaneUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`,
-          {
-            method: "PATCH",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
-            },
-            body: JSON.stringify({ status: "completed" }),
-          },
-        );
-        const completeBody = await readJsonSafe(completeRes);
+        // The work can have taken hours, so an error from here on says that it is done
+        const afterTheWork = (err: unknown): never => {
+          throw new Error(
+            `Adaptation job '${jobId}' has written ${outputS3Uri}, but ${messageOf(err)}`,
+          );
+        };
+        const completeBody = await report({ status: "completed" }).catch(afterTheWork);
 
         const registerModelId = asString(opts["register-model"]);
         if (registerModelId) {
-          const regRes = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/models`, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${token}`,
+          await catalog("POST", "/api/v1/models", {
+            id: registerModelId,
+            displayName: asString(opts.name) ?? registerModelId,
+            hfRepo: asString(opts["hf-repo"]) ?? `adapted/${registerModelId}`,
+            s3Uri: outputS3Uri,
+            format: "gguf",
+            engine: "llama-server",
+            vramRequiredMb: asInt(opts["vram-mb"], "vram-mb") ?? 8192,
+            engineConfig: {
+              contextLength: asInt(opts["context-length"], "context-length") ?? 32768,
+              toolCallGrammar: true,
+              cacheReuseTokens: 256,
             },
-            body: JSON.stringify({
-              id: registerModelId,
-              displayName: asString(opts.name) ?? registerModelId,
-              hfRepo: asString(opts["hf-repo"]) ?? `adapted/${registerModelId}`,
-              s3Uri: outputS3Uri,
-              format: "gguf",
-              engine: "llama-server",
-              vramRequiredMb: asInt(opts["vram-mb"], "vram-mb") ?? 8192,
-              engineConfig: {
-                contextLength: asInt(opts["context-length"], "context-length") ?? 32768,
-                toolCallGrammar: true,
-                cacheReuseTokens: 256,
-              },
-            }),
-          });
-          if (!regRes.ok) {
-            const regErr = await readJsonSafe(regRes);
-            throw new Error(
-              `POST /api/v1/models for --register-model '${registerModelId}' failed (${regRes.status}): ${JSON.stringify(regErr)}`,
-            );
-          }
+          }).catch(afterTheWork);
         }
 
         if (emitJson) {
@@ -1542,28 +1380,11 @@ export async function runNgpuCli(
         const jobId = asString(opts["job-id"]) ?? asString(opts.id);
         let updatedJob: unknown = null;
         if (jobId) {
-          const token = requireToken(cfg);
-          const patchRes = await deps.fetchImpl(
-            `${cfg.controlPlaneUrl}/api/v1/jobs/${encodeURIComponent(jobId)}`,
-            {
-              method: "PATCH",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify({
-                status: comparison.passed ? "promoted" : "rejected",
-                baselineScorePct: comparison.baselinePassRatePct,
-                candidateScorePct: comparison.candidatePassRatePct,
-              }),
-            },
-          );
-          const patchBody = await readJsonSafe(patchRes);
-          if (!patchRes.ok) {
-            throw new Error(
-              `PATCH /api/v1/jobs/${jobId} failed (${patchRes.status}): ${JSON.stringify(patchBody)}`,
-            );
-          }
+          const patchBody = await catalog("PATCH", `/api/v1/jobs/${encodeURIComponent(jobId)}`, {
+            status: comparison.passed ? "promoted" : "rejected",
+            baselineScorePct: comparison.baselinePassRatePct,
+            candidateScorePct: comparison.candidatePassRatePct,
+          });
           updatedJob = patchBody.job ?? null;
         }
 
@@ -1594,16 +1415,8 @@ export async function runNgpuCli(
     // ========================================================================
     if (cmd === "keys") {
       const action = sub ?? "list";
-      const token = requireToken(cfg);
-
       if (action === "list") {
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/keys`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`GET /api/v1/keys failed (${res.status}): ${JSON.stringify(body)}`);
-        }
+        const body = await catalog("GET", "/api/v1/keys");
         const keys = Array.isArray(body.keys) ? (body.keys as Array<Record<string, unknown>>) : [];
         if (emitJson) {
           deps.stdout(JSON.stringify({ keys }, null, 2));
@@ -1631,23 +1444,12 @@ export async function runNgpuCli(
         const name = asString(opts.name) ?? "harness-key";
         const allowedModels = splitCsv(opts.models);
         const providerId = asString(opts.provider) ?? asString(opts["provider-id"]);
-        const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/keys`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({
-            name,
-            ...(allowedModels.length > 0 ? { allowedModels } : {}),
-            ...(providerId ? { providerId } : {}),
-            ...(asString(opts.org) ? { organizationId: asString(opts.org) } : {}),
-          }),
+        const body = await catalog("POST", "/api/v1/keys", {
+          name,
+          ...(allowedModels.length > 0 ? { allowedModels } : {}),
+          ...(providerId ? { providerId } : {}),
+          ...(asString(opts.org) ? { organizationId: asString(opts.org) } : {}),
         });
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(`POST /api/v1/keys failed (${res.status}): ${JSON.stringify(body)}`);
-        }
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -1665,19 +1467,7 @@ export async function runNgpuCli(
         if (!keyId) {
           throw new Error("Usage: ngpu keys revoke <keyId>");
         }
-        const res = await deps.fetchImpl(
-          `${cfg.controlPlaneUrl}/api/v1/keys/${encodeURIComponent(keyId)}`,
-          {
-            method: "DELETE",
-            headers: { Authorization: `Bearer ${token}` },
-          },
-        );
-        const body = await readJsonSafe(res);
-        if (!res.ok) {
-          throw new Error(
-            `DELETE /api/v1/keys/${keyId} failed (${res.status}): ${JSON.stringify(body)}`,
-          );
-        }
+        const body = await catalog("DELETE", `/api/v1/keys/${encodeURIComponent(keyId)}`);
         if (emitJson) {
           deps.stdout(JSON.stringify(body));
         } else {
@@ -1698,6 +1488,7 @@ export async function runNgpuCli(
       if (sub !== "join") {
         throw new Error("Usage: ngpu node join [--gateway-url <url>] [--cluster-token <token>]");
       }
+      note(aboutOtherClusterToken(cfg));
       const nodeAgentBin = asString(opts["node-agent-bin"]) ?? defaultNodeAgentBin(deps.env);
       const args = [nodeAgentBin, "standby", "--gateway-url", cfg.gatewayUrl];
       if (cfg.clusterToken) {
@@ -1734,12 +1525,9 @@ export async function runNgpuCli(
     // 7. inf fleet
     // ========================================================================
     if (cmd === "fleet") {
-      const headers: Record<string, string> = {};
-      if (cfg.clusterToken) {
-        headers["x-cluster-token"] = cfg.clusterToken;
-      }
-      const res = await deps.fetchImpl(`${cfg.gatewayUrl}/internal/fleet`, {
-        headers,
+      note(aboutOtherClusterToken(cfg));
+      const res = await send(deps.fetchImpl, `${cfg.gatewayUrl}/internal/fleet`, {
+        headers: cfg.clusterToken ? { "x-cluster-token": cfg.clusterToken } : {},
       });
       const body = await readJsonSafe(res);
       if (!res.ok) {
@@ -1833,11 +1621,7 @@ export async function runNgpuCli(
       if (limit !== undefined) params.set("limit", String(limit));
 
       const qs = params.toString();
-      const res = await deps.fetchImpl(`${cfg.controlPlaneUrl}/api/v1/usage${qs ? `?${qs}` : ""}`);
-      const body = await readJsonSafe(res);
-      if (!res.ok) {
-        throw new Error(`GET /api/v1/usage failed (${res.status}): ${JSON.stringify(body)}`);
-      }
+      const body = await catalog("GET", `/api/v1/usage${qs ? `?${qs}` : ""}`);
       const usage = Array.isArray(body.usage) ? (body.usage as Array<Record<string, unknown>>) : [];
 
       let promptTokens = 0;
@@ -1924,6 +1708,8 @@ export async function runNgpuCli(
 
     if (cmd === "config") {
       const path = resolveConfigPath(configOverride, deps.env);
+      note(aboutOtherLogin(cfg));
+      note(aboutOtherClusterToken(cfg));
       if (emitJson) {
         deps.stdout(
           JSON.stringify({
@@ -1945,8 +1731,7 @@ export async function runNgpuCli(
 
     throw new Error(`Unknown command '${cmd}'. Run 'ngpu --help' for usage.`);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    deps.stderr(`Error: ${msg}`);
+    deps.stderr(`Error: ${messageOf(err)}`);
     return 1;
   }
 }
