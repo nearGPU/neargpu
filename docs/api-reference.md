@@ -239,7 +239,7 @@ Lists (`GET`, optional `?baseModelId=<id>`), registers (`POST`, requires `Author
 
 ### `GET /api/v1/deployments`, `POST /api/v1/deployments` & `DELETE /api/v1/deployments/:id`
 
-Lists (`GET`), creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), or deletes (`DELETE /api/v1/deployments/:id`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds` and `loraAdapters` bindings). Multiple deployments can be registered for the same `modelId` across different `providerId` backends so callers can target a specific GPU provider on demand.
+Lists (`GET`), creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`), or deletes (`DELETE /api/v1/deployments/:id`) a scale-to-zero binding between a `modelId` and a `providerId` (with optional `fallbackProviderIds`, `fallbackInstanceTypes` and `loraAdapters` bindings). Multiple deployments can be registered for the same `modelId` across different `providerId` backends so callers can target a specific GPU provider on demand.
 
 **`POST /api/v1/deployments` Request:**
 
@@ -251,12 +251,15 @@ Lists (`GET`), creates (`POST`, requires `Authorization: Bearer <SESSION_TOKEN>`
   "fallbackProviderIds": ["runpod-prod"],
   "loraAdapters": [{ "id": "repo-style-lora", "scale": 0.8 }],
   "instanceType": "NVIDIA RTX A6000",
+  "fallbackInstanceTypes": ["NVIDIA L40S"],
   "minReplicas": 0,
   "maxReplicas": 2,
   "maxConcurrentPerWorker": 4,
   "idleTimeoutSec": 600
 }
 ```
+
+`instanceType` is the name of a machine or GPU at the provider. `fallbackInstanceTypes` lists up to 32 others in the order in which they are to be tried after it. Without it, the list is empty.
 
 **Response (`201 Created` on `POST`):** `{"id": "dep-qwen-coder"}` (`DELETE /api/v1/deployments/:id` returns `{"id": "<id>", "deleted": true}` or `404`).
 

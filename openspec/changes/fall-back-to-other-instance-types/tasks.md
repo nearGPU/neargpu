@@ -6,7 +6,7 @@
 
 ## 2. Control Plane
 
-- [ ] 2.1 Store `fallbackInstanceTypes` with a deployment and return it, and add it to `DeploymentRecord`. Test a new and an existing database, a request without the list, one with 33 names and one with an empty name. Update `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 2.1 Store `fallbackInstanceTypes` with a deployment and return it, and add it to `DeploymentRecord`. Test a new and an existing database, a request without the list, one with 33 names and one with an empty name. Update `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 3. Gateway
 

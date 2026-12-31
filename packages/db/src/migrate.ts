@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS "deployments" (
   "fallback_provider_ids" jsonb NOT NULL DEFAULT '[]'::jsonb,
   "lora_adapters" jsonb NOT NULL DEFAULT '[]'::jsonb,
   "instance_type" text NOT NULL DEFAULT 'g6e.xlarge',
+  "fallback_instance_types" jsonb NOT NULL DEFAULT '[]'::jsonb,
   "min_replicas" integer NOT NULL DEFAULT 0,
   "max_replicas" integer NOT NULL DEFAULT 2,
   "max_concurrent_per_worker" integer NOT NULL DEFAULT 4,
@@ -167,6 +168,7 @@ CREATE TABLE IF NOT EXISTS "deployments" (
 ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "fallback_provider_ids" jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "max_concurrent_per_worker" integer NOT NULL DEFAULT 4;
 ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "lora_adapters" jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE "deployments" ADD COLUMN IF NOT EXISTS "fallback_instance_types" jsonb NOT NULL DEFAULT '[]'::jsonb;
 
 CREATE TABLE IF NOT EXISTS "adaptation_jobs" (
   "id" text PRIMARY KEY NOT NULL,

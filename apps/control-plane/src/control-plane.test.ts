@@ -388,6 +388,7 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
           providerId: "mac-studio-m2-ultra",
           fallbackProviderIds: ["runpod-eu-r2", "local-aws-emulator"],
           instanceType: "NVIDIA L40S",
+          fallbackInstanceTypes: ["NVIDIA RTX A6000", "g6e.2xlarge"],
           minReplicas: 0,
           maxReplicas: 3,
           maxConcurrentPerWorker: 2,
@@ -404,6 +405,8 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       const resolvedHybrid = (await resolvedHybridRes.json()) as {
         deployment: {
           fallbackProviderIds: string[];
+          instanceType: string;
+          fallbackInstanceTypes: string[];
           maxReplicas: number;
           maxConcurrentPerWorker: number;
         };
@@ -423,6 +426,18 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(resolvedHybrid.fallbackProviders[0]?.credentials?.apiKey).toBe(
         "rpa_super_secret_cloud_key",
       );
+
+      // The instance types keep their order, and a deployment without a list has an empty one
+      expect(resolvedHybrid.deployment).toMatchObject({
+        instanceType: "NVIDIA L40S",
+        fallbackInstanceTypes: ["NVIDIA RTX A6000", "g6e.2xlarge"],
+      });
+      const { deployments: listedDeployments } = (await (
+        await app.request("http://localhost:3001/api/v1/deployments")
+      ).json()) as { deployments: Array<{ id: string; fallbackInstanceTypes: string[] }> };
+      const listedTypes = new Map(listedDeployments.map((d) => [d.id, d.fallbackInstanceTypes]));
+      expect(listedTypes.get("dep-qwen3-hybrid")).toEqual(["NVIDIA RTX A6000", "g6e.2xlarge"]);
+      expect(listedTypes.get("dep-qwen-coder-local")).toEqual([]);
 
       // Persist, list, and delete a cloud worker lease
       const putLeaseRes = await app.request("http://localhost:3001/internal/leases", {
@@ -1306,6 +1321,38 @@ describe("Portable Control Plane (Better Auth + Drizzle + PGlite Offline)", () =
       expect(pairs.has("worker_leases.engine")).toBe(true);
       expect(pairs.has("lora_adapters.default_scale")).toBe(true);
       expect(pairs.has("adaptation_jobs.target_quant")).toBe(true);
+    } finally {
+      await close();
+    }
+  });
+
+  test("a deployment from before an update keeps its instance type and has no fallbacks", async () => {
+    const { db, pglite, close } = createDatabase({ databaseUrl: "memory://" });
+    try {
+      await bootstrapSchema(db, pglite);
+      await pglite!.exec(`
+        ALTER TABLE "deployments" DROP COLUMN "fallback_instance_types";
+        INSERT INTO "compute_providers" ("id", "name", "kind") VALUES ('runpod', 'RunPod', 'runpod');
+        INSERT INTO "models" ("id", "display_name", "hf_repo", "s3_uri")
+          VALUES ('qwen', 'Qwen', 'Qwen/Qwen3', 's3://weights/qwen.gguf');
+        INSERT INTO "deployments" ("id", "model_id", "provider_id", "instance_type")
+          VALUES ('dep', 'qwen', 'runpod', 'NVIDIA RTX A5000');
+      `);
+      // Without a PGlite client, it runs statement by statement as on a hosted database
+      await bootstrapSchema(db, null);
+      const app = createControlPlaneApp({
+        db,
+        auth: createAuth(db, { secret: "test-secret-with-at-least-32-characters-long!!" }),
+        internalSharedSecret: "test-gateway-secret",
+        credentialsEncryptionSecret: "test-provider-encryption-secret!!",
+      });
+      const headers = { "x-internal-secret": "test-gateway-secret" };
+      const read = async (path: string) =>
+        (await app.request(`http://localhost:3001${path}`, { headers })).json();
+
+      const deployment = { instanceType: "NVIDIA RTX A5000", fallbackInstanceTypes: [] };
+      expect(await read("/api/v1/deployments")).toMatchObject({ deployments: [deployment] });
+      expect(await read("/internal/deployments/qwen")).toMatchObject({ deployment });
     } finally {
       await close();
     }

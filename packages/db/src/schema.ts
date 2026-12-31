@@ -238,6 +238,7 @@ export const deployments = pgTable("deployments", {
   fallbackProviderIds: jsonb("fallback_provider_ids").$type<string[]>().notNull().default([]),
   loraAdapters: jsonb("lora_adapters").$type<DeploymentLoraBinding[]>().notNull().default([]),
   instanceType: text("instance_type").notNull().default("g6e.xlarge"),
+  fallbackInstanceTypes: jsonb("fallback_instance_types").$type<string[]>().notNull().default([]),
   minReplicas: integer("min_replicas").notNull().default(0),
   maxReplicas: integer("max_replicas").notNull().default(2),
   maxConcurrentPerWorker: integer("max_concurrent_per_worker").notNull().default(4),

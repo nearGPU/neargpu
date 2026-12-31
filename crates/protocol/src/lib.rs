@@ -271,6 +271,9 @@ pub struct DeploymentRecord {
     #[serde(default)]
     pub fallback_provider_ids: Vec<String>,
     pub instance_type: String,
+    /// What to order when a provider refuses `instance_type`, in this order
+    #[serde(default)]
+    pub fallback_instance_types: Vec<String>,
     pub min_replicas: u32,
     pub max_replicas: u32,
     #[serde(default = "default_max_concurrent_per_worker")]
@@ -412,6 +415,22 @@ pub enum GatewayToNodeFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_deployment_from_an_older_control_plane_has_no_fallback_instance_types() {
+        let mut deployment = json!({
+            "id": "dep", "modelId": "qwen", "providerId": "runpod", "instanceType": "NVIDIA L40S",
+            "minReplicas": 0, "maxReplicas": 1, "idleTimeoutSec": 600, "status": "ready",
+        });
+        let fallbacks = |deployment: &serde_json::Value| {
+            let record: DeploymentRecord = serde_json::from_value(deployment.clone()).unwrap();
+            record.fallback_instance_types
+        };
+        assert!(fallbacks(&deployment).is_empty());
+        deployment["fallbackInstanceTypes"] = json!(["NVIDIA RTX A6000", "g6.xlarge"]);
+        assert_eq!(fallbacks(&deployment), ["NVIDIA RTX A6000", "g6.xlarge"]);
+    }
 
     #[test]
     fn deserializes_control_plane_speculative_lora_and_adaptation_job_json() {

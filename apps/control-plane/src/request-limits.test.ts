@@ -10,6 +10,7 @@ const ARRAY_CAPS = {
   allowedModels: 256,
   extraArgs: 512,
   fallbackProviderIds: 32,
+  fallbackInstanceTypes: 32,
   loraAdapters: 32,
 } as const;
 // Far above every cap, yet small enough (about 200 KB of JSON) to stay under the
@@ -168,6 +169,15 @@ describe("Control Plane request limits", () => {
       await expectSingleSizeIssue(
         await postJson(
           "/api/v1/deployments",
+          deploymentBody("dep-oversized-types", { fallbackInstanceTypes: oversized }),
+        ),
+        "fallbackInstanceTypes",
+        ARRAY_CAPS.fallbackInstanceTypes,
+      );
+
+      await expectSingleSizeIssue(
+        await postJson(
+          "/api/v1/deployments",
           deploymentBody("dep-oversized-loras", { loraAdapters: oversized }),
         ),
         "loraAdapters",
@@ -230,6 +240,25 @@ describe("Control Plane request limits", () => {
         ARRAY_CAPS.fallbackProviderIds,
       );
 
+      // fallbackInstanceTypes on POST /api/v1/deployments
+      const atCapTypes = await postJson(
+        "/api/v1/deployments",
+        deploymentBody("dep-types-at-cap", {
+          fallbackInstanceTypes: ids("type", ARRAY_CAPS.fallbackInstanceTypes),
+        }),
+      );
+      expect(atCapTypes.status).toBe(201);
+      await expectSingleSizeIssue(
+        await postJson(
+          "/api/v1/deployments",
+          deploymentBody("dep-types-over-cap", {
+            fallbackInstanceTypes: ids("type", ARRAY_CAPS.fallbackInstanceTypes + 1),
+          }),
+        ),
+        "fallbackInstanceTypes",
+        ARRAY_CAPS.fallbackInstanceTypes,
+      );
+
       // loraAdapters on POST /api/v1/deployments (every binding must name a registered adapter)
       const adapterIds = ids("lora", ARRAY_CAPS.loraAdapters);
       for (const id of adapterIds) {
@@ -257,6 +286,20 @@ describe("Control Plane request limits", () => {
         "loraAdapters",
         ARRAY_CAPS.loraAdapters,
       );
+    });
+  });
+
+  test("rejects a fallback instance type without a name, and creates no deployment", async () => {
+    await withSignedInApp(async ({ app, postJson }) => {
+      const unnamed = deploymentBody("dep-unnamed", { fallbackInstanceTypes: ["g6.xlarge", ""] });
+      const res = await postJson("/api/v1/deployments", unnamed);
+      expect(res.status).toBe(400);
+      const { error } = (await res.json()) as { error: FlattenedError };
+      expect(Object.keys(error.fieldErrors)).toEqual(["fallbackInstanceTypes"]);
+
+      const listed = await (await app.request(`${BASE_URL}/api/v1/deployments`)).text();
+      expect(listed).toContain("dep-qwen-coder-local");
+      expect(listed).not.toContain("dep-unnamed");
     });
   });
 

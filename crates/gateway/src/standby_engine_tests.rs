@@ -46,6 +46,7 @@ pub(crate) fn deployment_on(provider: ProviderRecord) -> ResolvedDeploymentTopol
             provider_id: provider.id.clone(),
             fallback_provider_ids: vec![],
             instance_type: "gpu".to_string(),
+            fallback_instance_types: vec![],
             min_replicas: 0,
             max_replicas: 1,
             max_concurrent_per_worker: 4,

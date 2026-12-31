@@ -46,11 +46,13 @@ const MAX_REQUEST_BODY_BYTES = 256 * 1024;
 // single issue before it parses any element. Each cap leaves wide headroom:
 // - allowedModels lists catalog model ids, and ["*"] already allows them all;
 // - llama-server lists 256 options, so 512 args hold every option with a value;
-// - the gateway walks fallback providers in order within one 180 s cold start;
+// - the gateway walks fallback providers in order within one 180 s cold start,
+//   and the fallback instance types at each of them;
 // - every LoRA adapter is synced and mounted together on a single engine.
 const MAX_KEY_ALLOWED_MODELS = 256;
 const MAX_MODEL_EXTRA_ARGS = 512;
 const MAX_DEPLOYMENT_FALLBACK_PROVIDERS = 32;
+const MAX_DEPLOYMENT_FALLBACK_INSTANCE_TYPES = 32;
 const MAX_DEPLOYMENT_LORA_ADAPTERS = 32;
 
 function validateGangEndpointUrl(rawUrl: string): string | null {
@@ -560,6 +562,10 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         .max(MAX_DEPLOYMENT_LORA_ADAPTERS)
         .default([]),
       instanceType: z.string().min(1).default("g6e.xlarge"),
+      fallbackInstanceTypes: z
+        .array(z.string().min(1))
+        .max(MAX_DEPLOYMENT_FALLBACK_INSTANCE_TYPES)
+        .default([]),
       minReplicas: z.number().int().nonnegative().default(0),
       maxReplicas: z.number().int().positive().default(2),
       maxConcurrentPerWorker: z.number().int().positive().default(4),
@@ -596,6 +602,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       fallbackProviderIds: parsed.data.fallbackProviderIds,
       loraAdapters: parsed.data.loraAdapters,
       instanceType: parsed.data.instanceType,
+      fallbackInstanceTypes: parsed.data.fallbackInstanceTypes,
       minReplicas: parsed.data.minReplicas,
       maxReplicas: parsed.data.maxReplicas,
       maxConcurrentPerWorker: parsed.data.maxConcurrentPerWorker,
