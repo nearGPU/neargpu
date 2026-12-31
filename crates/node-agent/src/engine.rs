@@ -2517,7 +2517,8 @@ mod tests {
         let py_stub = format!(
             r#"#!/usr/bin/env python3
 import argparse, json, os, re, signal, sys, threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from socketserver import ThreadingTCPServer
 
 # Like Splash, refuse unknown flags, a path as --model, missing weights, and a draft that is no folder.
 def checked(ok, why):
@@ -2570,7 +2571,8 @@ class H(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
-srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+# Not an HTTPServer: it looks up its own name first, and GitHub's Macs take half a minute for that
+srv = ThreadingTCPServer(("127.0.0.1", port), H)
 
 def on_sigterm(signum, frame):
     with open({sigterm_marker:?}, "w", encoding="utf-8") as f:

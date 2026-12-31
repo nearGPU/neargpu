@@ -8,9 +8,10 @@ import json
 import os
 import sys
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from queue import Queue
+from socketserver import ThreadingTCPServer
 from threading import Thread
 
 import mlx.core as mx
@@ -121,4 +122,6 @@ def main():
     model_provider.note("args", " ".join(sys.argv[1:]))
     APIHandler.response_generator = ResponseGenerator(model_provider)
     if mx.distributed.rank() == 0:
-        ThreadingHTTPServer((args.host, int(args.port)), APIHandler).serve_forever()
+        # The real server is an HTTPServer, which looks up its own name before it answers. GitHub's
+        # Macs take half a minute for that, longer than a test waits.
+        ThreadingTCPServer((args.host, int(args.port)), APIHandler).serve_forever()

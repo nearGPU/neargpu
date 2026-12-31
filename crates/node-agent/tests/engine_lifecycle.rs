@@ -55,7 +55,7 @@ const READY_ENGINE: &str = r#"#!/bin/sh
 echo $$ > "$ENGINE_PID_FILE.tmp" && mv "$ENGINE_PID_FILE.tmp" "$ENGINE_PID_FILE"
 while [ "$1" != --port ]; do shift; done
 exec python3 -c '
-import http.server, os, signal, socket, sys, time
+import http.server, os, signal, socket, socketserver, sys, time
 
 class Engine(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -81,7 +81,8 @@ class Engine(http.server.BaseHTTPRequestHandler):
             os.kill(os.getpid(), signal.SIGKILL)
 
 signal.alarm(60)
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Engine).serve_forever()
+# Not an HTTPServer: it looks up its own name first, and a Mac of GitHub takes half a minute for that
+socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), Engine).serve_forever()
 ' "$2"
 "#;
 
