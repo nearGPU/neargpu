@@ -180,7 +180,7 @@ mod tests {
         }
     }
 
-    fn sample_request() -> SpawnWorkerRequest {
+    pub(crate) fn sample_request() -> SpawnWorkerRequest {
         SpawnWorkerRequest {
             worker_id: "wrk-1".to_string(),
             instance_type: "gpu".to_string(),
@@ -433,6 +433,9 @@ mod tests {
             assert_eq!(parsed_body["image"], "ghcr.io/org/worker-cuda:latest");
             assert_eq!(parsed_body["gpu"]["id"], "NVIDIA RTX A6000");
             assert_eq!(parsed_body["gpu"]["count"], 1);
+            // The tests may run where the setting has a value
+            let cuda = std::env::var("RUNPOD_MIN_CUDA_VERSION").unwrap_or("12.8".to_string());
+            assert_eq!(parsed_body["gpu"]["minCudaVersion"], cuda);
             assert_eq!(parsed_body["disk"], 48);
             assert_eq!(parsed_body["env"]["WORKER_USE_TUNNEL"], "1");
             assert_eq!(

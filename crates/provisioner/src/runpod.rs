@@ -9,6 +9,9 @@ use serde_json::json;
 use std::time::Duration;
 use tracing::warn;
 
+/// The CUDA version that the worker image needs.
+const DEFAULT_MIN_CUDA_VERSION: &str = "12.8";
+
 /// Dedicated RunPod GPU Pod REST v2 Provider (`https://api.runpod.io/v2`).
 /// Provisions secure GPU container pods with `WORKER_BOOTSTRAP_JSON` and `WORKER_USE_TUNNEL=1`
 /// injected and zero inbound ports.
@@ -16,6 +19,14 @@ pub struct RunPodProvider {
     http: reqwest::Client,
     base_url: String,
     api_key: String,
+    /// The lowest CUDA version that a host may offer. With `None`, any host will do.
+    min_cuda_version: Option<String>,
+}
+
+/// Reads the value of `RUNPOD_MIN_CUDA_VERSION`. It is blank for an image that doesn't use CUDA.
+fn min_cuda_version(setting: Option<&str>) -> Option<String> {
+    let version = setting.unwrap_or(DEFAULT_MIN_CUDA_VERSION).trim();
+    (!version.is_empty()).then(|| version.to_string())
 }
 
 impl RunPodProvider {
@@ -24,6 +35,9 @@ impl RunPodProvider {
             http: api_client(),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
+            min_cuda_version: min_cuda_version(
+                std::env::var("RUNPOD_MIN_CUDA_VERSION").ok().as_deref(),
+            ),
         }
     }
 
@@ -58,13 +72,18 @@ impl ComputeProvider for RunPodProvider {
             .ceil()
             .max(40.0) as u32;
 
+        let mut gpu = json!({
+            "id": req.instance_type,
+            "count": 1
+        });
+        if let Some(version) = &self.min_cuda_version {
+            gpu["minCudaVersion"] = json!(version);
+        }
+
         let body = json!({
             "name": format!("ngpu-{}-{}", req.bootstrap.model_id, req.bootstrap.deployment_id),
             "image": req.container_image,
-            "gpu": {
-                "id": req.instance_type,
-                "count": 1
-            },
+            "gpu": gpu,
             "disk": disk_gb,
             // The worker exits with 0 once nobody needs it, and RunPod then deletes the pod. After
             // a failure, such as a download that broke off, it gets three more tries first.
@@ -145,5 +164,35 @@ impl ComputeProvider for RunPodProvider {
             .send()
             .await?;
         read_termination(answer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{test_server::ApiStandIn, tests::sample_request};
+
+    #[tokio::test]
+    async fn a_pod_is_asked_for_on_hosts_that_can_run_the_image() {
+        for (setting, asked_for) in [
+            (None, Some("12.8")),
+            (Some("13.0"), Some("13.0")),
+            // For an image without CUDA
+            (Some(" "), None),
+        ] {
+            let mut api = ApiStandIn::answering("201 Created", r#"{"id":"machine-1"}"#).await;
+            let mut provider = RunPodProvider::new(api.url.clone(), "key".to_string());
+            provider.min_cuda_version = min_cuda_version(setting);
+            provider.spawn(&sample_request()).await.unwrap();
+
+            let request = api.next_request().await;
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let mut gpu = json!({ "id": "gpu", "count": 1 });
+            if let Some(version) = asked_for {
+                gpu["minCudaVersion"] = json!(version);
+            }
+            assert_eq!(body["gpu"], gpu, "{setting:?}");
+        }
     }
 }

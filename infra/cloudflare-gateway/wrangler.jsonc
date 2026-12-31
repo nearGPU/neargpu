@@ -34,4 +34,5 @@
   // - GATEWAY_CLUSTER_TOKEN
   // - GATEWAY_PUBLIC_CONTROL_URL (optional; defaults to incoming HTTPS origin)
   // - WORKER_CONTAINER_IMAGE (optional; CUDA worker container image)
+  // - RUNPOD_MIN_CUDA_VERSION (optional; the CUDA version that this image needs)
 }

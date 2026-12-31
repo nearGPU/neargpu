@@ -44,6 +44,7 @@ export interface GatewayWorkerEnv {
   GATEWAY_CLUSTER_TOKEN?: string;
   GATEWAY_PUBLIC_CONTROL_URL?: string;
   WORKER_CONTAINER_IMAGE?: string;
+  RUNPOD_MIN_CUDA_VERSION?: string;
   S3_ENDPOINT_URL?: string;
 }
 
@@ -67,6 +68,10 @@ export function buildGatewayContainerEnv(
   }
   if (env.WORKER_CONTAINER_IMAGE) {
     vars.WORKER_CONTAINER_IMAGE = env.WORKER_CONTAINER_IMAGE;
+  }
+  // Blank is a value of its own here: the image doesn't use CUDA
+  if (env.RUNPOD_MIN_CUDA_VERSION !== undefined) {
+    vars.RUNPOD_MIN_CUDA_VERSION = env.RUNPOD_MIN_CUDA_VERSION;
   }
   if (env.S3_ENDPOINT_URL) {
     vars.S3_ENDPOINT_URL = env.S3_ENDPOINT_URL;

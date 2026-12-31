@@ -2,7 +2,7 @@
 
 ## 1. RunPod
 
-- [ ] 1.1 Ask RunPod for hosts with at least the CUDA version in `RUNPOD_MIN_CUDA_VERSION` (default `12.8`, blank for no condition), and let the Cloudflare wrapper pass the setting on to the Gateway. Test the request with the default, with another version and with a blank value. Update `docs/api-reference.md` and `docs/cloud-deployment.md`, verifying `bun run check` passes
+- [x] 1.1 Ask RunPod for hosts with at least the CUDA version in `RUNPOD_MIN_CUDA_VERSION` (default `12.8`, blank for no condition), and let the Cloudflare wrapper pass the setting on to the Gateway. Test the request with the default, with another version and with a blank value. Update `docs/api-reference.md` and `docs/cloud-deployment.md`, verifying `bun run check` passes
 
 ## 2. Worker image
 

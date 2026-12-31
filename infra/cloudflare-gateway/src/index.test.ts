@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import gatewayWorker, {
+  buildGatewayContainerEnv,
   type CloudflareContainerControl,
   GATEWAY_CONTAINER_PORT,
   type GatewayWorkerEnv,
@@ -116,6 +117,21 @@ describe("Cloudflare Containers Durable-Object Gateway Wrapper", () => {
     expect(forwardedRequests[0]!.headers.get("upgrade")).toBe("websocket");
     expect(forwardedRequests[0]!.headers.get("x-cluster-token")).toBe("cluster-token-secret-123");
     expect(forwardedRequests[1]!.headers.get("authorization")).toBe("Bearer ngpu_sk_live_test_999");
+  });
+
+  test("passes on which CUDA version the worker image needs, also when it needs none", () => {
+    for (const version of ["13.0", "", undefined]) {
+      const env = {
+        CONTROL_PLANE_URL: "https://cp.example.com",
+        INTERNAL_CONTROL_SECRET: "internal-shared-secret",
+        RUNPOD_MIN_CUDA_VERSION: version,
+      } as GatewayWorkerEnv;
+
+      const vars = buildGatewayContainerEnv(env, "https://gw.example.com");
+
+      expect(vars.RUNPOD_MIN_CUDA_VERSION).toBe(version as string);
+      expect("RUNPOD_MIN_CUDA_VERSION" in vars).toBe(version !== undefined);
+    }
   });
 
   test("names a missing cluster token instead of starting a container that would stop at once", async () => {

@@ -241,6 +241,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 
    - **Authentication:** Pass `--api-key "<RUNPOD_API_KEY>"` (encrypted in PostgreSQL) or set `RUNPOD_API_KEY` on the Gateway as a fallback.
    - **GPU sizing (`--instance-type` on `ngpu deployments create`):** Maps directly to RunPod's `gpu.id` string — for example `"NVIDIA L40S"`, `"NVIDIA RTX A6000"`, `"NVIDIA GeForce RTX 4090"`, or `"NVIDIA H100 80GB HBM3"`.
+   - **CUDA version of the host:** The Gateway asks only for hosts that offer CUDA 12.8 or later, because the worker image needs it. If your own image needs another version, set `RUNPOD_MIN_CUDA_VERSION` on the Gateway, for example to `13.0`. Set it to a blank value if the image doesn't use CUDA.
    - **Container & disk:** Boots `WORKER_CONTAINER_IMAGE` with `gpu.count = 1`, automatically sizes container disk to `max(40 GB, ceil(vramRequiredMb / 1024 * 2))`, and exposes zero inbound ports.
    - **End of a pod:** RunPod deletes the pod by itself once the worker has ended. If the worker failed, RunPod first restarts it up to three times.
 
