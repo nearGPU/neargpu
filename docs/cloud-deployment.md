@@ -105,9 +105,28 @@ Run with `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `INTERNAL_CONT
 
 ---
 
-## 4. Build & Push the CUDA GPU Worker Image
+## 4. The Worker Image for Rented GPUs
 
-Build the worker image (`neargpu-node-agent` on `llama.cpp`'s CUDA server image, zero inbound ports, `WORKER_USE_TUNNEL=1`) for `linux/amd64` GPU hosts and push it to a container registry reachable by your GPU providers. It has to be public, because the Gateway can't pass a registry login to them:
+A rented machine runs the worker from a container image. You don't have to build or name one: the Gateway asks the provider for `ghcr.io/neargpu/worker-cuda:<version>`, with its own version. Every release after 0.2.0 has this image. It is for `linux/amd64` and NVIDIA GPUs, opens no port, and needs a host that offers CUDA 12.8 or later.
+
+Anyone can load it without a login, and check which commit and workflow it was built from:
+
+```bash
+gh attestation verify oci://ghcr.io/neargpu/worker-cuda:X.Y.Z --repo nearGPU/neargpu
+```
+
+The image contains NVIDIA's CUDA software. Whoever uses the image or passes it on accepts the [NVIDIA Deep Learning Container License](https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license) for that part. nearGPU's own part is under the Apache License 2.0, `llama.cpp` is under the MIT License, and Ubuntu's packages have their own licenses.
+
+**Give the first start more time.** The provider first loads the image, a download of 2.7 GB. Then the worker loads the model, and only after that does it join the Gateway. A machine whose worker hasn't joined after 180 seconds is deleted, and a request that waits for it fails after 300. Raise both limits on the Gateway for a large model or a slow host, for example:
+
+```bash
+WORKER_JOIN_TIMEOUT_SEC=900
+COLD_START_TIMEOUT_SEC=900
+```
+
+### Use an image of your own
+
+You need one if you have changed the worker, if you want another `llama.cpp`, or if your Gateway still has version 0.2.0. Build it for `linux/amd64` and push it to a container registry. It has to be public, because the Gateway can't pass a registry login to the providers:
 
 ```bash
 docker buildx build --platform linux/amd64 \
@@ -125,7 +144,11 @@ The Dockerfile names its base images by digest, so the same commit always gives 
 
 They replace the argument `LLAMA_CPP_TAG`, which no longer has an effect.
 
-The image contains NVIDIA's CUDA software. Whoever uses the image or passes it on accepts the [NVIDIA Deep Learning Container License](https://developer.nvidia.com/ngc/nvidia-deep-learning-container-license) for that part. nearGPU's own part is under the Apache License 2.0, `llama.cpp` is under the MIT License, and Ubuntu's packages have their own licenses.
+Then name it on the Gateway:
+
+```bash
+WORKER_CONTAINER_IMAGE=ghcr.io/<org>/neargpu-worker-cuda:latest
+```
 
 Build and push it again whenever you update the Gateway. An older worker still runs, but it does not come back after a broken connection, and it does not report an engine that has crashed.
 
@@ -172,13 +195,12 @@ docker buildx build --platform linux/amd64 \
 
 Required Gateway environment variables across all options:
 
-| Variable                     | Example Value                              | Purpose                                                                      |
-| :--------------------------- | :----------------------------------------- | :--------------------------------------------------------------------------- |
-| `CONTROL_PLANE_URL`          | `https://cp.example.com`                   | Base URL of your deployed Control Plane                                      |
-| `INTERNAL_CONTROL_SECRET`    | `<matching secret>`                        | Authenticates Gateway → Control Plane internal calls & `worker_leases` sync  |
-| `GATEWAY_PUBLIC_CONTROL_URL` | `https://gw.example.com`                   | Public HTTPS URL advertised to remote GPU workers for outbound registration  |
-| `GATEWAY_CLUSTER_TOKEN`      | `<32-byte secret>`                         | Required in `x-cluster-token` header on `/internal/*` and `/internal/tunnel` |
-| `WORKER_CONTAINER_IMAGE`     | `ghcr.io/<org>/neargpu-worker-cuda:latest` | Container image booted on cloud GPU providers                                |
+| Variable                     | Example Value            | Purpose                                                                      |
+| :--------------------------- | :----------------------- | :--------------------------------------------------------------------------- |
+| `CONTROL_PLANE_URL`          | `https://cp.example.com` | Base URL of your deployed Control Plane                                      |
+| `INTERNAL_CONTROL_SECRET`    | `<matching secret>`      | Authenticates Gateway → Control Plane internal calls & `worker_leases` sync  |
+| `GATEWAY_PUBLIC_CONTROL_URL` | `https://gw.example.com` | Public HTTPS URL advertised to remote GPU workers for outbound registration  |
+| `GATEWAY_CLUSTER_TOKEN`      | `<32-byte secret>`       | Required in `x-cluster-token` header on `/internal/*` and `/internal/tunnel` |
 
 ---
 

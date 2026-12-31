@@ -11,7 +11,7 @@
 
 ## 3. Gateway
 
-- [ ] 3.1 Ask for `ghcr.io/neargpu/worker-cuda:<own version>` while `WORKER_CONTAINER_IMAGE` is unset or blank. Test the image that a provider is asked for with and without the setting. Update `docs/api-reference.md` and `docs/cloud-deployment.md`, including the time limits to raise for a first start, verifying `bun run check` passes
+- [x] 3.1 Ask for `ghcr.io/neargpu/worker-cuda:<own version>` while `WORKER_CONTAINER_IMAGE` is unset or blank. Test the image that a provider is asked for with and without the setting. Update `docs/api-reference.md` and `docs/cloud-deployment.md`, including the time limits to raise for a first start, and let the Cloudflare wrapper pass these limits on to the Gateway, verifying `bun run check` passes
 
 ## Workflow follow-up
 

@@ -42,6 +42,8 @@ const NOT_YET: u16 = 1013;
 struct Outside {
     /// What each machine was started with. The provider calls the first one `pod-1`.
     machines: Vec<WorkerBootstrapPayload>,
+    /// The container image that each machine was started from
+    images: Vec<String>,
     /// The provider creates machines, but doesn't answer as long as this is set
     provider_is_slow: bool,
     /// The provider answers create calls with an error
@@ -359,6 +361,7 @@ fn provider(outside: &Arc<Mutex<Outside>>) -> Router {
                 let bootstrap = pod["env"]["WORKER_BOOTSTRAP_JSON"].as_str().unwrap();
                 let id = {
                     let mut outside = created.lock().unwrap();
+                    outside.images.push(pod["image"].as_str().unwrap().into());
                     outside
                         .machines
                         .push(serde_json::from_str(bootstrap).unwrap());
@@ -463,6 +466,19 @@ async fn a_machine_is_recorded_as_soon_as_it_exists() {
     let address = tunnel_to(&machine);
     expected["inferenceBaseUrl"] = json!(address);
     assert_eq!(cloud.lease(&machine, &address).await, expected);
+}
+
+/// Run it with `WORKER_CONTAINER_IMAGE` as well: then the provider is asked for that image.
+#[tokio::test]
+async fn a_machine_starts_from_the_worker_image_of_this_version() {
+    let cloud = Cloud::start().await;
+    let _reply = cloud.gateway.ask(false);
+    cloud.machine(1).await;
+    let expected = std::env::var("WORKER_CONTAINER_IMAGE").unwrap_or_else(|_| {
+        let version = env!("CARGO_PKG_VERSION");
+        format!("ghcr.io/neargpu/worker-cuda:{version}")
+    });
+    assert_eq!(cloud.outside.lock().unwrap().images, [expected]);
 }
 
 #[tokio::test]

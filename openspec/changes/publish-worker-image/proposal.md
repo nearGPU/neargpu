@@ -45,6 +45,6 @@ _(None.)_
 - **Release**: `.github/workflows/release.yml` gets the input `trial_image`, a job that builds and tests the image, and a job that publishes it after the approval. No new secret is stored.
 - **Driver**: `crates/provisioner/src/runpod.rs`. The public types of the library stay as they are.
 - **Gateway**: the default image in `crates/gateway/src/coordinator.rs`.
-- **Cloudflare wrapper**: `infra/cloudflare-gateway/src/index.ts` passes the new setting on.
+- **Cloudflare wrapper**: `infra/cloudflare-gateway/src/index.ts` passes the new setting on, and the two time limits that the guide says to raise for a first start.
 - **License**: the image contains NVIDIA's CUDA libraries. Their license allows this, on conditions that the publisher has to accept: see decision 7 in `design.md`. nearGPU's own license doesn't change.
 - **Docs**: `docs/api-reference.md`, `docs/cloud-deployment.md`, `docs/releasing.md` and `AGENTS.md`.

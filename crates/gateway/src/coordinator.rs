@@ -40,6 +40,18 @@ fn env_timeout_ms(var_name: &str, default_secs: u64) -> u64 {
     secs.saturating_mul(1000)
 }
 
+/// The worker image that is published with this version of the Gateway.
+const DEFAULT_WORKER_IMAGE: &str =
+    concat!("ghcr.io/neargpu/worker-cuda:", env!("CARGO_PKG_VERSION"));
+
+/// Reads the value of `WORKER_CONTAINER_IMAGE`: the image that rented machines are started from.
+fn worker_image(setting: Option<&str>) -> String {
+    match setting.map(str::trim) {
+        None | Some("") => DEFAULT_WORKER_IMAGE.to_string(),
+        Some(image) => image.to_string(),
+    }
+}
+
 /// The idle timeout that holds for all workers if there is one, or else what the deployment says.
 fn idle_timeout_or(configured_sec: u64) -> u64 {
     std::env::var("IDLE_TIMEOUT_OVERRIDE_SEC")
@@ -263,8 +275,7 @@ impl ScaleToZeroCoordinator {
             internal_secret,
             gateway_control_url,
             cluster_token,
-            worker_image: std::env::var("WORKER_CONTAINER_IMAGE")
-                .unwrap_or_else(|_| "ghcr.io/neargpu/node-agent:latest".to_string()),
+            worker_image: worker_image(std::env::var("WORKER_CONTAINER_IMAGE").ok().as_deref()),
             cold_start_timeout_ms: AtomicU64::new(env_timeout_ms("COLD_START_TIMEOUT_SEC", 300)),
             upstream_header_timeout_ms: AtomicU64::new(env_timeout_ms(
                 "UPSTREAM_HEADER_TIMEOUT_SEC",
@@ -1022,4 +1033,20 @@ pub fn compute_prefix_hash(payload: &serde_json::Value) -> u64 {
     let mut arr = [0u8; 8];
     arr.copy_from_slice(&digest[..8]);
     u64::from_le_bytes(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blank_image_setting_counts_as_none() {
+        let published = format!("ghcr.io/neargpu/worker-cuda:{}", env!("CARGO_PKG_VERSION"));
+        for setting in [None, Some(""), Some("  ")] {
+            assert_eq!(worker_image(setting), published);
+        }
+        let own = "registry.example.com/worker:1";
+        assert_eq!(worker_image(Some(own)), own);
+        assert_eq!(worker_image(Some(&format!(" {own}\n"))), own);
+    }
 }

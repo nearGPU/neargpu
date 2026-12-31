@@ -33,6 +33,7 @@
   // - INTERNAL_CONTROL_SECRET
   // - GATEWAY_CLUSTER_TOKEN
   // - GATEWAY_PUBLIC_CONTROL_URL (optional; defaults to incoming HTTPS origin)
-  // - WORKER_CONTAINER_IMAGE (optional; CUDA worker container image)
+  // - WORKER_CONTAINER_IMAGE (optional; defaults to the published image of the Gateway's version)
   // - RUNPOD_MIN_CUDA_VERSION (optional; the CUDA version that this image needs)
+  // - WORKER_JOIN_TIMEOUT_SEC, COLD_START_TIMEOUT_SEC (optional; how long a machine may take to start)
 }

@@ -134,6 +134,22 @@ describe("Cloudflare Containers Durable-Object Gateway Wrapper", () => {
     }
   });
 
+  test("passes on how long a machine may take to start, and leaves the defaults to the Gateway", () => {
+    const secrets = {
+      CONTROL_PLANE_URL: "https://cp.example.com",
+      INTERNAL_CONTROL_SECRET: "internal-shared-secret",
+    } as GatewayWorkerEnv;
+    const limits = { WORKER_JOIN_TIMEOUT_SEC: "900", COLD_START_TIMEOUT_SEC: "1200" };
+
+    const vars = buildGatewayContainerEnv({ ...secrets, ...limits }, "https://gw.example.com");
+    expect(vars).toMatchObject(limits);
+
+    const defaults = buildGatewayContainerEnv(secrets, "https://gw.example.com");
+    for (const name of Object.keys(limits)) {
+      expect(name in defaults).toBe(false);
+    }
+  });
+
   test("names a missing cluster token instead of starting a container that would stop at once", async () => {
     for (const token of [undefined, "", "  "]) {
       let started = 0;
