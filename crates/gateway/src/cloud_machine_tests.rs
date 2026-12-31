@@ -24,18 +24,18 @@ use neargpu_provisioner::aws_ec2::decode_bootstrap_from_user_data_bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     future::pending,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex, Once, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
     sync::oneshot,
     time::{Instant, sleep},
 };
-use tracing::subscriber::DefaultGuard;
 
 /// The WebSocket status code that tells a worker to end.
 const REFUSED: u16 = 1008;
@@ -153,17 +153,19 @@ struct Cloud {
     outside: Arc<Mutex<Outside>>,
 }
 
-/// What the Gateway has logged. A test and its Gateway share one thread, on which no other test runs.
-struct Log {
-    lines: Arc<Mutex<Vec<u8>>>,
-    _until_dropped: DefaultGuard,
+thread_local! {
+    /// What was logged on this thread
+    static LOGGED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-struct LogWriter(Arc<Mutex<Vec<u8>>>);
+/// What the Gateway has logged. A test and its Gateway share one thread, on which no other test runs.
+struct Log;
+
+struct LogWriter;
 
 impl io::Write for LogWriter {
     fn write(&mut self, text: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().write(text)
+        LOGGED.with_borrow_mut(|logged| logged.write(text))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -172,21 +174,22 @@ impl io::Write for LogWriter {
 }
 
 impl Log {
+    /// All tests share one subscriber. `tracing` asks only once whether anybody wants a line. If each test
+    /// had its own subscriber, a thread without one could be asked, and the line would be lost for all.
     fn of_this_test() -> Self {
-        let lines = Arc::<Mutex<Vec<u8>>>::default();
-        let writer = Arc::clone(&lines);
-        let subscriber = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(move || LogWriter(Arc::clone(&writer)))
-            .finish();
-        Self {
-            lines,
-            _until_dropped: tracing::subscriber::set_default(subscriber),
-        }
+        static SUBSCRIBER: Once = Once::new();
+        SUBSCRIBER.call_once(|| {
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(|| LogWriter)
+                .init();
+        });
+        LOGGED.with_borrow_mut(Vec::clear);
+        Self
     }
 
     fn text(&self) -> String {
-        String::from_utf8(self.lines.lock().unwrap().clone()).unwrap()
+        LOGGED.with_borrow(|logged| String::from_utf8(logged.clone()).unwrap())
     }
 }
 
