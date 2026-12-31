@@ -244,6 +244,8 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 
    On RunPod and EC2, a machine ends together with its worker. So if the Gateway stays off, nothing is left running there once the idle timeout has passed, unless your own EC2 image starts the worker without `WORKER_USE_TUNNEL=1`. On Akash, OpenStack and Prime Intellect, only the Gateway deletes machines. If it stays off while machines run there, delete them at the provider yourself.
 
+   The Gateway sends the provider's key to `--endpoint-url`, and with each order also the storage keys. So it follows a redirect only while scheme, host and port stay the same. Any other redirect fails the call, and nothing is sent to the new address. `ngpu fleet` and the Gateway's log name the server that the address leads to. If that is the right one, register the provider again under a new ID with its address, and create its deployments with that ID. Don't change from `https://` to `http://`, because the keys would then travel unencrypted.
+
    #### Provider A — Remote Apple Silicon Standby Pools & Thunderbolt Gangs (`--kind remote-node`)
 
    Pools existing Apple Silicon Macs over outbound WebSocket (`/internal/tunnel`) at `$0/hr` marginal compute cost:

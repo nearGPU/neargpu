@@ -3,14 +3,16 @@ pub mod aws_client;
 pub mod aws_ec2;
 pub mod openstack;
 pub mod prime_intellect;
+mod redirects;
 pub mod runpod;
 mod spawn_error;
 #[cfg(test)]
 mod test_server;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use neargpu_protocol::{ProviderKind, ProviderRecord, WorkerBootstrapPayload};
+pub use redirects::http_client;
 use serde::{Deserialize, Serialize};
 pub use spawn_error::{SpawnError, SpawnFailure};
 use std::time::Duration;
@@ -88,7 +90,7 @@ pub trait ComputeProvider: Send + Sync {
 
 /// The HTTP client of a driver that works without an SDK.
 pub(crate) fn api_client() -> reqwest::Client {
-    reqwest::Client::builder()
+    http_client()
         .timeout(CALL_LIMIT)
         .build()
         .expect("building an HTTP client needs nothing from outside")
@@ -99,7 +101,13 @@ pub(crate) fn read_termination(answer: reqwest::Response) -> Result<Termination>
     if answer.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(Termination::NotKnown);
     }
-    answer.error_for_status()?;
+    let answer = answer.error_for_status()?;
+    // A redirect without a usable address is an answer too, but it confirms nothing
+    let status = answer.status();
+    ensure!(
+        status.is_success(),
+        "the provider has answered with status {status}"
+    );
     Ok(Termination::Accepted)
 }
 
@@ -369,6 +377,118 @@ mod tests {
                 None,
             ];
             assert_eq!(outcomes, expected, "{kind:?}");
+        }
+    }
+
+    /// Every answer with which a server sends a request on to another address.
+    const REDIRECTS: [&str; 5] = [
+        "301 Moved Permanently",
+        "302 Found",
+        "303 See Other",
+        "307 Temporary Redirect",
+        "308 Permanent Redirect",
+    ];
+
+    #[tokio::test]
+    async fn no_call_goes_on_to_another_server() {
+        let mut calls = Vec::new();
+        for kind in CLOUDS {
+            for status in REDIRECTS {
+                for call in ["spawn", "status", "terminate"] {
+                    let kind = kind.clone();
+                    calls.push(tokio::spawn(async move {
+                        let mut other = ApiStandIn::answering("200 OK", r#"{"id":"pod-1"}"#).await;
+                        let redirect = format!("{status}\r\nLocation: {}/pods?hidden", other.url);
+                        let api = ApiStandIn::answering(&redirect, "").await;
+                        let (provider, machine) = cloud_at(&kind, &api.url).await;
+                        let error = match call {
+                            "spawn" => {
+                                let error = provider.spawn(&sample_request()).await.unwrap_err();
+                                assert_eq!(error.failure, SpawnFailure::NoClearAnswer);
+                                format!("{error:#}")
+                            }
+                            "status" => {
+                                format!("{:#}", provider.status(&machine).await.unwrap_err())
+                            }
+                            _ => format!("{:#}", provider.terminate(&machine).await.unwrap_err()),
+                        };
+                        let problem = format!("{kind:?}: {call} after {status}: {error}");
+                        let named = error.contains(&format!("it leads to {}, ", other.url));
+                        assert!(named && !error.contains("hidden"), "{problem}");
+                        assert_eq!(other.other_requests(), 0, "{problem}");
+                    }));
+                }
+            }
+        }
+        for call in calls {
+            call.await.unwrap();
+        }
+    }
+
+    /// The drivers that work without a library of the provider. The one for EC2 follows no redirect.
+    fn rest_clouds() -> impl Iterator<Item = ProviderKind> {
+        CLOUDS
+            .into_iter()
+            .filter(|kind| *kind != ProviderKind::AwsEc2)
+    }
+
+    #[tokio::test]
+    async fn a_deletion_follows_a_redirect_within_the_api() {
+        for kind in rest_clouds() {
+            for status in REDIRECTS {
+                let redirect = format!("{status}\r\nLocation: /moved/machine-1/");
+                let answers = [(redirect.as_str(), ""), ("204 No Content", "")];
+                let mut api = ApiStandIn::answering_in_turn(&answers).await;
+                let (provider, machine) = cloud_at(&kind, &api.url).await;
+                let answer = provider.terminate(&machine).await.unwrap();
+                assert_eq!(answer, Termination::Accepted, "{kind:?}: {status}");
+
+                let first = api.next_request().await;
+                assert!(first.starts_with("DELETE "), "{kind:?}: {first}");
+                let second = api.next_request().await;
+                // With 303, the machine is already deleted, and the address tells more about it
+                let method = if status.starts_with("303") {
+                    "GET"
+                } else {
+                    "DELETE"
+                };
+                let start = format!("{method} /moved/machine-1/ ");
+                assert!(second.starts_with(&start), "{kind:?}: {status}: {second}");
+                assert!(second.contains(LOGIN), "{kind:?}: {status}: {second}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deletion_is_not_confirmed_by_a_redirect_that_leads_nowhere() {
+        for kind in CLOUDS {
+            for answer in [
+                "302 Found",
+                "302 Found\r\nLocation: ",
+                "302 Found\r\nLocation: http://",
+                "300 Multiple Choices",
+                "304 Not Modified",
+            ] {
+                let api = ApiStandIn::answering(answer, "").await;
+                let (provider, machine) = cloud_at(&kind, &api.url).await;
+                let answered = provider.terminate(&machine).await;
+                assert!(answered.is_err(), "{kind:?}: {answer}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redirects_that_never_end_are_followed_ten_times() {
+        for kind in rest_clouds() {
+            let answer = "307 Temporary Redirect\r\nLocation: /once-more";
+            let mut api = ApiStandIn::answering(answer, "").await;
+            let (provider, machine) = cloud_at(&kind, &api.url).await;
+            let error = provider.terminate(&machine).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("too many redirects"),
+                "{error:#}"
+            );
+            assert_eq!(api.other_requests(), 11, "{kind:?}");
         }
     }
 

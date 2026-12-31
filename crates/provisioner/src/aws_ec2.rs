@@ -2,6 +2,7 @@ use crate::{
     CALL_LIMIT, CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnError,
     SpawnFailure, SpawnWorkerRequest, Termination,
     aws_client::{AwsEndpointOptions, build_ec2_client_with_credentials},
+    redirects::leads_to,
     spawn_error::{describe, without_secrets},
 };
 use anyhow::{Context, Result, anyhow};
@@ -14,6 +15,7 @@ use aws_sdk_ec2::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use neargpu_protocol::{ProviderKind, ProviderRuntimeCredentials, WorkerBootstrapPayload};
+use reqwest::Url;
 use tracing::info;
 
 const BOOTSTRAP_MARKER_PREFIX: &str = "# WORKER_BOOTSTRAP_B64=";
@@ -71,12 +73,27 @@ pub struct AwsEc2Provider {
     keys: Vec<String>,
 }
 
+/// The error of a call. The library follows no redirect, but its error doesn't say where one leads.
+fn explained<E>(err: SdkError<E>) -> anyhow::Error
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let redirect = err
+        .raw_response()
+        .filter(|answer| matches!(answer.status().as_u16(), 300..400));
+    let address = redirect.and_then(|answer| answer.headers().get("location"));
+    match address.map(Url::parse) {
+        Some(Ok(address)) => anyhow!("the answer is a redirect: {}", leads_to(&address)),
+        _ => err.into(),
+    }
+}
+
 /// Why `RunInstances` has failed. The library has repeated the call by then, if that can help.
 fn read_failure(err: SdkError<RunInstancesError>, secrets: &[&str]) -> SpawnError {
     let status = err.raw_response().map(|answer| answer.status().as_u16());
     let Some(status @ 400..) = status else {
         let timed_out = matches!(err, SdkError::TimeoutError(_));
-        return SpawnError::unanswered(timed_out, err, secrets);
+        return SpawnError::unanswered(timed_out, explained(err), secrets);
     };
     let clean = |text: &str| without_secrets(text, secrets);
     SpawnError {
@@ -227,6 +244,7 @@ impl ComputeProvider for AwsEc2Provider {
             .instance_ids(&handle.instance_id)
             .send()
             .await
+            .map_err(explained)
             .context("ec2:DescribeInstances failed")?;
 
         for res in resp.reservations() {
@@ -258,7 +276,9 @@ impl ComputeProvider for AwsEc2Provider {
         {
             return Ok(Termination::NotKnown);
         }
-        answer.context("ec2:TerminateInstances failed")?;
+        answer
+            .map_err(explained)
+            .context("ec2:TerminateInstances failed")?;
         info!(instance_id = %handle.instance_id, "terminated EC2 GPU worker instance");
         Ok(Termination::Accepted)
     }
