@@ -39,6 +39,7 @@ A login ends after seven days without use. `ngpu` then asks you to run `ngpu log
 - `ngpu keys list | create | revoke` — Issue model-scoped and provider-pinned `ngpu_sk_...` API keys
 - `ngpu node join` — Join a standby GPU machine or Thunderbolt `gang://` rank outbound over WebSocket
 - `ngpu fleet` & `ngpu usage` — Inspect warm workers, standby nodes and rented machines, see why a start has failed, and compare cached prompt tokens, TTFT, and `tok/s` by model, provider, or engine
+- `ngpu config` — Show the configuration file, the addresses in use, and whether there is a login
 
 ## Documentation
 

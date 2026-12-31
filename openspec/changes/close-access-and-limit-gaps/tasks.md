@@ -15,7 +15,7 @@
 
 ## 3. Input and output of `ngpu`
 
-- [ ] 3.1 Give each command a table of its flags, and refuse everything else before anything is sent or started. Test a mistyped flag, a flag of another command, a missing and an empty value, a list of commas, a value for a switch, `10m`, `1.9` and `-5` where a whole number belongs, a word too many, a password and an `--extra-arg` with a dash at the beginning, and `--help`. Check every `ngpu` command in the guides against the tables. Update `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 3.1 Give each command a table of its flags, and refuse everything else before anything is sent or started. Test a mistyped flag, a flag of another command, a missing and an empty value, a list of commas, a value for a switch, `10m`, `1.9` and `-5` where a whole number belongs, a word too many, a password and an `--extra-arg` with a dash at the beginning, and `--help`. Check every `ngpu` command in the guides against the tables. Update `docs/api-reference.md`, verifying `bun run check` passes
 - [ ] 3.2 Replace control characters in every value that `ngpu` prints, and in its errors. Test every list with a name that contains U+001B, U+009B, U+202E, a tab and a line break, an error of the Control Plane and of the Gateway, the device login, and that `--json` stays as it is. Update `docs/api-reference.md`, verifying `bun run check` passes
 
 ## Workflow follow-up

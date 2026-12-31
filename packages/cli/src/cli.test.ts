@@ -1078,6 +1078,10 @@ describe("@neargpu/cli (`ngpu`)", () => {
         "--json",
       ]);
       expect(ftRes.code).toBe(0);
+      expect(JSON.parse(spawned[3]!.cmd[2]!)).toMatchObject({
+        kind: "finetune",
+        params: { epochs: 2, learningRate: 0.00001 },
+      });
 
       // 5. Gate promotion (`ngpu adapt gate`) for both passing and failing candidates
       const baseScPath = join(tmp, "baseline.json");
