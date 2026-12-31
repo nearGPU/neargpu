@@ -1,8 +1,10 @@
+mod attempts;
 mod leases;
 mod machines;
 
 use crate::tunnel::TunnelRegistry;
 use anyhow::{Context, Result, anyhow};
+use attempts::FailedAttempt;
 use dashmap::DashMap;
 pub use machines::MachineTiming;
 use machines::{CloudMachine, FleetMachineSnapshot, MachineState};
@@ -160,6 +162,8 @@ struct ModelSlot {
     workers: Vec<Arc<WarmWorker>>,
     default_primary_provider_id: Option<String>,
     targets: HashMap<Option<String>, TargetProvisionState>,
+    /// What has not worked at the last start, even if that start has succeeded in the end
+    failed_attempts: Vec<FailedAttempt>,
     notify: Arc<Notify>,
 }
 
@@ -169,6 +173,7 @@ impl Default for ModelSlot {
             workers: Vec::new(),
             default_primary_provider_id: None,
             targets: HashMap::new(),
+            failed_attempts: Vec::new(),
             notify: Arc::new(Notify::new()),
         }
     }
@@ -349,13 +354,18 @@ impl ScaleToZeroCoordinator {
             credentials: None,
             s3_endpoint_url: None,
         };
-        let bootstrap = WorkerBootstrapPayload {
-            join_token,
-            ..bootstrap
+        let order = SpawnWorkerRequest {
+            worker_id: format!("wrk-{}", Uuid::new_v4()),
+            instance_type: "gpu".to_string(),
+            vram_required_mb: bootstrap.vram_required_mb,
+            container_image: self.worker_image.clone(),
+            bootstrap: WorkerBootstrapPayload {
+                join_token,
+                ..bootstrap
+            },
         };
-        let worker_id = format!("wrk-{}", Uuid::new_v4());
-        let machine = CloudMachine::new(worker_id.clone(), bootstrap, provider, None, 4, 600);
-        self.machines.insert(worker_id, machine);
+        let machine = CloudMachine::new(&order, provider, None, 4, 600);
+        self.machines.insert(order.worker_id, machine);
     }
 
     fn slot_for(&self, model_id: &str) -> Arc<Mutex<ModelSlot>> {
@@ -672,8 +682,6 @@ impl ScaleToZeroCoordinator {
 
         let target_key = target_provider.map(str::to_string);
         let max_replicas = topo.deployment.max_replicas.max(1) as usize;
-        let max_concurrent = topo.deployment.max_concurrent_per_worker.max(1) as usize;
-        let idle_override = idle_timeout_or(topo.deployment.idle_timeout_sec);
 
         {
             let slot = self.slot_for(&topo.model.id);
@@ -692,6 +700,29 @@ impl ScaleToZeroCoordinator {
             let ts = guard.target_state_mut(&target_key);
             ts.max_replicas = max_replicas;
         }
+
+        let mut failed = Vec::new();
+        let result = self
+            .go_through_providers(topo, target_provider, scale_out, &mut failed)
+            .await;
+        // Before the waiting requests hear of an error, because it refers the operator to this list
+        self.slot_for(model_id).lock().await.failed_attempts = failed;
+        result
+    }
+
+    /// Asks one provider after the other for a worker, until one has started it or nobody needs it any
+    /// more. Adds to `failed` what has not worked.
+    async fn go_through_providers(
+        self: &Arc<Self>,
+        topo: ResolvedDeploymentTopology,
+        target_provider: Option<&str>,
+        scale_out: bool,
+        failed: &mut Vec<FailedAttempt>,
+    ) -> Result<()> {
+        let target_key = target_provider.map(str::to_string);
+        let max_replicas = topo.deployment.max_replicas.max(1) as usize;
+        let max_concurrent = topo.deployment.max_concurrent_per_worker.max(1) as usize;
+        let idle_override = idle_timeout_or(topo.deployment.idle_timeout_sec);
 
         // Build deduplicated ordered candidate chain, preferring any configured `remote-node`
         // standby pool first before failing over across cloud providers in exact configured order.
@@ -734,8 +765,6 @@ impl ScaleToZeroCoordinator {
             .chain(topo.deployment.fallback_instance_types)
             .filter(|name| seen_types.insert(name.clone()))
             .collect();
-
-        let mut attempt_errors: Vec<String> = Vec::new();
 
         for candidate in ordered_candidates {
             let cand_creds = candidate.credentials.as_ref();
@@ -819,13 +848,10 @@ impl ScaleToZeroCoordinator {
                         // An engine may have stopped again already. A worker that ends is taken out of the
                         // slot under this lock, so checking here means that it cannot be added afterwards.
                         if !self.tunnels.has_standby_worker(&worker_id) {
-                            let msg = format!(
-                                "provider '{}' (remote-node) standby wake failed: \
-                                 an engine stopped right after its start",
-                                candidate.id
-                            );
-                            warn!(model_id = %topo.model.id, "{}", msg);
-                            attempt_errors.push(msg);
+                            let err = "an engine stopped right after its start";
+                            let attempt = FailedAttempt::new(&candidate, None, err);
+                            warn!(model_id = %topo.model.id, "{attempt:#}");
+                            failed.push(attempt);
                             continue;
                         }
                         guard.workers.push(Arc::new(WarmWorker {
@@ -851,21 +877,19 @@ impl ScaleToZeroCoordinator {
                         return Ok(());
                     }
                     Ok(None) => {
-                        let msg = format!(
-                            "provider '{}' (remote-node): no connected idle standby node with >= {} MiB VRAM",
-                            candidate.id, topo.model.vram_required_mb
+                        let err = format!(
+                            "no connected idle standby node with >= {} MiB VRAM",
+                            topo.model.vram_required_mb
                         );
-                        info!(model_id = %topo.model.id, "{}", msg);
-                        attempt_errors.push(msg);
+                        let attempt = FailedAttempt::new(&candidate, None, err);
+                        info!(model_id = %topo.model.id, "{attempt:#}");
+                        failed.push(attempt);
                         continue;
                     }
                     Err(err) => {
-                        let msg = format!(
-                            "provider '{}' (remote-node) standby wake failed: {err}",
-                            candidate.id
-                        );
-                        warn!(model_id = %topo.model.id, "{}", msg);
-                        attempt_errors.push(msg);
+                        let attempt = FailedAttempt::new(&candidate, None, err);
+                        warn!(model_id = %topo.model.id, "{attempt:#}");
+                        failed.push(attempt);
                         continue;
                     }
                 }
@@ -874,20 +898,19 @@ impl ScaleToZeroCoordinator {
             if !self.knows_earlier_machines()
                 && let Err(err) = self.ensure_earlier_machines_known().await
             {
-                attempt_errors.push(format!(
-                    "no cloud machine can start before the machines of an earlier run are known: {err}"
-                ));
+                let err = err.context(
+                    "no cloud machine can start before the machines of an earlier run are known",
+                );
+                failed.push(FailedAttempt::new(&candidate, None, err));
                 break;
             }
             let provider = match build_provider_from_record(&candidate).await {
                 Ok(p) => p,
                 Err(err) => {
-                    let msg = format!(
-                        "provider '{}' ({:?}) client init failed: {err}",
-                        candidate.id, candidate.kind
-                    );
-                    warn!(model_id = %topo.model.id, "{}", msg);
-                    attempt_errors.push(msg);
+                    let err = err.context("failed building the provider's client");
+                    let attempt = FailedAttempt::new(&candidate, None, err);
+                    warn!(model_id = %topo.model.id, "{attempt:#}");
+                    failed.push(attempt);
                     continue;
                 }
             };
@@ -910,32 +933,27 @@ impl ScaleToZeroCoordinator {
                 // Each order has an ID of its own, because the provider takes the same one for a repeated
                 // order. The token goes with it, so that only the worker of this machine can join.
                 let worker_id = format!("wrk-{}", Uuid::new_v4());
-                let bootstrap = WorkerBootstrapPayload {
-                    worker_id: Some(worker_id.clone()),
-                    join_token: Uuid::new_v4().to_string(),
-                    ..bootstrap.clone()
+                let order = SpawnWorkerRequest {
+                    worker_id: worker_id.clone(),
+                    instance_type: instance_type.clone(),
+                    vram_required_mb: topo.model.vram_required_mb,
+                    container_image: self.worker_image.clone(),
+                    bootstrap: WorkerBootstrapPayload {
+                        worker_id: Some(worker_id.clone()),
+                        join_token: Uuid::new_v4().to_string(),
+                        ..bootstrap.clone()
+                    },
                 };
                 let machine = CloudMachine::new(
-                    worker_id.clone(),
-                    bootstrap.clone(),
+                    &order,
                     candidate.clone(),
                     target_key.clone(),
                     max_concurrent,
                     idle_override,
                 );
-                self.machines
-                    .insert(worker_id.clone(), Arc::clone(&machine));
+                self.machines.insert(worker_id, Arc::clone(&machine));
 
-                let err = match provider
-                    .spawn(&SpawnWorkerRequest {
-                        worker_id,
-                        instance_type: instance_type.clone(),
-                        vram_required_mb: topo.model.vram_required_mb,
-                        container_image: self.worker_image.clone(),
-                        bootstrap,
-                    })
-                    .await
-                {
+                let err = match provider.spawn(&order).await {
                     Ok(handle) => {
                         info!(
                             model_id = %topo.model.id,
@@ -957,11 +975,7 @@ impl ScaleToZeroCoordinator {
                     error = %format!("{err:#}"),
                     "the provider has not created a machine"
                 );
-                // Clients get to see this, so it leaves out what the provider says about the account
-                attempt_errors.push(format!(
-                    "provider '{}' ({:?}), '{instance_type}': {err}",
-                    candidate.id, candidate.kind
-                ));
+                failed.push(FailedAttempt::new(&candidate, Some(instance_type), &err));
                 // Otherwise the next type would get the same answer, or there may be a machine already
                 if err.failure != SpawnFailure::InstanceTypeRefused {
                     break;
@@ -969,9 +983,11 @@ impl ScaleToZeroCoordinator {
             }
         }
 
+        // Clients get to see this, so it leaves out what a provider says about the account
+        let attempts: Vec<String> = failed.iter().map(FailedAttempt::to_string).collect();
         Err(anyhow!(
-            "all candidate providers failed: {}",
-            attempt_errors.join("; ")
+            "all candidate providers failed: {}. The operator can find out more with `ngpu fleet`.",
+            attempts.join("; ")
         ))
     }
 

@@ -528,7 +528,7 @@ async fn a_gang_start_fails_when_a_member_that_was_ready_goes_away() {
         let (_, body) = finished(reply).await;
         assert!(
             body.contains(
-                "failed: gang member 'mac-1' failed booting engine: tunnel disconnected; \
+                "(remote-node): gang member 'mac-1' failed booting engine: tunnel disconnected; \
                  still starting: 'mac-0'"
             ),
             "{body}"

@@ -148,6 +148,27 @@ fn recorded(instance_id: &str) -> (String, bool) {
     (instance_id.to_string(), true)
 }
 
+/// An order that `cloud` has refused, as the fleet shows it.
+fn refused(instance_type: &str, status: &str) -> Value {
+    json!({
+        "modelId": "model-1",
+        "providerId": "cloud",
+        "providerKind": "runpod",
+        "instanceType": instance_type,
+        "reason": format!("{status}: no capacity for account-1"),
+    })
+}
+
+/// The failed attempts that the fleet shows, without their age.
+fn failed_attempts(fleet: &Value) -> Vec<Value> {
+    let mut attempts = fleet["failedAttempts"].as_array().unwrap().clone();
+    for attempt in &mut attempts {
+        let age = attempt.as_object_mut().unwrap().remove("agoMs").unwrap();
+        assert!(age.as_u64().unwrap() < 60_000, "{age}");
+    }
+    attempts
+}
+
 struct Cloud {
     gateway: TestGateway,
     outside: Arc<Mutex<Outside>>,
@@ -369,6 +390,19 @@ impl Cloud {
                 return machines;
             }
             assert!(Instant::now() < deadline, "not {states:?}: {machines:?}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until the fleet shows so many failed attempts, and returns them without their age.
+    async fn failed(&self, count: usize) -> Vec<Value> {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let attempts = failed_attempts(&self.fleet().await);
+            if attempts.len() == count {
+                return attempts;
+            }
+            assert!(Instant::now() < deadline, "not {count}: {attempts:?}");
             sleep(Duration::from_millis(10)).await;
         }
     }
@@ -854,6 +888,12 @@ async fn no_machine_is_rented_before_the_earlier_ones_are_known() {
     assert_eq!(status, 503, "{body}");
     assert!(body.contains("machines of an earlier run"), "{body}");
     assert!(!body.contains("http://"), "{body}");
+    // The operator learns more: what has gone wrong with which address
+    let attempt = cloud.failed(1).await.remove(0);
+    let reason = attempt["reason"].as_str().unwrap();
+    assert!(reason.contains("machines of an earlier run"), "{reason}");
+    assert!(reason.contains("http://"), "{reason}");
+    assert_eq!(attempt.get("instanceType"), None);
     assert_eq!(cloud.stranger().await.closed().await, Some(NOT_YET));
 
     // But the next request does, and gets the worker that has been running all the time
@@ -1050,9 +1090,92 @@ async fn no_further_type_is_ordered_once_another_worker_has_joined() {
     assert_eq!(finished(reply).await.0, 200);
     named.await.unwrap().unwrap();
     cloud.set(|outside| outside.provider_is_slow = false);
-    cloud.shown("ready").await;
-    sleep(Duration::from_millis(200)).await;
+    let expected = refused("gpu-a", "400 Bad Request");
+    assert_eq!(cloud.failed(1).await, [expected]);
     assert_eq!(cloud.orders(), ["cloud: gpu-a", "cloud: gpu-a"]);
+}
+
+#[tokio::test]
+async fn the_fleet_shows_the_failed_attempts_of_the_last_start() {
+    let outside = Outside {
+        instance_types: vec!["gpu-a", "gpu-b"],
+        refusals: [("cloud: gpu-a", 400), ("cloud: gpu-b", 409)].into(),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let (status, body) = finished(cloud.gateway.ask(false)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("`ngpu fleet`"), "{body}");
+    // Whoever looks there at once finds everything already
+    let sold_out = refused("gpu-a", "400 Bad Request");
+    let expected = [sold_out.clone(), refused("gpu-b", "409 Conflict")];
+    assert_eq!(failed_attempts(&cloud.fleet().await), expected);
+    sleep(Duration::from_millis(100)).await;
+    let age = &cloud.fleet().await["failedAttempts"][0]["agoMs"];
+    assert!(age.as_u64().unwrap() >= 100, "{age}");
+
+    // The next start gets the second type
+    cloud.set(|outside| outside.refusals = [("cloud: gpu-a", 400)].into());
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(4).await;
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    assert_eq!(cloud.failed(1).await, [sold_out]);
+    assert_eq!(cloud.shown("ready").await["instanceType"], "gpu-b");
+
+    // And the one after it gets the first
+    cloud.set(|outside| outside.refusals.clear());
+    cloud.let_idle("model-1").await;
+    cloud.lease_gone(&machine).await;
+    let _reply = cloud.gateway.ask(false);
+    cloud.failed(0).await;
+    assert_eq!(cloud.shown("starting").await["instanceType"], "gpu-a");
+}
+
+#[tokio::test]
+async fn the_fleet_shows_that_no_mac_was_free() {
+    let outside = Outside {
+        fallback: Some(ProviderKind::RemoteNode),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let _reply = cloud.gateway.ask(false);
+    cloud.machine(1).await;
+    let expected = json!({
+        "modelId": "model-1",
+        "providerId": "other",
+        "providerKind": "remote-node",
+        "reason": "no connected idle standby node with >= 1024 MiB VRAM",
+    });
+    assert_eq!(cloud.failed(1).await, [expected]);
+}
+
+#[tokio::test]
+async fn a_request_that_needs_no_start_keeps_the_failed_attempts() {
+    let outside = Outside {
+        instance_types: vec!["gpu-a", "gpu-b"],
+        refusals: [("cloud: gpu-a", 400)].into(),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let coordinator = Arc::clone(&cloud.gateway.coordinator);
+    let named = tokio::spawn(async move {
+        let worker = coordinator.acquire_worker_for_target("model-1", Some("cloud"), 0);
+        worker.await.map(drop)
+    });
+    let machine = cloud.machine(2).await;
+    let mut worker = cloud.join(&machine).await;
+    named.await.unwrap().unwrap();
+    let expected = [refused("gpu-a", "400 Bad Request")];
+    assert_eq!(cloud.failed(1).await, expected);
+
+    // Only now the Gateway learns that this is the worker of the deployment's own provider
+    let reply = cloud.gateway.ask(false);
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    assert_eq!(failed_attempts(&cloud.fleet().await), expected);
+    assert_eq!(cloud.orders().len(), 2);
 }
 
 #[tokio::test]
@@ -1141,6 +1264,7 @@ async fn the_fleet_shows_a_machine_from_its_creation_until_it_is_gone() {
         "modelId": "model-1",
         "providerId": "cloud",
         "providerKind": "runpod",
+        "instanceType": "gpu",
         "state": "starting",
     });
     assert_eq!(cloud.shown("starting").await, expected);
@@ -1523,7 +1647,8 @@ async fn a_worker_returns_after_a_restart_of_the_gateway() {
 
     // Another Gateway that knows only what the first one has written
     let after = Cloud::start_with(with_leases([lease.clone()]), quick()).await;
-    after.shown("reconnecting").await;
+    let shown = after.shown("reconnecting").await;
+    assert_eq!(shown.get("instanceType"), None);
     let reply = after.gateway.ask(false);
     let mut worker = after.join(&machine).await;
     worker.answer_request().await;

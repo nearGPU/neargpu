@@ -105,6 +105,7 @@ impl ScaleToZeroCoordinator {
             provider_id: field("providerId"),
             provider_kind: None,
             provider_instance_id: Some(field("providerInstanceId")),
+            instance_type: None,
             state: MachineState::Deleting,
             deletion_error: None,
         };

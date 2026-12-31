@@ -11,7 +11,9 @@ use neargpu_protocol::{
     EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderKind, ProviderRecord,
     WorkerBootstrapPayload,
 };
-use neargpu_provisioner::{InstanceHandle, Termination, build_provider_from_record};
+use neargpu_provisioner::{
+    InstanceHandle, SpawnWorkerRequest, Termination, build_provider_from_record,
+};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
@@ -138,6 +140,9 @@ pub struct FleetMachineSnapshot {
     /// Missing until the provider has answered the create call
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_instance_id: Option<String>,
+    /// Missing if an earlier run of the gateway has ordered the machine
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_type: Option<String>,
     pub state: MachineState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletion_error: Option<String>,
@@ -153,6 +158,8 @@ pub(super) struct CloudMachine {
     pub(super) deployment_id: Option<String>,
     pub(super) model_id: String,
     pub(super) engine: Option<EngineKind>,
+    /// What this gateway has ordered. The lease doesn't say it.
+    instance_type: Option<String>,
     pub(super) provider: ProviderRecord,
     /// The provider that a request has to ask for, as in `model@provider`, to get this machine
     pub(super) explicit_target: Option<String>,
@@ -168,18 +175,19 @@ pub(super) struct CloudMachine {
 impl CloudMachine {
     /// A machine that the provider is about to create.
     pub(super) fn new(
-        worker_id: String,
-        bootstrap: WorkerBootstrapPayload,
+        order: &SpawnWorkerRequest,
         provider: ProviderRecord,
         explicit_target: Option<String>,
         max_concurrent: usize,
         idle_timeout_sec: u64,
     ) -> Arc<Self> {
+        let bootstrap = order.bootstrap.clone();
         Arc::new(Self {
-            worker_id,
+            worker_id: order.worker_id.clone(),
             deployment_id: Some(bootstrap.deployment_id.clone()),
             model_id: bootstrap.model_id.clone(),
             engine: Some(bootstrap.engine.clone()),
+            instance_type: Some(order.instance_type.clone()),
             provider,
             explicit_target,
             max_concurrent,
@@ -209,6 +217,7 @@ impl CloudMachine {
             deployment_id: lease.deployment_id,
             model_id: lease.model_id,
             engine: lease.engine,
+            instance_type: None,
             provider,
             explicit_target,
             max_concurrent,
@@ -253,6 +262,7 @@ impl CloudMachine {
             provider_id: self.provider.id.clone(),
             provider_kind: Some(self.provider.kind.clone()),
             provider_instance_id: progress.instance.map(|instance| instance.id),
+            instance_type: self.instance_type.clone(),
             state: progress.state,
             deletion_error: progress.deletion_error,
         }

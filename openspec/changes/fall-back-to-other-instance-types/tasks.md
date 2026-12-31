@@ -11,7 +11,7 @@
 ## 3. Gateway
 
 - [x] 3.1 Go through the instance types of a deployment at each cloud provider, with a worker ID and a join token for each order, and a check before each one whether the machine is still needed. Name every type that was tried in the reply of a failed start. Test a sold-out first type, a list that is sold out completely, `402`, a provider without a clear answer, RunPod and EC2 in one deployment, a name that appears twice, and a worker that joins in between. Update `docs/api-reference.md`, verifying `bun run check` passes
-- [ ] 3.2 Show the failed attempts of each model's last start and the instance type of each rented machine in `GET /internal/fleet`, and refer to `ngpu fleet` in the reply of a failed start. Test a failed start, one that worked with the second type, and the one after it. Update `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 3.2 Show the failed attempts of each model's last start and the instance type of each rented machine in `GET /internal/fleet`, and refer to `ngpu fleet` in the reply of a failed start. Test a failed start, one that worked with the second type, and the one after it. Update `docs/api-reference.md`, verifying `bun run check` passes
 
 ## 4. CLI and guide
 

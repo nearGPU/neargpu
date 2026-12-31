@@ -15,6 +15,19 @@ pub enum ProviderKind {
     RemoteNode,
 }
 
+impl ProviderKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::AwsEc2 => "aws-ec2",
+            Self::Akash => "akash",
+            Self::Openstack => "openstack",
+            Self::PrimeIntellect => "prime-intellect",
+            Self::Runpod => "runpod",
+            Self::RemoteNode => "remote-node",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum EngineKind {
@@ -416,6 +429,20 @@ pub enum GatewayToNodeFrame {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_kind_of_provider_has_the_same_name_in_a_text_as_in_json() {
+        for kind in [
+            ProviderKind::AwsEc2,
+            ProviderKind::Akash,
+            ProviderKind::Openstack,
+            ProviderKind::PrimeIntellect,
+            ProviderKind::Runpod,
+            ProviderKind::RemoteNode,
+        ] {
+            assert_eq!(json!(kind), kind.as_str());
+        }
+    }
 
     #[test]
     fn a_deployment_from_an_older_control_plane_has_no_fallback_instance_types() {
