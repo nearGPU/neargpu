@@ -7,7 +7,7 @@
 ## 2. Worker image
 
 - [x] 2.1 Build the worker image from fixed inputs: base images and compiler by digest, `cargo build --locked`, no `apt-get`. Replace the health check, the listen address and the labels that it inherits. Update `docs/cloud-deployment.md` with the new build arguments and the licenses in the image, verifying `docker buildx build --check` and `bun run check` pass
-- [ ] 2.2 Add the jobs `worker-image` and `publish-image` and the input `trial_image` to `release.yml`. Update `docs/releasing.md`, also with how to move to newer base images, and `AGENTS.md`, verifying that a dry run from a branch passes and publishes nothing, and that the job fails when the CUDA version of the image and the default of the driver differ
+- [x] 2.2 Add the jobs `worker-image` and `publish-image` and the input `trial_image` to `release.yml`. Update `docs/releasing.md`, also with how to move to newer base images, and `AGENTS.md`, verifying that a dry run from a branch passes and publishes nothing, and that the job fails when the CUDA version of the image and the default of the driver differ
 
 ## 3. Gateway
 
