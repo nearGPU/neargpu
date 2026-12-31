@@ -13,6 +13,7 @@ use axum::{
     extract::{Form, Path, Request},
     http::StatusCode,
     middleware::{Next, from_fn},
+    response::IntoResponse,
     routing::{delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -44,7 +45,7 @@ const NOT_YET: u16 = 1013;
 
 /// What the provider and the Control Plane have got to see, and how they are to answer.
 #[derive(Default)]
-struct Outside {
+pub(crate) struct Outside {
     /// What each machine was started with, or would have been if the provider had not refused the order.
     /// The machine of the first order is called `pod-1`.
     machines: Vec<WorkerBootstrapPayload>,
@@ -73,8 +74,15 @@ struct Outside {
     leases_unreadable: bool,
     /// The Control Plane cannot decrypt the credentials of the provider
     credentials_unreadable: bool,
+    /// The address of each question about a deployment, or about anything else that a Gateway does not ask
+    /// all the time
+    pub(crate) lookups: Vec<String>,
     /// What the Control Plane waits for before it answers the next question about a deployment
-    deployment_waits_for: Option<oneshot::Receiver<()>>,
+    pub(crate) deployment_waits_for: Option<oneshot::Receiver<()>>,
+    /// The Control Plane takes every name for `model-1`, and every provider for `cloud`
+    pub(crate) mixes_names_up: bool,
+    /// The Control Plane cannot answer questions about deployments
+    deployments_unreadable: bool,
     /// How many machines a model can have side by side, at least one
     replicas: u32,
     /// The instance types of the deployment in their order. Without any here, there is only `gpu`.
@@ -169,8 +177,8 @@ fn failed_attempts(fleet: &Value) -> Vec<Value> {
     attempts
 }
 
-struct Cloud {
-    gateway: TestGateway,
+pub(crate) struct Cloud {
+    pub(crate) gateway: TestGateway,
     outside: Arc<Mutex<Outside>>,
 }
 
@@ -225,7 +233,7 @@ fn quick() -> MachineTiming {
 }
 
 impl Cloud {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         Self::start_with(Outside::default(), quick()).await
     }
 
@@ -250,14 +258,36 @@ impl Cloud {
             };
             topology.fallback_providers = vec![provider_at(serve(api).await, "other", kind)];
         }
+        let usual_answer = topology.clone();
         let control_plane = control_plane_with(topology).merge(lease_routes(&outside, record));
         let asked = Arc::clone(&outside);
         let control_plane = control_plane.layer(from_fn(move |request: Request, next: Next| {
-            let about_deployment = request.uri().path().starts_with("/internal/deployments/");
-            let wait = about_deployment.then(|| asked.lock().unwrap().deployment_waits_for.take());
+            let (asked, usual_answer) = (Arc::clone(&asked), usual_answer.clone());
             async move {
-                if let Some(wait) = wait.flatten() {
-                    wait.await.unwrap();
+                let usual = [
+                    "/internal/verify-key",
+                    "/internal/leases",
+                    "/internal/usage",
+                ];
+                if !usual
+                    .iter()
+                    .any(|path| request.uri().path().starts_with(path))
+                {
+                    let wait = {
+                        let mut outside = asked.lock().unwrap();
+                        outside.lookups.push(request.uri().to_string());
+                        outside.deployment_waits_for.take()
+                    };
+                    if let Some(wait) = wait {
+                        wait.await.unwrap();
+                    }
+                    let outside = asked.lock().unwrap();
+                    if outside.deployments_unreadable {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if outside.mixes_names_up {
+                        return Json(usual_answer).into_response();
+                    }
                 }
                 next.run(request).await
             }
@@ -268,7 +298,7 @@ impl Cloud {
         }
     }
 
-    fn set(&self, change: impl FnOnce(&mut Outside)) {
+    pub(crate) fn set(&self, change: impl FnOnce(&mut Outside)) {
         change(&mut self.outside.lock().unwrap());
     }
 
@@ -284,12 +314,16 @@ impl Cloud {
         }
     }
 
-    fn orders(&self) -> Vec<String> {
+    pub(crate) fn orders(&self) -> Vec<String> {
         self.outside.lock().unwrap().orders.clone()
     }
 
+    pub(crate) fn lookups(&self) -> Vec<String> {
+        self.outside.lock().unwrap().lookups.clone()
+    }
+
     /// Waits until `pod-<number>` was ordered, and returns what it is to start with.
-    async fn machine(&self, number: usize) -> WorkerBootstrapPayload {
+    pub(crate) async fn machine(&self, number: usize) -> WorkerBootstrapPayload {
         let what = format!("pod-{number}");
         self.find(&what, |outside| outside.machines.get(number - 1).cloned())
             .await
@@ -330,12 +364,17 @@ impl Cloud {
         .await;
     }
 
-    /// Reads the leases while the Gateway waits for the deployment of a machine that it wants to rent.
-    async fn read_leases_during_a_start(&self, deployment: oneshot::Sender<()>) {
+    /// Waits until the Control Plane was asked about a deployment and holds its answer back.
+    pub(crate) async fn lookup_waits(&self) {
         self.find("a question about the deployment", |outside| {
             outside.deployment_waits_for.is_none().then_some(())
         })
         .await;
+    }
+
+    /// Reads the leases while the Gateway waits for the deployment of a machine that it wants to rent.
+    async fn read_leases_during_a_start(&self, deployment: oneshot::Sender<()>) {
+        self.lookup_waits().await;
         let coordinator = &self.gateway.coordinator;
         assert_eq!(coordinator.reconcile_persisted_leases().await.unwrap(), 0);
         deployment.send(()).unwrap();
@@ -350,7 +389,10 @@ impl Cloud {
     }
 
     /// Rents a machine for a model and connects its worker.
-    async fn warm_worker(&self, model_id: &'static str) -> (WorkerBootstrapPayload, Node) {
+    pub(crate) async fn warm_worker(
+        &self,
+        model_id: &'static str,
+    ) -> (WorkerBootstrapPayload, Node) {
         let number = self.outside.lock().unwrap().machines.len() + 1;
         let coordinator = Arc::clone(&self.gateway.coordinator);
         let request = tokio::spawn(async move { coordinator.acquire_worker(model_id, 0).await });
@@ -371,6 +413,23 @@ impl Cloud {
     async fn let_idle(&self, model_id: &str) {
         let worker = self.warm(model_id).await;
         worker.last_active_ms.store(0, Ordering::SeqCst);
+    }
+
+    /// Waits until the Gateway keeps something about these names alone.
+    pub(crate) async fn until_remembered(&self, names: &[&str]) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let remembered = self.gateway.coordinator.remembered_names().await;
+            if remembered == names {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "not {names:?}: {:?}",
+                &remembered[..remembered.len().min(9)]
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Waits until the fleet shows a single rented machine in this state, and returns all that it says.
@@ -417,7 +476,7 @@ impl Cloud {
     }
 
     /// Connects the worker of a machine, for the first time or once more.
-    async fn join(&self, machine: &WorkerBootstrapPayload) -> Node {
+    pub(crate) async fn join(&self, machine: &WorkerBootstrapPayload) -> Node {
         self.join_as(introduction(machine)).await
     }
 
@@ -1692,4 +1751,55 @@ async fn a_restarted_gateway_goes_on_deleting_what_was_given_up_before() {
     let after = Cloud::start_with(with_leases([lease]), quick()).await;
     after.no_leases().await;
     assert_eq!(after.deletions(1).await, [recorded("pod-1")]);
+}
+
+#[tokio::test]
+async fn a_start_goes_on_without_the_client_that_has_caused_it() {
+    let cloud = Cloud::start().await;
+    let ask = || {
+        let coordinator = Arc::clone(&cloud.gateway.coordinator);
+        tokio::spawn(async move {
+            let worker = coordinator.acquire_worker_for_target("model-1", Some("cloud"), 0);
+            worker.await.map(|lease| lease.worker.worker_id.clone())
+        })
+    };
+    let first = ask();
+    let machine = cloud.machine(1).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let second = ask();
+    sleep(Duration::from_millis(200)).await;
+    let _worker = cloud.join(&machine).await;
+    assert_eq!(second.await.unwrap().ok(), machine.worker_id);
+    assert_eq!(cloud.orders(), ["cloud: gpu"]);
+}
+
+/// The Control Plane has told once that the model can have two workers. That still holds after a moment in
+/// which it has told nothing.
+#[tokio::test]
+async fn a_failed_lookup_does_not_lower_a_limit_that_is_known() {
+    let outside = Outside {
+        replicas: 2,
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let (_machine, _worker) = cloud.warm_worker("model-1").await;
+    let coordinator = &cloud.gateway.coordinator;
+    let mut busy = Vec::new();
+    for _ in 0..4 {
+        busy.push(coordinator.acquire_worker("model-1", 0).await.unwrap());
+    }
+
+    cloud.set(|outside| outside.deployments_unreadable = true);
+    busy.push(coordinator.acquire_worker("model-1", 0).await.unwrap());
+    cloud
+        .find("a second lookup", |outside| outside.lookups.get(1).cloned())
+        .await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(cloud.orders().len(), 1);
+
+    cloud.set(|outside| outside.deployments_unreadable = false);
+    busy.push(coordinator.acquire_worker("model-1", 0).await.unwrap());
+    cloud.machine(2).await;
 }

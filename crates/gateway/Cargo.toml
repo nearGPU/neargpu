@@ -19,6 +19,7 @@ futures-util.workspace = true
 http.workspace = true
 neargpu-protocol.workspace = true
 neargpu-provisioner.workspace = true
+percent-encoding.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

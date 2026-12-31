@@ -196,11 +196,10 @@ impl ScaleToZeroCoordinator {
         let explicit_target = (!is_default_eligible).then(|| lease.provider_id.clone());
 
         let topology = targeted.as_ref().or(by_default.as_ref()).ok();
-        let (max_replicas, max_concurrent) = topology.map_or((1, 4), |topology| {
-            (
-                topology.deployment.max_replicas.max(1) as usize,
-                topology.deployment.max_concurrent_per_worker.max(1) as usize,
-            )
+        let max_replicas =
+            topology.map(|topology| topology.deployment.max_replicas.max(1) as usize);
+        let max_concurrent = topology.map_or(4, |topology| {
+            topology.deployment.max_concurrent_per_worker.max(1) as usize
         });
         lease.engine = lease
             .engine
@@ -219,8 +218,10 @@ impl ScaleToZeroCoordinator {
         if let Ok(topology) = by_default {
             guard.default_primary_provider_id = Some(topology.provider.id);
         }
-        let target = guard.target_state_mut(&explicit_target);
-        target.max_replicas = target.max_replicas.max(max_replicas);
+        if max_replicas.is_some() {
+            let target = guard.target_state_mut(&explicit_target);
+            target.max_replicas = target.max_replicas.max(max_replicas);
+        }
 
         let address = lease.inference_base_url.clone();
         let machine =

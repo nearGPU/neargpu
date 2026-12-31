@@ -2,6 +2,8 @@ mod auth_cache;
 #[cfg(test)]
 mod cloud_machine_tests;
 mod coordinator;
+#[cfg(test)]
+mod name_tests;
 mod proxy;
 #[cfg(test)]
 mod standby_engine_tests;

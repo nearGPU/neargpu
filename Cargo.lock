@@ -1588,6 +1588,7 @@ dependencies = [
  "http",
  "neargpu-protocol",
  "neargpu-provisioner",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::Path,
+    extract::{Path, Query},
     http::{HeaderValue, StatusCode},
     routing::{get, post},
 };
@@ -19,8 +19,8 @@ use neargpu_protocol::{
     DeploymentRecord, EngineKind, GatewayToNodeFrame, ModelEngineConfig, ModelRecord,
     NodeToGatewayFrame, ProviderKind, ProviderRecord, ResolvedDeploymentTopology,
 };
-use serde_json::json;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinHandle,
@@ -34,6 +34,8 @@ use tokio_tungstenite::{
 /// How long a test waits for something that has to happen. Long, because a busy computer can be slow.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(20);
 pub(crate) const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
+/// The API key for all models. Every other one is for `model-1` alone.
+pub(crate) const KEY_FOR_ALL: &str = "ngpu_sk_all";
 const CHAT: &str = "/v1/chat/completions";
 const MESSAGES: &str = "/v1/messages";
 
@@ -75,34 +77,55 @@ pub(crate) fn deployment_on(provider: ProviderRecord) -> ResolvedDeploymentTopol
     }
 }
 
-/// The part of a Control Plane that every request needs. It accepts any API key for `model-1`, and has a
-/// deployment like this one for every model.
+/// The part of a Control Plane that every request needs. It accepts any API key, and has a deployment like
+/// this one for each of a few models.
 pub(crate) fn control_plane_with(topology: ResolvedDeploymentTopology) -> Router {
     Router::new()
         .route(
             "/internal/verify-key",
-            post(|| async {
+            post(async |Json(asked): Json<Value>| {
+                let everything = asked["token"] == KEY_FOR_ALL;
                 Json(json!({
                     "valid": true,
                     "keyId": "key-1",
-                    "allowedModels": ["model-1"],
+                    "allowedModels": [if everything { "*" } else { "model-1" }],
                     "providerId": null,
                 }))
             }),
         )
         .route(
             "/internal/deployments/{model_id}",
-            get(async move |Path(model_id): Path<String>| {
-                let mut topology = topology;
+            get(async move |Path(model_id): Path<String>, Query(asked)| {
+                let known = ["model-1", "model-2", "org/model-1"].contains(&model_id.as_str());
+                let topology = on_provider(topology, &asked).filter(|_| known);
+                let mut topology = topology.ok_or(StatusCode::NOT_FOUND)?;
                 topology.deployment.model_id.clone_from(&model_id);
                 topology.model.id = model_id;
-                Json(topology)
+                Ok::<_, StatusCode>(Json(topology))
             }),
         )
         .route(
             "/internal/usage",
             post(|| async { (StatusCode::CREATED, Json(json!({ "id": "usage-1" }))) }),
         )
+}
+
+/// The deployment on the provider that the question names, if it names one.
+fn on_provider(
+    mut topology: ResolvedDeploymentTopology,
+    question: &HashMap<String, String>,
+) -> Option<ResolvedDeploymentTopology> {
+    // The Control Plane trims the name like JavaScript, for which U+FEFF is a space too
+    let is_space = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let asked = question
+        .get("providerId")
+        .map(|id| id.trim_matches(is_space));
+    if let Some(asked) = asked.filter(|id| !id.is_empty()) {
+        let fallbacks = std::mem::take(&mut topology.fallback_providers);
+        let mut providers = std::iter::once(topology.provider).chain(fallbacks);
+        topology.provider = providers.find(|provider| provider.id == asked)?;
+    }
+    Some(topology)
 }
 
 /// Starts a server on this machine and returns its address.

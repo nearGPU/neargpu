@@ -426,9 +426,7 @@ impl ScaleToZeroCoordinator {
             );
             self.take_out(&mut guard, machine);
             // It took the place of the replica that is still being started
-            guard
-                .target_state_mut(&machine.explicit_target)
-                .provisioning_count += 1;
+            guard.begin_provisioning(&machine.explicit_target);
         }
         self.machine_gone(machine);
     }

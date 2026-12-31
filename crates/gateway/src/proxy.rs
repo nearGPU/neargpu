@@ -85,13 +85,16 @@ pub fn parse_model_selector(raw_model: &str) -> Result<(&str, Option<&str>), &'s
     Ok((trimmed, None))
 }
 
-fn extract_provider_header(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("x-ngpu-provider")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+/// The provider that the header names, if any. A name that cannot be read is an error, because without it
+/// the request would go to the default provider.
+fn extract_provider_header(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+    let Some(value) = headers.get("x-ngpu-provider") else {
+        return Ok(None);
+    };
+    let name = std::str::from_utf8(value.as_bytes())
+        .map_err(|_| "The provider in the header x-ngpu-provider is not valid UTF-8")?
+        .trim();
+    Ok((!name.is_empty()).then(|| name.to_string()))
 }
 
 pub async fn handle_list_models(
@@ -246,8 +249,13 @@ async fn proxy_inference_request(
         Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
     };
 
+    let header_provider = match extract_provider_header(&headers) {
+        Ok(provider) => provider,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+
     let target_provider = inline_provider
-        .or_else(|| extract_provider_header(&headers))
+        .or(header_provider)
         .or_else(|| caller.provider_id.clone());
 
     if !caller.can_access_target(&model_id, target_provider.as_deref()) {

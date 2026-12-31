@@ -345,6 +345,14 @@ All `/v1/*` inference endpoints accept either header format so OpenAI-compatible
 
 If the key's `allowedModels` list does not include the requested `model` (and is not `["*"]`), the Gateway returns `403 Forbidden`.
 
+### Names of Models and Providers
+
+A request names its model in `model`, such as `qwen-coder`, and can choose one of the model's providers: in the same field, as in `qwen-coder@runpod-prod`, or else in the header `x-ngpu-provider`. Without either, the provider of the API key counts, and then the default of the deployment (see [`harnesses.md`](./harnesses.md#5-targeting-specific-gpu-backends-modelprovider-key-pinning--headers)).
+
+The Gateway removes spaces around a name and otherwise takes it literally, whatever characters it contains. If there is no deployment for exactly this model and this provider, no worker starts. The request fails with status `503` and `unknown or unconfigured model`, or with the same message in the stream if it has begun.
+
+The header has to be UTF-8. Otherwise the request gets status `400`, because without the header it would go to another provider.
+
 ---
 
 ### `GET /health`

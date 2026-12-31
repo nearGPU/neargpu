@@ -1,11 +1,13 @@
 mod attempts;
 mod leases;
+mod lookup;
 mod machines;
 
 use crate::tunnel::TunnelRegistry;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use attempts::FailedAttempt;
 use dashmap::DashMap;
+use lookup::shown;
 pub use machines::MachineTiming;
 use machines::{CloudMachine, FleetMachineSnapshot, MachineState};
 use neargpu_protocol::{
@@ -16,8 +18,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    ops::Deref,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -142,20 +145,15 @@ impl Drop for ActiveWorkerLease {
     }
 }
 
+/// What there is to know about the replicas on one provider, or on the default one.
+#[derive(Default)]
 struct TargetProvisionState {
     provisioning_count: usize,
-    max_replicas: usize,
-    last_provision_error: Option<String>,
-}
-
-impl Default for TargetProvisionState {
-    fn default() -> Self {
-        Self {
-            provisioning_count: 0,
-            max_replicas: 1,
-            last_provision_error: None,
-        }
-    }
+    /// How many replicas the deployment allows, once the control plane has said it
+    max_replicas: Option<usize>,
+    /// Why the last start has failed. The requests that wait for a start hold this as well, so that they
+    /// get to know it even if nothing else is left of the target.
+    error: Arc<OnceLock<String>>,
 }
 
 struct ModelSlot {
@@ -184,12 +182,41 @@ impl ModelSlot {
         self.targets.entry(target_provider.clone()).or_default()
     }
 
+    /// How many replicas are starting at the moment.
+    fn starting(&self, target_provider: &Option<String>) -> usize {
+        let target = self.targets.get(target_provider);
+        target.map_or(0, |target| target.provisioning_count)
+    }
+
+    /// Begins the start of a replica.
+    fn begin_provisioning(&mut self, target_provider: &Option<String>) {
+        let target = self.target_state_mut(target_provider);
+        if target.provisioning_count == 0 {
+            target.error = Arc::default();
+        }
+        target.provisioning_count += 1;
+    }
+
     /// Ends the start of a replica, with a worker or with an error, and tells the waiting requests.
     fn end_provisioning(&mut self, target_provider: &Option<String>, error: Option<String>) {
         let target = self.target_state_mut(target_provider);
         target.provisioning_count = target.provisioning_count.saturating_sub(1);
-        target.last_provision_error = error;
+        if let Some(error) = error {
+            let _ = target.error.set(error);
+        }
+        // A client can make up any number of names, so nothing stays of one that was never found
+        if target.provisioning_count == 0 && target.max_replicas.is_none() {
+            self.targets.remove(target_provider);
+        }
         self.notify.notify_waiters();
+    }
+
+    /// Whether nothing would be missing without this slot.
+    fn is_empty(&self) -> bool {
+        self.workers.is_empty()
+            && self.targets.is_empty()
+            && self.default_primary_provider_id.is_none()
+            && self.failed_attempts.is_empty()
     }
 
     fn matching_workers(&self, target_provider: Option<&str>) -> Vec<Arc<WarmWorker>> {
@@ -211,6 +238,35 @@ impl ModelSlot {
                 .cloned()
                 .collect(),
         }
+    }
+}
+
+type Slots = DashMap<String, Arc<Mutex<ModelSlot>>>;
+
+/// The slot of a model while somebody uses it. The last one to leave an empty slot removes it, because
+/// clients can make up any number of names.
+struct SlotInUse<'a> {
+    slots: &'a Slots,
+    model_id: String,
+    /// Only missing while this is being dropped
+    slot: Option<Arc<Mutex<ModelSlot>>>,
+}
+
+impl Deref for SlotInUse<'_> {
+    type Target = Mutex<ModelSlot>;
+
+    fn deref(&self) -> &Self::Target {
+        self.slot.as_ref().expect("the slot is in use")
+    }
+}
+
+impl Drop for SlotInUse<'_> {
+    fn drop(&mut self) {
+        // Comes first. Otherwise, two who leave together could each take the other for one who stays.
+        self.slot = None;
+        self.slots.remove_if_mut(&self.model_id, |_, slot| {
+            Arc::get_mut(slot).is_some_and(|slot| slot.get_mut().is_empty())
+        });
     }
 }
 
@@ -239,7 +295,7 @@ pub struct ScaleToZeroCoordinator {
     cold_start_timeout_ms: AtomicU64,
     upstream_header_timeout_ms: AtomicU64,
     upstream_stream_idle_timeout_ms: AtomicU64,
-    slots: DashMap<String, Arc<Mutex<ModelSlot>>>,
+    slots: Slots,
     /// Every rented machine that is not known to be gone, by the ID of its worker
     machines: DashMap<String, Arc<CloudMachine>>,
     timing: MachineTiming,
@@ -368,12 +424,38 @@ impl ScaleToZeroCoordinator {
         self.machines.insert(order.worker_id, machine);
     }
 
-    fn slot_for(&self, model_id: &str) -> Arc<Mutex<ModelSlot>> {
-        self.slots
+    fn slot_for(&self, model_id: &str) -> SlotInUse<'_> {
+        let slot = self
+            .slots
             .entry(model_id.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(ModelSlot::default())))
             .value()
-            .clone()
+            .clone();
+        SlotInUse {
+            slots: &self.slots,
+            model_id: model_id.to_string(),
+            slot: Some(slot),
+        }
+    }
+
+    /// Every model that the gateway keeps something about, and every provider of it that was asked for by
+    /// name.
+    #[cfg(test)]
+    pub async fn remembered_names(&self) -> Vec<String> {
+        let slots: Vec<_> = self
+            .slots
+            .iter()
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+        let mut names = Vec::new();
+        for (model_id, slot) in slots {
+            for provider_id in slot.lock().await.targets.keys().flatten() {
+                names.push(format!("{model_id}@{provider_id}"));
+            }
+            names.push(model_id);
+        }
+        names.sort();
+        names
     }
 
     #[cfg(test)]
@@ -515,33 +597,12 @@ impl ScaleToZeroCoordinator {
 
                 // 2. All matching warm workers are at >= max_concurrent: trigger scale-out up to max_replicas,
                 // while routing this request to the least-loaded matching warm worker without stalling on cloud boot.
-                let replicas = matching.len() + lost.len();
-                let ts = guard.target_state_mut(&target_key);
-                if replicas + ts.provisioning_count < ts.max_replicas {
-                    ts.provisioning_count += 1;
-                    ts.last_provision_error = None;
-                    let this = Arc::clone(self);
-                    let model_owned = model_id.to_string();
-                    let target_owned = target_key.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = this
-                            .provision_replica(&model_owned, target_owned.as_deref(), true)
-                            .await
-                        {
-                            warn!(
-                                model_id = %model_owned,
-                                target_provider = ?target_owned,
-                                error = %err,
-                                "background scale-out replica provisioning failed"
-                            );
-                            let slot = this.slot_for(&model_owned);
-                            let mut g = slot.lock().await;
-                            let ts = g.target_state_mut(&target_owned);
-                            ts.provisioning_count = ts.provisioning_count.saturating_sub(1);
-                            ts.last_provision_error = Some(err.to_string());
-                            g.notify.notify_waiters();
-                        }
-                    });
+                let replicas = matching.len() + lost.len() + guard.starting(&target_key);
+                let target = guard.targets.get(&target_key);
+                let max_replicas = target.and_then(|target| target.max_replicas).unwrap_or(1);
+                if replicas < max_replicas {
+                    guard.begin_provisioning(&target_key);
+                    self.start_replica(model_id, &target_key, true);
                 }
 
                 let least_loaded = matching
@@ -558,33 +619,13 @@ impl ScaleToZeroCoordinator {
             }
 
             // Cold start (0 matching warm workers): trigger single-flight 0 -> 1 provisioning if none in progress.
-            let ts = guard.target_state_mut(&target_key);
-            if lost.is_empty() && ts.provisioning_count == 0 {
-                ts.provisioning_count = 1;
-                ts.last_provision_error = None;
-                let this = Arc::clone(self);
-                let model_owned = model_id.to_string();
-                let target_owned = target_key.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = this
-                        .provision_replica(&model_owned, target_owned.as_deref(), false)
-                        .await
-                    {
-                        warn!(
-                            model_id = %model_owned,
-                            target_provider = ?target_owned,
-                            error = %err,
-                            "cold-start provisioning failed across all configured providers"
-                        );
-                        let slot = this.slot_for(&model_owned);
-                        let mut g = slot.lock().await;
-                        let ts = g.target_state_mut(&target_owned);
-                        ts.provisioning_count = ts.provisioning_count.saturating_sub(1);
-                        ts.last_provision_error = Some(err.to_string());
-                        g.notify.notify_waiters();
-                    }
-                });
+            if lost.is_empty() && guard.starting(&target_key) == 0 {
+                guard.begin_provisioning(&target_key);
+                self.start_replica(model_id, &target_key, false);
             }
+            let target = guard.targets.get(&target_key);
+            let error = target.map(|target| Arc::clone(&target.error));
+            let error = error.unwrap_or_default();
 
             // A worker that a request waits for is in use, so it does not become idle
             let awaited: Vec<ActiveWorkerLease> = lost
@@ -615,14 +656,12 @@ impl ScaleToZeroCoordinator {
 
             // Whoever has waited for a lost worker in vain can still start a new one
             if awaited.is_empty() {
-                let mut guard = slot.lock().await;
-                let matching_now = guard.matching_workers(target_provider);
-                let ts = guard.target_state_mut(&target_key);
-                if matching_now.is_empty() && ts.provisioning_count == 0 {
-                    let detail = ts
-                        .last_provision_error
-                        .as_deref()
-                        .unwrap_or("unknown provisioning error");
+                let guard = slot.lock().await;
+                let starting = guard.starting(&target_key);
+                if starting == 0 && guard.matching_workers(target_provider).is_empty() {
+                    let detail = error
+                        .get()
+                        .map_or("unknown provisioning error", String::as_str);
                     return Err(anyhow!(
                         "failed provisioning GPU worker for '{target_label}': {detail}"
                     ));
@@ -631,37 +670,35 @@ impl ScaleToZeroCoordinator {
         }
     }
 
-    async fn fetch_deployment_topology(
-        &self,
+    /// Goes on with the start of a replica on its own, because the request behind it may go away.
+    fn start_replica(
+        self: &Arc<Self>,
         model_id: &str,
-        target_provider: Option<&str>,
-    ) -> Result<ResolvedDeploymentTopology> {
-        let mut req = self
-            .http
-            .get(format!(
-                "{}/internal/deployments/{}",
-                self.control_plane_url, model_id
-            ))
-            .header("x-internal-secret", &self.internal_secret)
-            .timeout(Duration::from_secs(30));
-
-        if let Some(prov) = target_provider {
-            req = req.query(&[("providerId", prov)]);
-        }
-
-        req.send()
-            .await
-            .context("failed querying Control Plane for deployment topology")?
-            .error_for_status()
-            .with_context(|| match target_provider {
-                Some(prov) => {
-                    format!("unknown or unconfigured model '{model_id}' on provider '{prov}'")
-                }
-                None => format!("unknown or unconfigured model '{model_id}'"),
-            })?
-            .json()
-            .await
-            .context("failed decoding deployment topology response")
+        target_provider: &Option<String>,
+        scale_out: bool,
+    ) {
+        let this = Arc::clone(self);
+        let (model_id, target) = (model_id.to_string(), target_provider.clone());
+        tokio::spawn(async move {
+            let started = this.provision_replica(&model_id, target.as_deref(), scale_out);
+            let Err(err) = started.await else {
+                return;
+            };
+            let what = if scale_out {
+                "background scale-out replica provisioning failed"
+            } else {
+                "cold-start provisioning failed across all configured providers"
+            };
+            warn!(
+                model_id = %shown(&model_id),
+                target_provider = ?target.as_deref().map(shown),
+                error = %err,
+                "{what}"
+            );
+            let slot = this.slot_for(&model_id);
+            let mut guard = slot.lock().await;
+            guard.end_provisioning(&target, Some(err.to_string()));
+        });
     }
 
     /// Starts a worker for a model that has none, or one more next to those that it has (`scale_out`).
@@ -672,8 +709,8 @@ impl ScaleToZeroCoordinator {
         scale_out: bool,
     ) -> Result<()> {
         info!(
-            model_id = %model_id,
-            target_provider = ?target_provider,
+            model_id = %shown(model_id),
+            target_provider = ?target_provider.map(shown),
             "fetching deployment topology & provisioning GPU replica"
         );
         let topo = self
@@ -684,21 +721,19 @@ impl ScaleToZeroCoordinator {
         let max_replicas = topo.deployment.max_replicas.max(1) as usize;
 
         {
-            let slot = self.slot_for(&topo.model.id);
+            let slot = self.slot_for(model_id);
             let mut guard = slot.lock().await;
+            guard.target_state_mut(&target_key).max_replicas = Some(max_replicas);
             if target_provider.is_none() {
                 let had_default_primary = guard.default_primary_provider_id.is_some();
                 guard.default_primary_provider_id = Some(topo.provider.id.clone());
                 // If an explicit `model@primaryProvider` request already woke the default primary worker
                 // before `default_primary_provider_id` was known, reuse it without spawning a duplicate.
                 if !had_default_primary && !guard.matching_workers(None).is_empty() {
-                    guard.target_state_mut(&None).max_replicas = max_replicas;
                     guard.end_provisioning(&None, None);
                     return Ok(());
                 }
             }
-            let ts = guard.target_state_mut(&target_key);
-            ts.max_replicas = max_replicas;
         }
 
         let mut failed = Vec::new();
@@ -868,12 +903,7 @@ impl ScaleToZeroCoordinator {
                             in_flight: AtomicUsize::new(0),
                             last_active_ms: AtomicU64::new(now_epoch_ms()),
                         }));
-                        {
-                            let ts = guard.target_state_mut(&target_key);
-                            ts.provisioning_count = ts.provisioning_count.saturating_sub(1);
-                            ts.last_provision_error = None;
-                        }
-                        guard.notify.notify_waiters();
+                        guard.end_provisioning(&target_key, None);
                         return Ok(());
                     }
                     Ok(None) => {
@@ -922,7 +952,7 @@ impl ScaleToZeroCoordinator {
                     let slot = self.slot_for(&topo.model.id);
                     let mut guard = slot.lock().await;
                     let workers = guard.matching_workers(target_provider).len();
-                    let starting = guard.target_state_mut(&target_key).provisioning_count;
+                    let starting = guard.starting(&target_key);
                     let most = if scale_out { max_replicas } else { 1 };
                     if workers + starting > most {
                         guard.end_provisioning(&target_key, None);
@@ -1074,6 +1104,20 @@ pub fn compute_prefix_hash(payload: &serde_json::Value) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Otherwise, a request could count its start where no other request looks for it.
+    #[tokio::test]
+    async fn an_empty_slot_stays_until_the_last_one_has_left_it() {
+        let nowhere = "http://127.0.0.1:1".to_string();
+        let coordinator =
+            ScaleToZeroCoordinator::new(nowhere.clone(), String::new(), nowhere, String::new());
+        let first = coordinator.slot_for("model");
+        let second = coordinator.slot_for("model");
+        drop(first);
+        assert_eq!(coordinator.remembered_names().await, ["model"]);
+        drop(second);
+        assert_eq!(coordinator.remembered_names().await, [""; 0]);
+    }
 
     #[test]
     fn a_blank_image_setting_counts_as_none() {
