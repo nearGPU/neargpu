@@ -35,6 +35,7 @@ describe("The benchmark's own API key", () => {
       expect(await provisionScopedBenchmarkKey(url, "qwen-coder", RUN_ID)).toEqual({
         apiKeyId: "key-1",
         apiKey: "ngpu_sk_1",
+        token: "session",
       });
     }
     const passwords = signUps.map((signUp) => signUp.password);

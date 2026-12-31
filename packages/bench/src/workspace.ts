@@ -9,6 +9,11 @@ export interface MaterializedWorkspace {
   cleanup: () => Promise<void>;
 }
 
+/** The environment for the programs of a task. A model has written the code that some of them run. */
+function envWithoutLogins(): Record<string, string | undefined> {
+  return { ...process.env, NGPU_TOKEN: undefined, NGPU_CLUSTER_TOKEN: undefined };
+}
+
 export async function execCommand(
   cmd: string[],
   opts: {
@@ -26,7 +31,7 @@ export async function execCommand(
   const proc = Bun.spawn({
     cmd,
     cwd: opts.cwd,
-    env: opts.env ?? process.env,
+    env: opts.env ?? envWithoutLogins(),
     stdin: opts.stdinText !== undefined ? new Blob([opts.stdinText]) : "ignore",
     stdout: "pipe",
     stderr: "pipe",

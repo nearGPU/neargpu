@@ -18,6 +18,9 @@ export interface ConfigInUse extends NgpuConfig {
   clusterTokenIsFor?: string;
 }
 
+/** What a call to the catalog needs: the Control Plane, and a login or the reason why there is none. */
+export type CatalogAccess = Pick<ConfigInUse, "controlPlaneUrl" | "token" | "loginIsFor">;
+
 export const DEFAULT_CONTROL_PLANE_URL = "http://127.0.0.1:3001";
 export const DEFAULT_GATEWAY_URL = "http://127.0.0.1:8080";
 
@@ -104,7 +107,7 @@ export function serverOf(address: string): string | undefined {
 }
 
 /** Says why the stored login isn't used, if it is for another Control Plane. */
-export function aboutOtherLogin(cfg: ConfigInUse): string | undefined {
+export function aboutOtherLogin(cfg: CatalogAccess): string | undefined {
   return (
     cfg.loginIsFor &&
     `The stored login is for ${cfg.loginIsFor}, so it isn't sent to ${cfg.controlPlaneUrl}. Pass \`--token <bearer>\`, or log in there with \`ngpu login\`, which replaces the stored login unless \`NGPU_CONFIG_PATH\` names another file.`
@@ -120,7 +123,7 @@ export function aboutOtherClusterToken(cfg: ConfigInUse): string | undefined {
 }
 
 /** The login for the Control Plane in use, or an error that says how to get one. */
-export function requireToken(cfg: ConfigInUse): string {
+export function requireToken(cfg: CatalogAccess): string {
   if (cfg.token) return cfg.token;
   throw new Error(
     aboutOtherLogin(cfg) ?? "Not authenticated. Run `ngpu login` first or pass `--token <bearer>`.",

@@ -4,11 +4,15 @@
 
 Every run automatically issues a dedicated per-run scoped `ngpu_sk_...` API key on the Control Plane (`POST /api/v1/keys`), snapshots the target model's catalog `engine` and `engineConfig` (`contextLength`, propagating it into `opencode`, `pi`, and `fx` harness configs), and queries `GET /api/v1/usage?apiKeyId=<id>` on completion—joining ground-truth compiler/test outcomes (`% Resolved`) with exact **streamed prompt tokens, cached prompt tokens (`cachedTokens`), completion tokens, warm and overall TTFT (`avgWarmTtftMs` / `avgTtftMs`), prompt and generation `tok/s`, and cold-start latency (`coldStartMs`)**.
 
-To issue that key, a run signs up an account of its own. A hosted Control Plane creates no new accounts, so create the key yourself and pass it:
+To issue that key, a run signs up an account of its own. A hosted Control Plane creates no new accounts, so log in, create the key yourself, and pass it with `--api-key` and `--api-key-id`:
 
 ```bash
+bun run ngpu login --control-plane-url https://cp.example.com --gateway-url https://gw.example.com \
+  --email ops@example.com --password "<password>"
 bun run ngpu keys create --name bench --models qwen3-coder-30b   # prints the key and its id
 ```
+
+Such a run also needs your login, because an API key can't read the model's settings or the usage. It takes the one that `ngpu login` has stored, if that login is for the same Control Plane as `--control-plane-url`. Without `ngpu login`, for example in CI, pass a login with `--token` or in `NGPU_TOKEN`. The run checks the login before its first task, and the programs that a task starts don't get it in their environment.
 
 ---
 
@@ -176,6 +180,7 @@ When `--baseline` is provided, `@neargpu/bench` writes `comparison.json` and `co
 | `--control-plane-url`  | `http://127.0.0.1:3001` | Control Plane base URL (for scoped key provisioning & `/api/v1/usage`)                                       |
 | `--api-key`            | —                       | Existing `ngpu_sk_...` key to use instead of issuing one, as a hosted Control Plane requires                 |
 | `--api-key-id`         | —                       | ID of that key, so that the scorecard counts only this key's usage                                           |
+| `--token`              | the stored login        | Operator login for a run with `--api-key`. It comes before `NGPU_TOKEN`, and both before the stored login    |
 | `--dataset`            | —                       | Path to SWE-bench `.jsonl` file (required when `--suite swebench`)                                           |
 | `--limit`              | all tasks               | Maximum number of tasks to evaluate                                                                          |
 | `--instance`           | —                       | Comma-separated `instance_id` allowlist                                                                      |

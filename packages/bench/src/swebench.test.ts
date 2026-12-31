@@ -211,6 +211,9 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
             { status: 201 },
           );
         }
+        if (url.pathname === "/api/v1/models") {
+          return Response.json({ models: [] });
+        }
         if (url.pathname === "/api/v1/usage") {
           expect(url.searchParams.get("apiKeyId")).toBe("key-bench-uuid-99");
           return Response.json({
@@ -361,6 +364,9 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
             { status: 201 },
           );
         }
+        if (url.pathname === "/api/v1/models") {
+          return Response.json({ models: [] });
+        }
         if (url.pathname === "/api/v1/usage") {
           return Response.json({
             usage: [
@@ -427,6 +433,7 @@ describe("@neargpu/bench SWE-bench runner, Docker grader, and telemetry scorecar
         modelId: "qwen-coder",
         providerId: "local-aws-emulator",
         apiKey: "ngpu_sk_manual_existing",
+        token: "a-login",
         gatewayUrl: `http://127.0.0.1:${gwServer.port}`,
         controlPlaneUrl: `http://127.0.0.1:${cpServer.port}`,
         limit: 1,

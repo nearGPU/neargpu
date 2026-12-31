@@ -1,4 +1,5 @@
 import { parseArgs } from "node:util";
+import { loadConfig } from "../../cli/src/config.ts";
 import { compareScorecards, loadScorecardFile, writeComparisonArtifacts } from "./compare.ts";
 import { parseStreamsSpec } from "./replay.ts";
 import { runBenchmark } from "./runner.ts";
@@ -30,6 +31,8 @@ Options:
   --out-dir <dir>                     Output directory (default: .data/bench/<timestamp>)
   --api-key <ngpu_sk_...>             Optional existing API key (otherwise provisions a scoped key)
   --api-key-id <uuid>                 Optional API key UUID for usage filtering
+  --token <bearer>                    Operator login that a run with --api-key reads the settings and the usage
+                                      with (default: NGPU_TOKEN, then the login that \`ngpu login\` has stored)
   --timeout-sec <sec>                 Per-task timeout in seconds (default: 180)
   --max-turns <N>                     Max tool turns for agent-loop (default: 8)
   --baseline <scorecard.json>         Compare against a baseline scorecard and enforce promotion gate
@@ -38,7 +41,10 @@ Options:
   --help                              Show this help message
 `.trim();
 
-export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<number> {
+export async function runBenchCli(
+  argv: string[] = Bun.argv.slice(2),
+  env: Record<string, string | undefined> = process.env,
+): Promise<number> {
   const { values } = parseArgs({
     args: argv,
     options: {
@@ -59,6 +65,7 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
       "out-dir": { type: "string" },
       "api-key": { type: "string" },
       "api-key-id": { type: "string" },
+      token: { type: "string" },
       "timeout-sec": { type: "string", default: "180" },
       "max-turns": { type: "string", default: "8" },
       baseline: { type: "string" },
@@ -132,6 +139,13 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
   const maxTurns = Number(values["max-turns"]);
 
   const providerId = values.provider?.trim() || undefined;
+  // Only the login can come from `ngpu login`. The addresses can't, because a benchmark at another place than
+  // the one on the command line could start machines that cost money.
+  const { controlPlaneUrl, gatewayUrl, token, loginIsFor } = await loadConfig(undefined, env, {
+    controlPlaneUrl: values["control-plane-url"],
+    gatewayUrl: values["gateway-url"],
+    token: values.token,
+  });
   console.log(
     `[bench] Running suite=${suite} harness=${harness} model=${values.model}${providerId ? ` provider=${providerId}` : ""} -> ${outDir}`,
   );
@@ -141,8 +155,10 @@ export async function runBenchCli(argv: string[] = Bun.argv.slice(2)): Promise<n
     harness,
     modelId: values.model,
     providerId,
-    gatewayUrl: values["gateway-url"],
-    controlPlaneUrl: values["control-plane-url"],
+    gatewayUrl,
+    controlPlaneUrl,
+    token,
+    loginIsFor,
     outputDir: outDir,
     apiKey: values["api-key"],
     apiKeyId: values["api-key-id"],

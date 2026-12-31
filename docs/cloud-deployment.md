@@ -533,7 +533,7 @@ The reply to the client names the same providers and types with the status or th
 
 The next start of the model replaces the list, and a restart of the Gateway clears it. The Gateway's log keeps the reasons.
 
-Because public sign-up is closed on a hosted Control Plane, issue a scoped benchmark key once (`bun run ngpu keys create --name bench --models qwen3-coder-30b`) and pass `--api-key` and `--api-key-id` when running `@neargpu/bench` (`local-polyglot`, `swebench`, or `session-replay` across `1,2,4` concurrent streams):
+Because public sign-up is closed on a hosted Control Plane, issue a scoped benchmark key once (`bun run ngpu keys create --name bench --models qwen3-coder-30b`) and pass `--api-key` and `--api-key-id` when running `@neargpu/bench` (`local-polyglot`, `swebench`, or `session-replay` across `1,2,4` concurrent streams). The run reads the usage with the login that `ngpu login` has stored, so use the same `--control-plane-url` as there:
 
 ```bash
 bun run bench \

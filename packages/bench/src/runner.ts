@@ -1,3 +1,4 @@
+import type { CatalogAccess } from "../../cli/src/config.ts";
 import { createHarnessAdapter, DEFAULT_HARNESS_CONTEXT_LENGTH } from "./harnesses.ts";
 import { evaluatePolyglotTask, LOCAL_POLYGLOT_TASKS } from "./polyglot.ts";
 import {
@@ -29,13 +30,13 @@ import type {
   TaskEvaluationResult,
 } from "./types.ts";
 
-export interface RunBenchmarkOptions {
+/** The login in here reads the model's settings and the usage of a run with its own `apiKey`. */
+export interface RunBenchmarkOptions extends CatalogAccess {
   suite: SuiteKind;
   harness: HarnessKind;
   modelId: string;
   providerId?: string;
   gatewayUrl: string;
-  controlPlaneUrl: string;
   outputDir: string;
   apiKey?: string;
   apiKeyId?: string;
@@ -93,23 +94,33 @@ export async function runBenchmark(opts: RunBenchmarkOptions): Promise<RunBenchm
 
   let apiKey = opts.apiKey;
   let apiKeyId = opts.apiKeyId;
+  let access: CatalogAccess = {
+    controlPlaneUrl: opts.controlPlaneUrl.replace(/\/+$/, ""),
+    token: opts.token,
+    loginIsFor: opts.loginIsFor,
+  };
   let harnessModelId = baseModelId;
   if (!apiKey) {
     const provisioned = await provisionScopedBenchmarkKey(
-      opts.controlPlaneUrl,
+      access.controlPlaneUrl,
       baseModelId,
       runId,
       providerId,
     );
     apiKey = provisioned.apiKey;
     apiKeyId = provisioned.apiKeyId;
+    access = { controlPlaneUrl: access.controlPlaneUrl, token: provisioned.token };
   } else if (providerId) {
     // When using a caller-supplied API key alongside `--provider`, qualify `model@provider`
     // so both built-in and external CLI harnesses target the chosen backend without needing a new key.
     harnessModelId = `${baseModelId}@${providerId}`;
   }
 
-  const catalogMeta = await fetchCatalogModelMetadata(opts.controlPlaneUrl, baseModelId);
+  // The usage is only read after the last task, which can be hours away. So this reads a line of it as well,
+  // and a run without a valid login ends here.
+  const usageOfThisRun = { apiKeyId, modelId: apiKeyId ? undefined : baseModelId };
+  const catalogMeta = await fetchCatalogModelMetadata(access, baseModelId);
+  await fetchControlPlaneTelemetry(access, { ...usageOfThisRun, limit: 1 });
   const effectiveContextLength =
     opts.contextLength ??
     catalogMeta?.engineConfig?.contextLength ??
@@ -205,11 +216,7 @@ export async function runBenchmark(opts: RunBenchmarkOptions): Promise<RunBenchm
   // Allow asynchronous fire-and-forget Gateway -> Control Plane `/internal/usage` writes to settle
   await Bun.sleep(opts.usageFlushDelayMs ?? 150);
 
-  const telemetry = await fetchControlPlaneTelemetry(opts.controlPlaneUrl, {
-    apiKeyId,
-    modelId: apiKeyId ? undefined : baseModelId,
-    limit: 1000,
-  });
+  const telemetry = await fetchControlPlaneTelemetry(access, { ...usageOfThisRun, limit: 1000 });
 
   if (sessionReplayReport) {
     const resolvedEngine = sessionReplayReport.engine ?? telemetry.engine;

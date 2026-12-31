@@ -130,7 +130,7 @@ describe("the login of `ngpu`", () => {
       const { code, requests, err } = await ngpu(command, { stored: STORED, answer });
       expect({ code, requests: requests.length }).toEqual({ code: 1, requests: 1 });
       expect(err).toContain(
-        `failed (401): the login has ended, or isn't valid at ${CONTROL_PLANE}. Run \`ngpu login\` again.`,
+        `failed (401): the login has ended, or isn't valid at ${CONTROL_PLANE}. Run \`ngpu login\` again, or pass another login with \`--token <bearer>\`.`,
       );
     }
   });

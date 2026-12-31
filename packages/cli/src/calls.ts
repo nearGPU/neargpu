@@ -1,4 +1,4 @@
-import { type ConfigInUse, requireToken, serverOf } from "./config.ts";
+import { type CatalogAccess, requireToken, serverOf } from "./config.ts";
 
 /**
  * Sends a request, and fails if the answer is a redirect. By itself, `fetch` would repeat the request at any
@@ -37,7 +37,7 @@ export async function readJsonSafe(res: Response): Promise<Record<string, unknow
 /** Calls a route of the catalog with the operator's login, and returns the answer to a call that worked. */
 export async function callCatalog(
   fetchImpl: typeof fetch,
-  cfg: ConfigInUse,
+  cfg: CatalogAccess,
   method: string,
   path: string,
   payload?: object,
@@ -54,7 +54,7 @@ export async function callCatalog(
   if (res.ok) return body;
   const reason =
     res.status === 401
-      ? `the login has ended, or isn't valid at ${cfg.controlPlaneUrl}. Run \`ngpu login\` again.`
+      ? `the login has ended, or isn't valid at ${cfg.controlPlaneUrl}. Run \`ngpu login\` again, or pass another login with \`--token <bearer>\`.`
       : JSON.stringify(body);
   throw new Error(`${method} ${path.replace(/\?.*/, "")} failed (${res.status}): ${reason}`);
 }

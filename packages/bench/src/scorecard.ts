@@ -1,5 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { callCatalog, send } from "../../cli/src/calls.ts";
+import type { CatalogAccess } from "../../cli/src/config.ts";
 import { writePredictionsJsonl } from "./swebench.ts";
 import type {
   BenchmarkScorecard,
@@ -37,36 +39,32 @@ export interface CatalogModelMetadata {
 export interface ProvisionedBenchKey {
   apiKeyId: string;
   apiKey: string;
+  /** The login of the account that the key belongs to */
+  token: string;
 }
 
+/** Reads the settings of a model, or returns nothing if the catalog doesn't have it. */
 export async function fetchCatalogModelMetadata(
-  controlPlaneUrl: string,
+  access: CatalogAccess,
   modelId: string,
 ): Promise<CatalogModelMetadata | null> {
-  const baseUrl = controlPlaneUrl.replace(/\/+$/, "");
-  try {
-    const res = await fetch(`${baseUrl}/api/v1/models`);
-    if (!res.ok) return null;
-    const body = (await res.json()) as {
-      models?: Array<{
-        id?: string;
-        engine?: string;
-        engineConfig?: CatalogEngineConfigSnapshot;
-      }>;
-    };
-    const match = (body.models ?? []).find((m) => m.id === modelId);
-    if (!match) return null;
-    return {
-      ...(typeof match.engine === "string" && match.engine.length > 0
-        ? { engine: match.engine }
-        : {}),
-      ...(match.engineConfig && typeof match.engineConfig.contextLength === "number"
-        ? { engineConfig: match.engineConfig }
-        : {}),
-    };
-  } catch {
-    return null;
-  }
+  const body = (await callCatalog(fetch, access, "GET", "/api/v1/models")) as {
+    models?: Array<{
+      id?: string;
+      engine?: string;
+      engineConfig?: CatalogEngineConfigSnapshot;
+    }>;
+  };
+  const match = (body.models ?? []).find((m) => m.id === modelId);
+  if (!match) return null;
+  return {
+    ...(typeof match.engine === "string" && match.engine.length > 0
+      ? { engine: match.engine }
+      : {}),
+    ...(match.engineConfig && typeof match.engineConfig.contextLength === "number"
+      ? { engineConfig: match.engineConfig }
+      : {}),
+  };
 }
 
 export async function provisionScopedBenchmarkKey(
@@ -80,7 +78,7 @@ export async function provisionScopedBenchmarkKey(
   // Nothing signs in again. The scorecard prints the run ID, so it can't be in here.
   const password = crypto.randomUUID();
 
-  const signUpRes = await fetch(`${baseUrl}/api/auth/sign-up/email`, {
+  const signUpRes = await send(fetch, `${baseUrl}/api/auth/sign-up/email`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -101,51 +99,36 @@ export async function provisionScopedBenchmarkKey(
   }
 
   const signUpJson = (await signUpRes.json()) as { token?: string };
-  const bearer = signUpRes.headers.get("set-auth-token") ?? signUpJson.token;
-  if (!bearer) {
+  const token = signUpRes.headers.get("set-auth-token") ?? signUpJson.token;
+  if (!token) {
     throw new Error("Control plane sign-up did not return a session Bearer token");
   }
 
-  const keyRes = await fetch(`${baseUrl}/api/v1/keys`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${bearer}`,
-    },
-    body: JSON.stringify({
-      name: `bench-${runId}`,
-      allowedModels: [modelId],
-      ...(providerId ? { providerId } : {}),
-    }),
-  });
-
-  if (!keyRes.ok) {
-    const txt = await keyRes.text().catch(() => "");
-    throw new Error(`Failed issuing scoped benchmark API key (${keyRes.status}): ${txt}`);
-  }
-
-  const keyData = (await keyRes.json()) as { id: string; rawKey: string };
+  const access = { controlPlaneUrl: baseUrl, token };
+  const key = (await callCatalog(fetch, access, "POST", "/api/v1/keys", {
+    name: `bench-${runId}`,
+    allowedModels: [modelId],
+    ...(providerId ? { providerId } : {}),
+  })) as { id: string; rawKey: string };
   return {
-    apiKeyId: keyData.id,
-    apiKey: keyData.rawKey,
+    apiKeyId: key.id,
+    apiKey: key.rawKey,
+    token,
   };
 }
 
 export async function fetchControlPlaneTelemetry(
-  controlPlaneUrl: string,
+  access: CatalogAccess,
   opts: { apiKeyId?: string; modelId?: string; limit?: number } = {},
 ): Promise<TelemetrySummary> {
-  const baseUrl = controlPlaneUrl.replace(/\/+$/, "");
   const params = new URLSearchParams();
   if (opts.apiKeyId) params.set("apiKeyId", opts.apiKeyId);
   if (opts.modelId) params.set("modelId", opts.modelId);
   params.set("limit", String(opts.limit ?? 500));
 
-  const res = await fetch(`${baseUrl}/api/v1/usage?${params.toString()}`);
-  if (!res.ok) {
-    throw new Error(`GET /api/v1/usage failed with HTTP ${res.status}`);
-  }
-  const body = (await res.json()) as { usage?: UsageEventRow[] };
+  const body = (await callCatalog(fetch, access, "GET", `/api/v1/usage?${params.toString()}`)) as {
+    usage?: UsageEventRow[];
+  };
   const rows = body.usage ?? [];
 
   let promptTokens = 0;
