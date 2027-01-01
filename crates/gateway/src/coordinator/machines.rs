@@ -5,13 +5,14 @@
 
 use super::{
     FailedAttempt, ModelSlot, ScaleToZeroCoordinator, WarmWorker, env_timeout_ms, for_clients,
+    sentences,
 };
 use crate::tunnel::{NOT_YET, REFUSED, TunnelSession};
 use anyhow::{Context, Result, ensure};
 use axum::extract::ws::CloseCode;
 use neargpu_protocol::{
-    EngineKind, NodeRegistrationRequest, PersistedWorkerLease, ProviderKind, ProviderRecord,
-    WorkerBootstrapPayload,
+    EngineKind, NodeRegistrationRequest, NodeStartFailedRequest, PersistedWorkerLease,
+    ProviderKind, ProviderRecord, WorkerBootstrapPayload,
 };
 use neargpu_provisioner::{
     ComputeProvider, InstanceHandle, InstanceState, InstanceStatus, SpawnWorkerRequest,
@@ -135,12 +136,27 @@ struct Progress {
     /// Where the worker answers requests. Empty until it has joined, and once nobody needs it any more.
     /// So a restarted gateway can tell from the lease whether to wait for a worker.
     address: String,
+    /// Why the worker has last failed to start
+    reported: Option<String>,
     /// What the provider has last said about the machine during its start
     provider_says: Option<String>,
     /// When the worker has last lost its connection
     last_lost: Option<Instant>,
     /// Why the last attempt to delete the machine has failed
     deletion_error: Option<String>,
+}
+
+impl Progress {
+    /// What the worker and the provider have said about the start of the machine.
+    fn start_hints(&self) -> Vec<String> {
+        let reported = self.reported.as_ref();
+        let says = self.provider_says.as_ref();
+        reported
+            .map(|reason| format!("The worker has reported: {reason}"))
+            .into_iter()
+            .chain(says.map(|message| format!("The provider says: {message}")))
+            .collect()
+    }
 }
 
 /// What a provider has answered so far about a machine that is starting.
@@ -176,19 +192,19 @@ impl Answers {
 
 /// Why a machine was given up before its worker had joined.
 ///
-/// `{}` is for clients. `{:#}` is for the operator: it adds what the provider says about the machine.
+/// `{}` is for clients. `{:#}` is for the operator: it adds what the worker and the provider have said.
 struct NoWorker {
     reason: String,
-    provider_says: Option<String>,
+    details: String,
 }
 
 impl fmt::Display for NoWorker {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&self.reason)?;
-        match &self.provider_says {
-            Some(message) if f.alternate() => write!(f, ". The provider says: {message}"),
-            _ => Ok(()),
-        }
+        f.write_str(if f.alternate() {
+            &self.details
+        } else {
+            &self.reason
+        })
     }
 }
 
@@ -209,6 +225,9 @@ pub struct FleetMachineSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instance_type: Option<String>,
     pub state: MachineState,
+    /// What the worker and the provider have said while the machine is starting, if anything
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletion_error: Option<String>,
 }
@@ -263,6 +282,7 @@ impl CloudMachine {
                 state: MachineState::Starting,
                 instance: None,
                 address: String::new(),
+                reported: None,
                 provider_says: None,
                 last_lost: None,
                 deletion_error: None,
@@ -294,6 +314,7 @@ impl CloudMachine {
                 state,
                 instance: Some(Instance::known_from_now_on(lease.provider_instance_id)),
                 address: lease.inference_base_url,
+                reported: None,
                 provider_says: None,
                 last_lost: None,
                 deletion_error: None,
@@ -347,8 +368,26 @@ impl CloudMachine {
         provider.status(&handle).await
     }
 
+    /// Why no worker has joined from this machine. `reason` is what clients get to know.
+    fn without_worker(&self, reason: String) -> NoWorker {
+        let progress = self.progress.borrow();
+        let mut details = vec![reason.clone()];
+        // A wrong address is a likely mistake, and the silence of the worker is the only sign of it
+        if let (None, Some(order)) = (&progress.reported, &self.bootstrap) {
+            let address = &order.gateway_control_url;
+            details.push(format!("The worker has reported nothing to {address}"));
+        }
+        details.extend(progress.start_hints());
+        NoWorker {
+            reason,
+            details: sentences(&details),
+        }
+    }
+
     fn snapshot(&self) -> FleetMachineSnapshot {
         let progress = self.progress.borrow().clone();
+        let starting = progress.state == MachineState::Starting;
+        let hints = progress.start_hints();
         FleetMachineSnapshot {
             worker_id: self.worker_id.clone(),
             model_id: self.model_id.clone(),
@@ -357,6 +396,7 @@ impl CloudMachine {
             provider_instance_id: progress.instance.map(|instance| instance.id),
             instance_type: self.instance_type.clone(),
             state: progress.state,
+            start_error: (starting && !hints.is_empty()).then(|| sentences(&hints)),
             deletion_error: progress.deletion_error,
         }
     }
@@ -411,6 +451,34 @@ impl ScaleToZeroCoordinator {
         let machine = self.machine_with_token(join_token)?;
         let starting = machine.state() == MachineState::Starting;
         machine.bootstrap.clone().filter(|_| starting)
+    }
+
+    /// Keeps why the worker of a new machine has failed to start. Returns whether the gateway waits for
+    /// this worker. It goes on waiting, because the provider may start the worker again.
+    pub fn start_failed(&self, report: &NodeStartFailedRequest) -> bool {
+        let Some(machine) = self.machine_with_token(&report.join_token) else {
+            return false;
+        };
+        let reason = machine.clean(&report.reason);
+        let waiting = machine.progress.send_if_modified(|progress| {
+            let waiting = progress.state == MachineState::Starting;
+            if waiting && reason.is_some() {
+                progress.reported.clone_from(&reason);
+            }
+            waiting
+        });
+        if waiting {
+            warn!(
+                model_id = %machine.model_id,
+                provider_id = %machine.provider.id,
+                instance_type = %machine.instance_type.as_deref().unwrap_or_default(),
+                instance_id = %machine.instance_id().unwrap_or_default(),
+                worker_id = %machine.worker_id,
+                error = %reason.unwrap_or_default(),
+                "the worker of a new machine has failed to start"
+            );
+        }
+        waiting
     }
 
     /// Takes in a worker that listens on an address of its own.
@@ -614,11 +682,7 @@ impl ScaleToZeroCoordinator {
         if machine.state() != MachineState::Starting {
             return;
         }
-        let provider_says = machine.progress.borrow().provider_says.clone();
-        let err = NoWorker {
-            reason,
-            provider_says,
-        };
+        let err = machine.without_worker(reason);
         warn!(
             model_id = %machine.model_id,
             provider_id = %machine.provider.id,

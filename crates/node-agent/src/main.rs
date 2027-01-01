@@ -11,10 +11,10 @@ use anyhow::{Context, Result, anyhow};
 use engine::{GangRingWorkerSpec, build_engine_backend, run_gang_ring_worker};
 use jobs::{AdaptationRuntimeOptions, execute_adaptation_job, load_job_spec_from_arg};
 use neargpu_protocol::{
-    NodeHeartbeatRequest, NodeRegistrationRequest, ProviderRuntimeCredentials,
-    WorkerBootstrapPayload,
+    NodeHeartbeatRequest, NodeRegistrationRequest, NodeStartFailedRequest,
+    ProviderRuntimeCredentials, WorkerBootstrapPayload,
 };
-use neargpu_provisioner::{http_client, successful};
+use neargpu_provisioner::successful;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -22,10 +22,16 @@ use std::{
 };
 use tracing::{info, warn};
 use tunnel::{
-    RealS3EngineSpawner, SpawnedLocalEngine, StandbyTunnelConfig, run_ephemeral_worker_tunnel,
-    run_standby_daemon,
+    RealS3EngineSpawner, SpawnedLocalEngine, StandbyTunnelConfig, gateway_http_client,
+    run_ephemeral_worker_tunnel, run_standby_daemon,
 };
 use uuid::Uuid;
+
+/// How long the worker waits for the Gateway to take the reason of a failed start.
+const REPORT_LIMIT: Duration = Duration::from_secs(10);
+
+/// How many characters of this reason the worker sends. The Gateway takes 16 KiB, so they always fit.
+const LONGEST_REASON: usize = 2000;
 
 pub fn build_s3_credentials_override(
     bootstrap: &WorkerBootstrapPayload,
@@ -301,13 +307,25 @@ async fn main() -> Result<()> {
     tokio::pin!(shutdown);
 
     // 1. Pull base/draft/LoRA weights from S3 and boot local inference engine (`llama-server`, `splash`, `mistral.rs`, or `mlx`)
-    let running = tokio::select! {
+    let started = tokio::select! {
         biased;
         _ = &mut shutdown => {
             info!(worker_id = %worker_id, "received shutdown signal while starting the engine");
             return Ok(());
         }
-        started = sync_and_start_engine(&bootstrap, &cache_dir) => started?,
+        started = sync_and_start_engine(&bootstrap, &cache_dir) => started,
+    };
+    let running = match started {
+        Ok(running) => running,
+        Err(err) => {
+            tokio::select! {
+                _ = &mut shutdown => {}
+                () = report_failed_start(&bootstrap, &err) => {}
+            }
+            // With `return`, the worker would wait for the lookup of a name that nobody answers
+            eprintln!("Error: {err:?}");
+            std::process::exit(1);
+        }
     };
     let mut spawned = SpawnedLocalEngine::from_running(running);
 
@@ -394,7 +412,32 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// What a worker with an address of its own tells the Gateway. The others use their tunnel for that.
+/// Tells the Gateway why a rented worker could not start. The worker ends in any case, so this only logs
+/// what goes wrong.
+async fn report_failed_start(bootstrap: &WorkerBootstrapPayload, err: &anyhow::Error) {
+    let token = bootstrap.cluster_token.clone();
+    let reported = match GatewayClient::new(&bootstrap.gateway_control_url, token) {
+        Ok(gateway) => {
+            gateway
+                .report(&failed_start(&bootstrap.join_token, err))
+                .await
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = reported {
+        warn!("could not tell the Gateway why the start has failed: {err:#}");
+    }
+}
+
+fn failed_start(join_token: &str, err: &anyhow::Error) -> NodeStartFailedRequest {
+    let reason = format!("{err:#}");
+    NodeStartFailedRequest {
+        join_token: join_token.to_string(),
+        reason: reason.chars().take(LONGEST_REASON).collect(),
+    }
+}
+
+/// What a worker tells the Gateway outside of a tunnel.
 struct GatewayClient {
     http: reqwest::Client,
     url: String,
@@ -404,7 +447,7 @@ struct GatewayClient {
 impl GatewayClient {
     fn new(url: &str, cluster_token: Option<String>) -> Result<Self> {
         Ok(Self {
-            http: http_client().build()?,
+            http: gateway_http_client().build()?,
             url: url.trim_end_matches('/').to_string(),
             cluster_token,
         })
@@ -426,12 +469,31 @@ impl GatewayClient {
         successful(answer).context("gateway rejected worker registration")?;
         Ok(())
     }
+
+    async fn report(&self, failure: &NodeStartFailedRequest) -> Result<()> {
+        let request = self.post("/internal/nodes/start-failed").json(failure);
+        successful(request.timeout(REPORT_LIMIT).send().await?)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use neargpu_protocol::{EngineKind, ModelEngineConfig};
+
+    #[test]
+    fn a_report_about_a_failed_start_names_every_cause_and_always_fits() {
+        let report = failed_start("token-1", &anyhow!("the cause").context("the effect"));
+        assert_eq!(report.join_token, "token-1");
+        assert_eq!(report.reason, "the effect: the cause");
+        for character in ["x", "\"", "\u{1}", "😀"] {
+            let report = failed_start("token-1", &anyhow!(character.repeat(20_000)));
+            assert_eq!(report.reason, character.repeat(2000));
+            let length = serde_json::to_vec(&report).unwrap().len();
+            assert!(length < 16 * 1024, "{character:?}: {length} bytes");
+        }
+    }
 
     #[test]
     fn builds_s3_credentials_override_when_bootstrap_contains_keys() {

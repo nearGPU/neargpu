@@ -213,6 +213,12 @@ fn refused(instance_type: &str, status: &str) -> Value {
     )
 }
 
+/// Why a machine was given up whose worker had not reported anything.
+fn without_report(reason: &str, machine: &WorkerBootstrapPayload) -> String {
+    let address = &machine.gateway_control_url;
+    format!("{reason}. The worker has reported nothing to {address}")
+}
+
 /// The failed attempts that the fleet shows, without their age.
 fn failed_attempts(fleet: &Value) -> Vec<Value> {
     let mut attempts = fleet["failedAttempts"].as_array().unwrap().clone();
@@ -560,6 +566,26 @@ impl Cloud {
     /// Connects the worker of a machine, for the first time or once more.
     pub(crate) async fn join(&self, machine: &WorkerBootstrapPayload) -> Node {
         self.join_as(introduction(machine)).await
+    }
+
+    /// Says as the worker of a machine why its start has failed, and returns the status of the answer.
+    async fn report(&self, machine: &WorkerBootstrapPayload, reason: &str) -> StatusCode {
+        let report = json!({ "joinToken": machine.join_token, "reason": reason });
+        self.send_report(Some("cluster-token"), report.to_string())
+            .await
+    }
+
+    async fn send_report(&self, cluster_token: Option<&str>, report: String) -> StatusCode {
+        let address = self.gateway.address;
+        let request = reqwest::Client::new()
+            .post(format!("http://{address}/internal/nodes/start-failed"))
+            .header("content-type", "application/json")
+            .body(report);
+        let request = match cluster_token {
+            Some(token) => request.header("x-cluster-token", token),
+            None => request,
+        };
+        request.send().await.unwrap().status()
     }
 
     /// Registers a worker with an address of its own, and returns the status of the answer.
@@ -971,7 +997,8 @@ async fn a_machine_whose_worker_never_joins_is_deleted_until_the_provider_confir
         body.contains(&format!("'cloud' (runpod), 'gpu': {too_late}.")),
         "{body}"
     );
-    assert_eq!(cloud.failed(1).await, [attempt("gpu", too_late)]);
+    let reason = without_report(too_late, &machine);
+    assert_eq!(cloud.failed(1).await, [attempt("gpu", &reason)]);
     assert_eq!(cloud.deletions(2).await[1], recorded("pod-1"));
 
     // Too late
@@ -1010,7 +1037,8 @@ async fn a_start_fails_as_soon_as_its_machine_has_ended() {
     }
 
     // The operator gets to know more, and finds it at once
-    let reason = format!("{ended}. The provider says: 3 restarts, last exit code 1");
+    let silent = without_report(ended, &machine);
+    let reason = format!("{silent}. The provider says: 3 restarts, last exit code 1");
     let expected = [
         refused("gpu-a", "400 Bad Request"),
         attempt("gpu-b", &reason),
@@ -1066,7 +1094,8 @@ async fn a_start_fails_as_soon_as_any_provider_says_that_the_machine_has_ended()
         assert!(body.contains(&named), "{body}");
         assert!(!body.contains(says), "{body}");
         let reason = &cloud.failed(2).await[1]["reason"];
-        assert_eq!(*reason, format!("{ended}. The provider says: {says}"));
+        let silent = without_report(ended, &machine);
+        assert_eq!(*reason, format!("{silent}. The provider says: {says}"));
         assert_eq!(cloud.deletions(1).await, [recorded("pod-2")]);
         cloud.lease_gone(&machine).await;
     }
@@ -1238,11 +1267,169 @@ async fn a_replica_that_ends_during_its_start_leaves_the_other_one_alone() {
         cloud.say(|| pod("RUNNING", 0, None));
 
         let ended = "the machine has ended before its worker had joined";
-        assert_eq!(cloud.failed(1).await, [attempt("gpu", ended)]);
+        let reason = without_report(ended, &second);
+        assert_eq!(cloud.failed(1).await, [attempt("gpu", &reason)]);
         let reply = cloud.gateway.ask(false);
         worker.answer_request().await;
         assert_eq!(finished(reply).await.0, 200);
         cloud.shown("ready").await;
+    }
+}
+
+#[tokio::test]
+async fn a_worker_says_why_its_start_has_failed() {
+    let log = Log::of_this_test();
+    let outside = Outside {
+        instance_types: vec!["gpu-a", "gpu-b"],
+        refusals: [("cloud: gpu-a", 400)].into(),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(2).await;
+    assert_eq!(cloud.shown("starting").await["startError"], Value::Null);
+
+    // The provider starts the worker again after each report, so the gateway waits on
+    let [broken_off, refused_key] = [
+        "the download has broken off.",
+        "403 Forbidden, InvalidAccessKeyId: No such key.",
+    ];
+    for reason in [broken_off, refused_key] {
+        assert_eq!(cloud.report(&machine, reason).await, 200);
+        let error = &cloud.shown("starting").await["startError"];
+        assert_eq!(*error, format!("The worker has reported: {reason}"));
+    }
+    // A worker that has nothing to say doesn't take anything back
+    assert_eq!(cloud.report(&machine, " \n").await, 200);
+    cloud.say(|| pod("RUNNING", 3, Some(1)));
+    cloud.said(3).await;
+    let shown = cloud.shown("starting").await;
+    let hints = "The worker has reported: 403 Forbidden, InvalidAccessKeyId: No such key. \
+                 The provider says: 3 restarts, last exit code 1";
+    assert_eq!(shown["startError"], hints);
+    assert!(!reply.is_finished());
+
+    cloud.say(|| StatusCode::NOT_FOUND);
+    let (status, body) = finished(reply).await;
+    assert_eq!(status, 503, "{body}");
+    let ended = "the machine has ended before its worker had joined";
+    let reason = format!("{ended}. {hints}");
+    let expected = [
+        refused("gpu-a", "400 Bad Request"),
+        attempt("gpu-b", &reason),
+    ];
+    assert_eq!(failed_attempts(&cloud.fleet().await), expected);
+    // What has gone wrong with its deletion is another matter
+    let deleting = &cloud.fleet().await["cloudMachines"][0];
+    assert_eq!(deleting["startError"], Value::Null);
+
+    // Clients only get to know what has happened
+    let named = format!("'gpu-b': {ended}. The operator can");
+    assert!(body.contains(&named), "{body}");
+    assert!(!body.contains("InvalidAccessKeyId"), "{body}");
+    for line in [broken_off, refused_key, &reason] {
+        assert!(log.text().contains(line), "{line}: {}", log.text());
+    }
+}
+
+#[tokio::test]
+async fn a_worker_can_join_after_a_failed_start() {
+    let cloud = Cloud::start().await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    assert_eq!(cloud.report(&machine, "broken off").await, 200);
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    assert_eq!(cloud.shown("ready").await["startError"], Value::Null);
+    assert_eq!(failed_attempts(&cloud.fleet().await), [] as [Value; 0]);
+
+    // Nobody waits for it any more, neither now nor once the machine is being deleted
+    assert_eq!(cloud.report(&machine, "too late").await, 404);
+    cloud.set(|outside| outside.deletion_answer = Some(StatusCode::INTERNAL_SERVER_ERROR));
+    cloud.let_idle("model-1").await;
+    cloud.deletions(1).await;
+    assert_eq!(cloud.report(&machine, "too late").await, 404);
+    let fleet = cloud.fleet().await.to_string();
+    assert!(!fleet.contains("too late"), "{fleet}");
+}
+
+#[tokio::test]
+async fn only_the_worker_of_a_new_machine_can_report_a_failed_start() {
+    let log = Log::of_this_test();
+    let cloud = Cloud::start().await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    let token = &machine.join_token;
+    let report =
+        |token: &str, reason: &str| json!({ "joinToken": token, "reason": reason }).to_string();
+    for cluster_token in [None, Some(""), Some("another-token")] {
+        let status = cloud.send_report(cluster_token, report(token, "odd")).await;
+        assert_eq!(status, 401, "{cluster_token:?}");
+    }
+    let known = Some("cluster-token");
+    for unknown in ["", "another-token", &token[1..]] {
+        let status = cloud.send_report(known, report(unknown, "odd")).await;
+        assert_eq!(status, 404, "{unknown}");
+    }
+    let too_long = report(token, &format!("odd{}", "x".repeat(17 * 1024)));
+    assert_eq!(cloud.send_report(known, too_long).await, 413);
+    let without_reason = json!({ "joinToken": token, "note": "odd" }).to_string();
+    assert_eq!(cloud.send_report(known, without_reason).await, 422);
+    assert_eq!(cloud.shown("starting").await["startError"], Value::Null);
+    assert!(!log.text().contains("odd"), "{}", log.text());
+
+    // Just short enough
+    let long = report(token, &"long words ".repeat(1400));
+    assert!((15 * 1024..16 * 1024).contains(&long.len()));
+    assert_eq!(cloud.send_report(known, long).await, 200);
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_report_becomes_one_short_line_without_secrets() {
+    let log = Log::of_this_test();
+    let cloud = Cloud::start().await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    let prefix = "The worker has reported: ";
+
+    let many_lines = "a line\r\n\u{1b}[31mred\u{7}\u{9b}2J\u{2028}".repeat(250);
+    assert!(many_lines.chars().count() > 5000);
+    assert_eq!(cloud.report(&machine, &many_lines).await, 200);
+    let shown = cloud.shown("starting").await;
+    let error = shown["startError"].as_str().unwrap();
+    let error = error.strip_prefix(prefix).unwrap();
+    assert!(error.starts_with("a line [31mred 2J a line"), "{error}");
+    assert!((400..=500).contains(&error.chars().count()), "{error}");
+    assert!(!error.contains(char::is_control), "{error}");
+
+    let token = &machine.join_token;
+    let short = "no such key: ";
+    let up_to_the_end = "x y ".repeat(122);
+    let note = "the message is left out because it repeats a secret";
+    for reason in [
+        format!("{short}{token}"),
+        format!("{short}cluster-token"),
+        // The gateway would cut it in the middle
+        format!("{up_to_the_end}{token}"),
+        // The worker has cut it
+        format!("{short}{}", &token[..12]),
+    ] {
+        assert_eq!(cloud.report(&machine, "another reason").await, 200);
+        assert_eq!(cloud.report(&machine, &reason).await, 200);
+        let error = &cloud.shown("starting").await["startError"];
+        assert_eq!(*error, format!("{prefix}{note}"), "{reason}");
+    }
+    cloud.say(|| pod("TERMINATED", 0, None));
+    let (_, body) = finished(reply).await;
+    let fleet = cloud.fleet().await.to_string();
+    assert!(fleet.contains(note), "{fleet}");
+    for text in [body, fleet, log.text()] {
+        assert!(!text.contains(&token[..12]), "{text}");
+        assert!(!text.contains("cluster-token"), "{text}");
     }
 }
 

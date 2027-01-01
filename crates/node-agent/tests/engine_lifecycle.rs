@@ -1,27 +1,32 @@
 //! Runs the real worker with small scripts as its engine. Checks that an engine that is still loading
 //! goes away when the worker stops or the Gateway gives up on it, that the worker reports an engine
-//! that ends by itself, and that a cloud worker lives exactly as long as somebody needs it.
+//! that ends by itself, that a cloud worker says why it could not start, and that it lives exactly as
+//! long as somebody needs it.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt, StreamExt};
 use neargpu_protocol::{
     EngineKind, GatewayToNodeFrame, ModelEngineConfig, NodeToGatewayFrame, WorkerBootstrapPayload,
 };
+use rustls::{ServerConfig, crypto::ring};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use serde_json::Value;
 use std::{
     future::poll_fn,
     net::{SocketAddr, ToSocketAddrs},
     os::unix::fs::PermissionsExt,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     process::{Child, Command},
     sync::watch,
     time::{Instant, sleep, timeout},
 };
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
     WebSocketStream, accept_async,
     tungstenite::{
@@ -34,6 +39,11 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What the worker says about an engine that was killed.
 const KILLED: &str = "the engine stopped (signal: 9 (SIGKILL))";
+
+/// How Amazon S3 says that a key may not read a file, and what the worker makes of it.
+const DENIED: &str = "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>";
+const DENIED_DOWNLOAD: &str = "S3 GetObject failed for s3://weights/model.gguf.manifest.json: \
+                               403 Forbidden, AccessDenied: Access Denied";
 
 /// The requests on which `READY_ENGINE` crashes.
 const CRASHES: [&str; 3] = [
@@ -273,20 +283,11 @@ impl Workplace {
 
     /// Runs a worker as on a rented machine that nobody can connect to.
     fn run_in_the_cloud(&self, gateway: SocketAddr, storage: &Storage, idle_sec: u64) -> Child {
-        let bootstrap = WorkerBootstrapPayload {
-            gateway_control_url: format!("http://{gateway}"),
-            worker_id: Some("worker-1".to_string()),
-            idle_timeout_sec: Some(idle_sec),
-            ..storage.bootstrap()
-        };
-        self.run(
-            Command::new(env!("CARGO_BIN_EXE_neargpu-node-agent"))
-                .env("WORKER_USE_TUNNEL", "1")
-                .env(
-                    "WORKER_BOOTSTRAP_JSON",
-                    serde_json::to_string(&bootstrap).unwrap(),
-                ),
-        )
+        self.run(&mut cloud_worker(
+            &format!("http://{gateway}"),
+            storage,
+            idle_sec,
+        ))
     }
 
     /// Waits until the worker has started an engine that this function has not returned yet.
@@ -304,6 +305,23 @@ impl Workplace {
             sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+/// The command that starts a worker on a rented machine that nobody can connect to.
+fn cloud_worker(gateway_url: &str, storage: &Storage, idle_sec: u64) -> Command {
+    let bootstrap = WorkerBootstrapPayload {
+        gateway_control_url: gateway_url.to_string(),
+        worker_id: Some("worker-1".to_string()),
+        idle_timeout_sec: Some(idle_sec),
+        cluster_token: Some("cluster-token".to_string()),
+        ..storage.bootstrap()
+    };
+    let bootstrap = serde_json::to_string(&bootstrap).unwrap();
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_neargpu-node-agent"));
+    worker
+        .env("WORKER_USE_TUNNEL", "1")
+        .env("WORKER_BOOTSTRAP_JSON", bootstrap);
+    worker
 }
 
 impl Drop for Workplace {
@@ -462,6 +480,48 @@ impl Tunnel {
     }
 }
 
+/// Receives what a worker says about a start that has failed, and returns the reason.
+async fn failed_start(worker: &mut (impl AsyncRead + Unpin)) -> String {
+    let report = async {
+        let mut request = Vec::new();
+        loop {
+            let read = worker.read_buf(&mut request).await.unwrap();
+            assert_ne!(read, 0, "{}", String::from_utf8_lossy(&request));
+            let mut parts = request.splitn(2, |byte| *byte == b'{');
+            let head = String::from_utf8_lossy(parts.next().unwrap()).to_lowercase();
+            let body = [b"{", parts.next().unwrap_or_default()].concat();
+            if let Ok(body) = serde_json::from_slice::<Value>(&body) {
+                break (head, body);
+            }
+        }
+    };
+    let (head, body) = timeout(PATIENCE, report).await.expect("no whole report");
+    assert!(head.starts_with("post /internal/nodes/start-failed http/1.1\r\n"));
+    assert!(head.contains("\r\nx-cluster-token: cluster-token\r\n"));
+    assert_eq!(body["joinToken"], "token-1");
+    body["reason"].as_str().unwrap().to_string()
+}
+
+/// Waits for a worker that tells the Gateway why its start has failed.
+async fn next_failed_start(gateway: &TcpListener) -> (TcpStream, String) {
+    let worker = timeout(PATIENCE, accept(gateway)).await;
+    let mut worker = worker.expect("no worker has connected");
+    let reason = failed_start(&mut worker).await;
+    (worker, reason)
+}
+
+fn answer(status: &str) -> String {
+    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+/// Expects a worker to end because its start has failed. A provider that restarts workers goes by the
+/// status.
+async fn assert_fails_within(seconds: u64, mut worker: Child) {
+    let exit = timeout(Duration::from_secs(seconds), worker.wait()).await;
+    let exit = exit.expect("the worker is still running").unwrap();
+    assert_eq!(exit.code(), Some(1), "worker ended with {exit}");
+}
+
 /// Expects a worker to end by itself without an error, together with its engine.
 async fn assert_ends_with_its_engine(mut worker: Child, engine: &str) {
     let exit = timeout(Duration::from_secs(5), worker.wait()).await;
@@ -572,6 +632,9 @@ async fn a_standby_worker_repeats_neither_a_key_nor_a_page_from_the_storage() {
             other => panic!("expected an error, got {other:?}"),
         }
     }
+    // Only a rented worker makes a call of its own about that
+    let call = timeout(Duration::from_millis(300), accept(&gateway)).await;
+    assert!(call.is_err());
 }
 
 #[tokio::test]
@@ -643,6 +706,133 @@ async fn a_standby_worker_reports_an_engine_that_crashes_and_starts_another() {
     expect_gone(&engine).await;
     let more = timeout(Duration::from_millis(300), node.answer()).await;
     assert!(more.is_err(), "unexpected {more:?}");
+}
+
+#[tokio::test]
+async fn a_cloud_worker_says_why_it_could_not_start() {
+    let gateway = listen("127.0.0.1:0");
+    let gateway_url = format!("http://{}", gateway.local_addr().unwrap());
+    let refusing = Storage::refusing(DENIED.to_string()).await;
+    let working = Storage::start().await;
+    let workplace = Workplace::with_cached_weights("bad-engine");
+    std::fs::write(workplace.dir.join("engine.sh"), "#!/bin/sh\nexit 3\n").unwrap();
+    let empty = Workplace::new("denied-download");
+    let exited = "inference engine exited prematurely with exit status: 3";
+    for (workplace, storage, expected) in [
+        (&empty, &refusing, DENIED_DOWNLOAD),
+        (&workplace, &working, exited),
+    ] {
+        // With a tunnel, and with an address of its own
+        for tunnel in ["1", "0"] {
+            let mut worker = cloud_worker(&gateway_url, storage, 600);
+            let worker = workplace.run(worker.env("WORKER_USE_TUNNEL", tunnel));
+            let (mut connection, reason) = next_failed_start(&gateway).await;
+            assert_eq!(reason, expected);
+            let taken = answer("200 OK");
+            connection.write_all(taken.as_bytes()).await.unwrap();
+            assert_fails_within(5, worker).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_worker_ends_as_usual_when_its_report_is_not_taken() {
+    let storage = Storage::refusing(DENIED.to_string()).await;
+    let workplace = Workplace::new("report-not-taken");
+    let gateway = listen("127.0.0.1:0");
+    let address = gateway.local_addr().unwrap();
+    // The first is what an older Gateway says
+    for status in ["404 Not Found", "401 Unauthorized", "500 Broken"] {
+        let worker = workplace.run_in_the_cloud(address, &storage, 600);
+        let (mut connection, _) = next_failed_start(&gateway).await;
+        connection
+            .write_all(answer(status).as_bytes())
+            .await
+            .unwrap();
+        assert_fails_within(5, worker).await;
+    }
+    // The connection breaks off
+    let worker = workplace.run_in_the_cloud(address, &storage, 600);
+    drop(next_failed_start(&gateway).await);
+    assert_fails_within(5, worker).await;
+    // Nobody is there
+    for nowhere in ["http://127.0.0.1:1", "no address"] {
+        let worker = workplace.run(&mut cloud_worker(nowhere, &storage, 600));
+        assert_fails_within(5, worker).await;
+    }
+}
+
+#[tokio::test]
+async fn a_cloud_worker_waits_only_a_while_for_its_report_to_be_taken() {
+    let storage = Storage::refusing(DENIED.to_string()).await;
+    let workplace = Workplace::new("silent-gateway");
+    let gateway = listen("127.0.0.1:0");
+    let address = gateway.local_addr().unwrap();
+    let worker = workplace.run_in_the_cloud(address, &storage, 600);
+    let _connection = next_failed_start(&gateway).await;
+    let to_stop = workplace.run_in_the_cloud(address, &storage, 600);
+    let _another = next_failed_start(&gateway).await;
+    let waiting = Instant::now();
+
+    // The provider wants its machine back
+    let pid = to_stop.id().unwrap().to_string();
+    let signal = Command::new("/bin/kill").arg(pid).status().await;
+    assert!(signal.unwrap().success());
+    assert_fails_within(5, to_stop).await;
+
+    assert_fails_within(12, worker).await;
+    assert!(waiting.elapsed() > Duration::from_secs(8));
+}
+
+#[tokio::test]
+async fn a_cloud_worker_reports_to_a_gateway_with_a_certificate_of_its_own() {
+    let storage = Storage::refusing(DENIED.to_string()).await;
+    let workplace = Workplace::new("own-certificate");
+    let [config, key, certificate] =
+        ["config", "key.pem", "cert.pem"].map(|name| workplace.dir.join(name));
+    let names = "[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = extensions\n\
+                 [name]\nCN = gateway\n[extensions]\nsubjectAltName = IP:127.0.0.1\n";
+    std::fs::write(&config, names).unwrap();
+    let made = Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+        ])
+        .arg("-config")
+        .arg(&config)
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&certificate)
+        .output()
+        .await
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let identity = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_file(&certificate).unwrap()],
+            PrivateKeyDer::from_pem_file(&key).unwrap(),
+        )
+        .unwrap();
+    // Something else in the same file does no harm
+    let mut bundle = std::fs::read_to_string(&certificate).unwrap();
+    bundle
+        .push_str("-----BEGIN CERTIFICATE-----\nbm8gY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n");
+    std::fs::write(&certificate, bundle).unwrap();
+
+    let gateway = listen("127.0.0.1:0");
+    let gateway_url = format!("https://{}", gateway.local_addr().unwrap());
+    let mut worker = cloud_worker(&gateway_url, &storage, 600);
+    let worker = workplace.run(worker.env("TUNNEL_CA_BUNDLE", &certificate));
+    let connection = timeout(PATIENCE, accept(&gateway)).await.unwrap();
+    let secured = TlsAcceptor::from(Arc::new(identity)).accept(connection);
+    let mut connection = secured.await.unwrap();
+    assert_eq!(failed_start(&mut connection).await, DENIED_DOWNLOAD);
+    let taken = answer("200 OK");
+    connection.write_all(taken.as_bytes()).await.unwrap();
+    assert_fails_within(5, worker).await;
 }
 
 #[tokio::test]

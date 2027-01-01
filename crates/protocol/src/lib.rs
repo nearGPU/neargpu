@@ -254,6 +254,17 @@ pub struct NodeRegistrationResponse {
     pub accepted: bool,
 }
 
+/// Sent by the worker of a rented machine before it exits, if it could not fetch its model or start its
+/// engine. The provider may start it again on the same machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeStartFailedRequest {
+    /// The one with which the worker would have registered
+    pub join_token: String,
+    /// What has gone wrong, in at most 2,000 characters
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeHeartbeatRequest {

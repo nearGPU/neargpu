@@ -2,11 +2,11 @@
 //! the error names it.
 
 use crate::{
-    GatewayClient,
+    GatewayClient, failed_start,
     s3_sync::{OverflowFetchConfig, build_overflow_http_client, fetch_overflow_shard_bytes},
     tunnel::{LocalEngineSpawner, SpawnedLocalEngine, StandbyTunnelConfig, run_standby_daemon},
 };
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use neargpu_protocol::{NodeRegistrationRequest, WorkerBootstrapPayload};
 use std::sync::{
@@ -59,7 +59,7 @@ impl LocalEngineSpawner for NoEngine {
 }
 
 /// Makes each call of a worker to the Gateway, and returns the errors.
-async fn errors_at(gateway: &str) -> [String; 3] {
+async fn errors_at(gateway: &str) -> [String; 4] {
     let cluster_token = Some("cluster-token".to_string());
     let registration = NodeRegistrationRequest {
         worker_id: "wrk-1".to_string(),
@@ -71,6 +71,9 @@ async fn errors_at(gateway: &str) -> [String; 3] {
     };
     let client = GatewayClient::new(gateway, cluster_token.clone()).unwrap();
     let registered = client.register(&registration).await;
+    let reported = client
+        .report(&failed_start("join-token", &anyhow!("no engine")))
+        .await;
 
     let shards = OverflowFetchConfig {
         gateway_control_url: Some(gateway.to_string()),
@@ -94,6 +97,7 @@ async fn errors_at(gateway: &str) -> [String; 3] {
 
     [
         registered.unwrap_err(),
+        reported.unwrap_err(),
         shard.unwrap_err(),
         connected.unwrap_err(),
     ]
@@ -110,7 +114,7 @@ async fn no_call_to_the_gateway_goes_on_to_another_server() {
             assert!(error.contains(&elsewhere.url), "{status}: {error}");
             assert!(!error.contains("hidden"), "{status}: {error}");
         }
-        assert_eq!(gateway.requests(), 3, "{status}");
+        assert_eq!(gateway.requests(), 4, "{status}");
     }
     assert_eq!(elsewhere.requests(), 0);
 }

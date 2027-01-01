@@ -18,14 +18,16 @@ use anyhow::{Result, bail};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use bytes::Bytes;
 use coordinator::ScaleToZeroCoordinator;
-use neargpu_protocol::{NodeHeartbeatRequest, NodeRegistrationRequest, NodeRegistrationResponse};
+use neargpu_protocol::{
+    NodeHeartbeatRequest, NodeRegistrationRequest, NodeRegistrationResponse, NodeStartFailedRequest,
+};
 use proxy::{
     PublicGatewayState, handle_anthropic_count_tokens, handle_anthropic_messages,
     handle_chat_completions, handle_list_models,
@@ -35,6 +37,9 @@ use std::{path::PathBuf, sync::Arc};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::info;
+
+/// How many bytes a worker can send about a start that has failed. Its 2,000 characters always fit.
+const LONGEST_REPORT: usize = 16 * 1024;
 
 /// The token that every worker has to send, from the value of `GATEWAY_CLUSTER_TOKEN`.
 fn required_cluster_token(value: Option<&str>) -> Result<String> {
@@ -209,6 +214,23 @@ pub fn build_worker_control_router_with_overflow_dir(
                     }
                 },
             ),
+        )
+        .route(
+            "/internal/nodes/start-failed",
+            post(
+                |State(coord): State<Arc<ScaleToZeroCoordinator>>,
+                 headers: HeaderMap,
+                 Json(report): Json<NodeStartFailedRequest>| async move {
+                    if !coord.verify_cluster_token(extract_cluster_token(&headers)) {
+                        StatusCode::UNAUTHORIZED
+                    } else if coord.start_failed(&report) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                },
+            )
+            .layer(DefaultBodyLimit::max(LONGEST_REPORT)),
         )
         .route(
             "/internal/nodes/heartbeat",

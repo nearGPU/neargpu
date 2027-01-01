@@ -232,6 +232,26 @@ pub fn normalize_tunnel_ws_url(gateway_url: &str) -> String {
     }
 }
 
+/// The certificates that the worker trusts besides the public ones when it calls the Gateway.
+fn own_certificates() -> Vec<CertificateDer<'static>> {
+    let bundle = std::env::var("TUNNEL_CA_BUNDLE").or_else(|_| std::env::var("AWS_CA_BUNDLE"));
+    let bundle = bundle.ok().and_then(|path| std::fs::read(path).ok());
+    let mut usable = RootCertStore::empty();
+    CertificateDer::pem_slice_iter(&bundle.unwrap_or_default())
+        .flatten()
+        // Because of a single one that isn't, no HTTP client could be built
+        .filter(|certificate| usable.add(certificate.clone()).is_ok())
+        .collect()
+}
+
+/// An HTTP client for the Gateway, which trusts the same certificates as the tunnel.
+pub(crate) fn gateway_http_client() -> reqwest::ClientBuilder {
+    own_certificates()
+        .iter()
+        .filter_map(|certificate| reqwest::Certificate::from_der(certificate).ok())
+        .fold(http_client(), reqwest::ClientBuilder::add_root_certificate)
+}
+
 async fn open_transport_stream(ws_url: &str) -> Result<BoxedStream> {
     let uri: http::Uri = ws_url.parse().context("invalid tunnel WebSocket URL")?;
     let scheme = uri.scheme_str().unwrap_or("ws");
@@ -248,13 +268,8 @@ async fn open_transport_stream(ws_url: &str) -> Result<BoxedStream> {
 
     if scheme == "wss" {
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Ok(ca_path) =
-            std::env::var("TUNNEL_CA_BUNDLE").or_else(|_| std::env::var("AWS_CA_BUNDLE"))
-            && let Ok(pem_bytes) = std::fs::read(&ca_path)
-        {
-            for cert in CertificateDer::pem_slice_iter(&pem_bytes).flatten() {
-                let _ = roots.add(cert);
-            }
+        for certificate in own_certificates() {
+            let _ = roots.add(certificate);
         }
 
         let provider = Arc::new(rustls::crypto::ring::default_provider());

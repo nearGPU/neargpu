@@ -57,8 +57,16 @@ impl fmt::Display for FailedAttempt {
 /// What the clients get to know about a start that has failed.
 pub(super) fn for_clients(attempts: &[FailedAttempt]) -> String {
     let attempts: Vec<String> = attempts.iter().map(FailedAttempt::to_string).collect();
-    let attempts = attempts.join("; ");
-    format!("{attempts}. The operator can find out more with `ngpu fleet`.")
+    let more = "The operator can find out more with `ngpu fleet`.".to_string();
+    sentences(&[attempts.join("; "), more])
+}
+
+/// Puts sentences after each other. All but the last may or may not have their period already.
+pub(super) fn sentences(sentences: &[String]) -> String {
+    let (last, others) = sentences.split_last().expect("at least one sentence");
+    let others = others.iter().map(|other| other.trim_end_matches('.'));
+    let all: Vec<&str> = others.chain([last.as_str()]).collect();
+    all.join(". ")
 }
 
 /// A failed attempt, as the fleet shows it.

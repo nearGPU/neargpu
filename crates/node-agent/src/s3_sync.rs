@@ -1,3 +1,4 @@
+use crate::tunnel::gateway_http_client;
 use anyhow::{Context, Result, anyhow};
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
@@ -5,9 +6,8 @@ use futures_util::{StreamExt, stream};
 use neargpu_protocol::ProviderRuntimeCredentials;
 use neargpu_provisioner::{
     aws_client::{AwsEndpointOptions, build_s3_client_with_credentials, explain_s3_error},
-    http_client, successful,
+    successful,
 };
-use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -243,18 +243,8 @@ pub async fn unpack_tar_to_directory(
 }
 
 pub(crate) fn build_overflow_http_client() -> Result<reqwest::Client> {
-    let mut builder = http_client().timeout(Duration::from_secs(120));
-    if let Ok(ca_path) =
-        std::env::var("TUNNEL_CA_BUNDLE").or_else(|_| std::env::var("AWS_CA_BUNDLE"))
-        && let Ok(pem_bytes) = std::fs::read(&ca_path)
-    {
-        for cert_der in CertificateDer::pem_slice_iter(&pem_bytes).flatten() {
-            if let Ok(cert) = reqwest::Certificate::from_der(cert_der.as_ref()) {
-                builder = builder.add_root_certificate(cert);
-            }
-        }
-    }
-    Ok(builder.build()?)
+    let client = gateway_http_client().timeout(Duration::from_secs(120));
+    Ok(client.build()?)
 }
 
 pub async fn fetch_overflow_shard_bytes(

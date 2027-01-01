@@ -108,6 +108,7 @@ impl ScaleToZeroCoordinator {
             provider_instance_id: Some(field("providerInstanceId")),
             instance_type: None,
             state: MachineState::Deleting,
+            start_error: None,
             deletion_error: None,
         };
         // This gateway has rented the machine itself, or has found it before

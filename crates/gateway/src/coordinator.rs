@@ -5,7 +5,7 @@ mod machines;
 
 use crate::{control_plane::ControlPlane, tunnel::TunnelRegistry};
 use anyhow::{Result, anyhow};
-use attempts::{FailedAttempt, for_clients};
+use attempts::{FailedAttempt, for_clients, sentences};
 use dashmap::DashMap;
 use lookup::shown;
 pub use machines::MachineTiming;
