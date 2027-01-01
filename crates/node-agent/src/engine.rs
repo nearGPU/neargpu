@@ -1435,6 +1435,23 @@ mod tests {
         args.into_iter().map(|a| a.into_string().unwrap()).collect()
     }
 
+    /// Reads the file that a stand-in script moves into place. A follower counts as started when its
+    /// process has lived for 250 ms, and on a busy machine the script can need longer to write it.
+    async fn read_when_written(path: &Path) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(content) = tokio::fs::read_to_string(path).await {
+                return content;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{} was never written",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     #[test]
     fn translates_ngram_mod_speculative_flags_and_scaled_lora_mounts() {
         let cfg = ModelEngineConfig {
@@ -1714,7 +1731,7 @@ mod tests {
         let env_dump = tmp_dir.join("mistral_env.txt");
         let mock_bin = tmp_dir.join("mock-mistralrs.sh");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$RING_CONFIG\" \"$MISTRALRS_NO_NCCL\" > \"{}\"\nsleep 30\n",
+            "#!/bin/sh\nprintf '%s\\n%s\\n' \"$RING_CONFIG\" \"$MISTRALRS_NO_NCCL\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nsleep 30\n",
             env_dump.display()
         );
         tokio::fs::write(&mock_bin, script.as_bytes())
@@ -1751,7 +1768,7 @@ mod tests {
             .unwrap();
         assert_eq!(running.base_url, "gang-follower://rank-1");
 
-        let dumped = tokio::fs::read_to_string(&env_dump).await.unwrap();
+        let dumped = read_when_written(&env_dump).await;
         let lines: Vec<&str> = dumped.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[1], "1");
@@ -1801,7 +1818,7 @@ mod tests {
         let env_dump = tmp_dir.join("mlx_env.txt");
         let mock_bin = tmp_dir.join("mock-mlx-runner.sh");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$MLX_HOSTFILE\" \"$MLX_RANK\" \"$MLX_WORLD_SIZE\" \"$MLX_DISTRIBUTED_BACKEND\" \"$JACCL_COORDINATOR\" \"$MLX_JACCL_COORDINATOR\" \"$MLX_IBV_DEVICES\" \"$*\" > \"{}\"\nsleep 30\n",
+            "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"$MLX_HOSTFILE\" \"$MLX_RANK\" \"$MLX_WORLD_SIZE\" \"$MLX_DISTRIBUTED_BACKEND\" \"$JACCL_COORDINATOR\" \"$MLX_JACCL_COORDINATOR\" \"$MLX_IBV_DEVICES\" \"$*\" > \"{0}.tmp\" && mv \"{0}.tmp\" \"{0}\"\nsleep 30\n",
             env_dump.display()
         );
         tokio::fs::write(&mock_bin, script.as_bytes())
@@ -1840,7 +1857,7 @@ mod tests {
             .unwrap();
         assert_eq!(running.base_url, "gang-follower://rank-1");
 
-        let dumped = tokio::fs::read_to_string(&env_dump).await.unwrap();
+        let dumped = read_when_written(&env_dump).await;
         let lines: Vec<&str> = dumped.lines().collect();
         assert_eq!(lines[1], "1");
         assert_eq!(lines[2], "2");
