@@ -43,7 +43,8 @@ fn read_pod(pod: &Value) -> InstanceStatus {
     let restarts = &pod["restarts"];
     let count = restarts["count"].as_u64();
     let exit_code = restarts["lastExitCode"].as_i64();
-    // RunPod doesn't say whether a pod is called `EXITED` between two restarts
+    // RunPod's definition doesn't say what a pod is called between two restarts. One that we let fail
+    // on 1 January 2027 stayed `RUNNING`. But `EXITED` isn't the end either while restarts are left.
     let stays_down = match restarts["policy"].as_str() {
         Some("NEVER") => true,
         Some("ON_FAILURE") if exit_code == Some(0) => true,
