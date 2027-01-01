@@ -60,6 +60,8 @@ The Gateway gives a machine up after two answers in a row that say "ended" or "n
 
 An answer that says nothing changes nothing. So if a provider is out of order, the Gateway waits as long as today.
 
+Tried at AWS on 1 January 2027, with a worker whose model file doesn't exist: EC2 showed the instance as `shutting-down` about 15 seconds after the worker had failed, and the waiting request failed 12 seconds later. Two healthy workers, which needed two minutes to join, were left alone.
+
 _Alternative:_ take the first answer. That is 10 seconds faster in a case that takes minutes today. But a provider can answer from data that lags behind, and that could then end a healthy start.
 
 ### 3. The worker reports, and the provider's restarts stay

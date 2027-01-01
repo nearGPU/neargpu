@@ -88,7 +88,7 @@ The `ngpu usage` command SHALL accept optional `--engine <kind>` and `--provider
 - **THEN** the CLI SHALL query `GET /api/v1/usage` with `modelId=qwen-coder&engine=splash&providerId=mac-studio` and display cached tokens, average streaming TTFT, average prompt and generation `tok/s`, and observed engine names
 
 ### Requirement: Fleet Output for Cloud Machines
-`ngpu fleet` SHALL print every cloud machine with its provider, its ID at that provider, its instance type if the gateway knows it, its state (`starting`, `ready`, `reconnecting` or `deleting`), and the last error of a deletion that has failed.
+`ngpu fleet` SHALL print every cloud machine with its provider, its ID at that provider, its instance type if the gateway knows it, its state (`starting`, `ready`, `reconnecting` or `deleting`), and what has gone wrong last: with its start while it is `starting`, or with its deletion.
 
 #### Scenario: Finding a machine that cannot be deleted
 - **WHEN** a provider keeps refusing to delete a machine and the operator runs `ngpu fleet`
@@ -97,6 +97,10 @@ The `ngpu usage` command SHALL accept optional `--engine <kind>` and `--provider
 #### Scenario: Seeing which GPU is running
 - **WHEN** the provider has refused the first instance type of a deployment and started the second, and the operator runs `ngpu fleet`
 - **THEN** the line of the machine SHALL name the second instance type
+
+#### Scenario: Seeing why a start takes so long
+- **WHEN** a worker has reported that the storage refuses its key, and the operator runs `ngpu fleet` while the provider restarts the worker
+- **THEN** the line of the machine SHALL contain the state `starting` and that report
 
 ### Requirement: CLI Fallback Instance Types
 `ngpu deployments create` SHALL accept `--fallback-instance-types <type1,type2>`, and SHALL refuse it without `--instance-type`, because the default type would then be tried first. `ngpu deployments list` SHALL show the instance types of each deployment in their order.
