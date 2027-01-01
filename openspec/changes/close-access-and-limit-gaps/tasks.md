@@ -20,7 +20,7 @@
 
 ## 4. Input of the Control Plane
 
-- [ ] 4.1 Refuse every body under `/api/v1` that isn't JSON, and every field that a route doesn't know, also inside another object. Keep ignoring unknown fields under `/internal`. Test both with every registered route and that nothing in the catalog changes, a misspelled field in each object and the same body without it, a key from `{}`, and a Gateway that sends more fields. Update `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 4.1 Refuse every body under `/api/v1` that isn't JSON, and every field that a route doesn't know, also inside another object. Keep ignoring unknown fields under `/internal`. Test both with every registered route and that nothing in the catalog changes, a misspelled field in each object and the same body without it, a key from `{}`, and a Gateway that sends more fields. Update `docs/api-reference.md`, verifying `bun run check` passes
 
 ## Workflow follow-up
 

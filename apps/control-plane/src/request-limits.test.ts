@@ -85,14 +85,9 @@ async function expectSingleSizeIssue(res: Response, field: string, cap: number) 
   expect(error.fieldErrors[field]?.[0]).toContain(String(cap));
 }
 
-// A JSON object of exactly `bytes` bytes: `extra` plus an ASCII `padding` field
-// that the route schemas strip.
-function paddedJson(bytes: number, extra: Record<string, unknown>): string {
-  const empty = JSON.stringify({ ...extra, padding: "" });
-  return JSON.stringify({
-    ...extra,
-    padding: "a".repeat(bytes - empty.length),
-  });
+// A JSON object of exactly `bytes` bytes: `fields` in ASCII, then spaces.
+function paddedJson(bytes: number, fields: Record<string, unknown>): string {
+  return JSON.stringify(fields).padEnd(bytes);
 }
 
 function chunkedStream(text: string, chunkBytes = 64 * 1024) {
@@ -377,6 +372,177 @@ describe("Control Plane request limits", () => {
         duplex: "half",
       } as RequestInit);
       expect(atLimitStreamed.status).toBe(201);
+    });
+  });
+});
+
+describe("Request bodies that the Control Plane doesn't understand", () => {
+  const LISTS = ["adapters", "deployments", "jobs", "keys", "models", "providers"];
+
+  /** Sends a body as it is, and reads every list, to see what a request has changed. */
+  function client({ app, bearerToken }: SignedInApp) {
+    const headers = { Authorization: `Bearer ${bearerToken}` };
+    const send = (request: string, body?: string) => {
+      const [method, path] = request.split(" ");
+      return app.request(`${BASE_URL}${path}`, { method, headers, body });
+    };
+    const readCatalog = () =>
+      Promise.all(LISTS.map(async (list) => (await send(`GET /api/v1/${list}`)).text()));
+    return { send, readCatalog };
+  }
+
+  test("every route refuses a body that isn't JSON, isn't an object or has an unknown field", async () => {
+    await withSignedInApp(async (ctx) => {
+      const { send, readCatalog } = client(ctx);
+      const requests = ctx.app.routes
+        .filter(({ method, path }) => /^(POST|PUT|PATCH)$/.test(method) && !path.endsWith("*"))
+        .filter(({ path }) => path.startsWith("/api/v1/"))
+        .map(({ method, path }) => `${method} ${path.replace(/:\w+/, "qwen-coder")}`);
+      expect(requests).toContain("POST /api/v1/keys");
+      expect(requests).toContain("PATCH /api/v1/models/qwen-coder");
+      const before = await readCatalog();
+
+      for (const request of requests) {
+        for (const body of [
+          undefined,
+          "",
+          " ",
+          '{"name":"laptop",}',
+          '{"name":"lap',
+          "name=laptop",
+        ]) {
+          const response = await send(request, body);
+          const answer = [request, body, response.status, await response.json()];
+          expect(answer).toEqual([request, body, 400, { error: "The body is not valid JSON" }]);
+        }
+        for (const body of ["null", "[]", '"laptop"', "7"]) {
+          expect([request, body, (await send(request, body)).status]).toEqual([request, body, 400]);
+        }
+        const unknown = await send(request, '{"noSuchField":"its-value"}');
+        const answer = await unknown.text();
+        expect([request, unknown.status]).toEqual([request, 400]);
+        expect(answer).toContain("noSuchField");
+        expect(answer).not.toContain("its-value");
+      }
+      expect(await readCatalog()).toEqual(before);
+    });
+  });
+
+  test("a misspelled field is refused wherever it stands, and the same body without it is taken", async () => {
+    await withSignedInApp(async (ctx) => {
+      const { send, readCatalog } = client(ctx);
+      const spec = { mode: "ngram-mod", nMin: 16 };
+      const quantize = {
+        kind: "imatrix-quantize",
+        baseModelId: "qwen-coder",
+        datasetS3Uri: "s3://weights/corpus.txt",
+        outputS3Uri: "s3://weights/out.gguf",
+        targetQuant: "Q4_K_M",
+      };
+      const adapter = { id: "lora-1", name: "LoRA", s3Uri: "s3://weights/lora.gguf" };
+      const model = modelBody("model-1", []);
+      const deployment = deploymentBody("dep-1", {});
+      const cases: Array<[request: string, good: object, misspelled: object, field: string]> = [
+        [
+          "POST /api/v1/keys",
+          { allowedModels: ["qwen-coder"] },
+          { allowedModles: ["qwen-coder"] },
+          "allowedModles",
+        ],
+        ["POST /api/v1/adapters", adapter, { ...adapter, scale: 2 }, "scale"],
+        [
+          "POST /api/v1/providers",
+          { id: "cloud-1", name: "Cloud", kind: "runpod", credentials: { apiKey: "provider-key" } },
+          { id: "cloud-1", name: "Cloud", kind: "runpod", credentials: { apikey: "provider-key" } },
+          "apikey",
+        ],
+        [
+          "POST /api/v1/models",
+          { ...model, engineConfig: { speculativeDecoding: spec } },
+          { ...model, engineConfig: { contextLenght: 8192 } },
+          "contextLenght",
+        ],
+        [
+          "PATCH /api/v1/models/model-1",
+          { engineConfig: { contextLength: 8192 } },
+          { engineConfig: { contextLenght: 8192 } },
+          "contextLenght",
+        ],
+        [
+          "PATCH /api/v1/models/model-1",
+          { engineConfig: { speculativeDecoding: { ...spec, nMax: 48 } } },
+          { engineConfig: { speculativeDecoding: { ...spec, nMaximum: 48 } } },
+          "nMaximum",
+        ],
+        ["POST /api/v1/deployments", deployment, { ...deployment, maxReplica: 1 }, "maxReplica"],
+        [
+          "POST /api/v1/deployments",
+          { ...deployment, id: "dep-2", loraAdapters: [{ id: "lora-1", scale: 0.5 }] },
+          { ...deployment, id: "dep-2", loraAdapters: [{ id: "lora-1", scales: 0.5 }] },
+          "scales",
+        ],
+        [
+          "POST /api/v1/jobs",
+          { ...quantize, id: "job-1", params: { chunks: 32 } },
+          { ...quantize, id: "job-1", params: { chunk: 32 } },
+          "chunk",
+        ],
+        [
+          "PATCH /api/v1/jobs/job-1",
+          { status: "failed" },
+          { status: "failed", error: "why" },
+          "error",
+        ],
+      ];
+      for (const [request, good, misspelled, field] of cases) {
+        const before = await readCatalog();
+        const refused = await send(request, JSON.stringify(misspelled));
+        const answer = await refused.text();
+        expect([request, field, refused.status]).toEqual([request, field, 400]);
+        expect(answer).toContain(`Unrecognized key: \\"${field}\\"`);
+        expect(answer).not.toContain("provider-key");
+        expect(await readCatalog()).toEqual(before);
+
+        const taken = await send(request, JSON.stringify(good));
+        expect([request, field, taken.ok]).toEqual([request, field, true]);
+        expect(await readCatalog()).not.toEqual(before);
+      }
+    });
+  });
+
+  test("an empty object still gives a key with the defaults", async () => {
+    await withSignedInApp(async (ctx) => {
+      const { send } = client(ctx);
+      const created = await send("POST /api/v1/keys", "{}");
+      expect(created.status).toBe(201);
+      const { id } = (await created.json()) as { id: string };
+      const { keys } = (await (await send("GET /api/v1/keys")).json()) as { keys: unknown[] };
+      expect(keys).toContainEqual(
+        expect.objectContaining({ id, name: "harness-key", allowedModels: ["*"] }),
+      );
+    });
+  });
+
+  test("a newer Gateway may send the Control Plane a field that it doesn't know", async () => {
+    await withSignedInApp(async ({ app }) => {
+      const lease = {
+        workerId: "wrk-1",
+        modelId: "qwen-coder",
+        providerId: "local-aws-emulator",
+        providerInstanceId: "i-1",
+      };
+      for (const [path, body, status] of [
+        ["/internal/leases", lease, 201],
+        ["/internal/usage", { modelId: "qwen-coder" }, 201],
+        ["/internal/verify-key", { token: "ngpu_sk_unknown" }, 200],
+      ] as const) {
+        const response = await app.request(`${BASE_URL}${path}`, {
+          method: "POST",
+          headers: { "x-internal-secret": "test-gateway-secret" },
+          body: JSON.stringify({ ...body, sinceVersion: "0.9.0" }),
+        });
+        expect([path, response.status]).toEqual([path, status]);
+      }
     });
   });
 });

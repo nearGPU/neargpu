@@ -113,7 +113,7 @@ async function isOrganizationMember(db: AppDatabase, userId: string, organizatio
   return membership !== undefined;
 }
 
-const providerCredentialsSchema = z.object({
+const providerCredentialsSchema = z.strictObject({
   apiKey: z.string().min(1).optional(),
   awsAccessKeyId: z.string().min(1).optional(),
   awsSecretAccessKey: z.string().min(1).optional(),
@@ -165,15 +165,26 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     await next();
   });
 
+  // A body that isn't JSON is refused here for every route, so that none takes it for an empty object: a key
+  // without `allowedModels` is for all models. For the same reason, the schemas of the routes refuse unknown fields.
+  app.on(["POST", "PUT", "PATCH"], "/api/v1/*", async (c, next) => {
+    try {
+      await c.req.json();
+    } catch {
+      return c.json({ error: "The body is not valid JSON" }, 400);
+    }
+    await next();
+  });
+
   // Issue a scoped `ngpu_sk_...` API key for coding harnesses
   app.post("/api/v1/keys", async (c) => {
-    const bodySchema = z.object({
+    const bodySchema = z.strictObject({
       name: z.string().min(1).default("harness-key"),
       allowedModels: z.array(z.string()).max(MAX_KEY_ALLOWED_MODELS).optional(),
       organizationId: z.string().optional(),
       providerId: z.string().min(1).optional(),
     });
-    const parsed = bodySchema.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = bodySchema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -234,7 +245,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
 
   app.post("/api/v1/providers", async (c) => {
     const schema = z
-      .object({
+      .strictObject({
         id: z.string().min(1),
         name: z.string().min(1),
         kind: z.enum(["aws-ec2", "akash", "openstack", "prime-intellect", "runpod", "remote-node"]),
@@ -275,7 +286,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
           });
         }
       });
-    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = schema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -319,7 +330,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   const speculativeDecodingSchema = z
-    .object({
+    .strictObject({
       mode: z.enum([
         "ngram-mod",
         "ngram-simple",
@@ -350,7 +361,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     });
 
   app.post("/api/v1/models", async (c) => {
-    const schema = z.object({
+    const schema = z.strictObject({
       id: z.string().min(1),
       displayName: z.string().min(1),
       hfRepo: z.string().min(1),
@@ -359,7 +370,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       engine: z.enum(["llama-server", "mistral-rs", "mlx", "splash"]).default("llama-server"),
       vramRequiredMb: z.number().int().positive().default(4096),
       engineConfig: z
-        .object({
+        .strictObject({
           contextLength: z.number().int().positive().default(32768),
           toolCallGrammar: z.boolean().default(true),
           cacheReuseTokens: z.number().int().nonnegative().default(256),
@@ -368,7 +379,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         })
         .optional(),
     });
-    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = schema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -384,7 +395,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.patch("/api/v1/models/:id", async (c) => {
-    const patchSchema = z.object({
+    const patchSchema = z.strictObject({
       displayName: z.string().min(1).optional(),
       hfRepo: z.string().min(1).optional(),
       s3Uri: z.string().startsWith("s3://").optional(),
@@ -392,7 +403,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       engine: z.enum(["llama-server", "mistral-rs", "mlx", "splash"]).optional(),
       vramRequiredMb: z.number().int().positive().optional(),
       engineConfig: z
-        .object({
+        .strictObject({
           contextLength: z.number().int().positive().optional(),
           toolCallGrammar: z.boolean().optional(),
           cacheReuseTokens: z.number().int().nonnegative().optional(),
@@ -401,7 +412,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         })
         .optional(),
     });
-    const parsed = patchSchema.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = patchSchema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -474,14 +485,14 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.post("/api/v1/adapters", async (c) => {
-    const schema = z.object({
+    const schema = z.strictObject({
       id: z.string().min(1),
       name: z.string().min(1),
       baseModelId: z.string().min(1).optional(),
       s3Uri: z.string().startsWith("s3://"),
       defaultScale: z.number().positive().max(4).default(1.0),
     });
-    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = schema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -516,7 +527,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
   });
 
   app.post("/api/v1/deployments", async (c) => {
-    const schema = z.object({
+    const schema = z.strictObject({
       id: z.string().min(1),
       modelId: z.string().min(1),
       providerId: z.string().min(1),
@@ -526,7 +537,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         .default([]),
       loraAdapters: z
         .array(
-          z.object({
+          z.strictObject({
             id: z.string().min(1),
             scale: z.number().positive().max(4).optional(),
           }),
@@ -543,7 +554,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       maxConcurrentPerWorker: z.number().int().positive().default(4),
       idleTimeoutSec: z.number().int().positive().default(600),
     });
-    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = schema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -634,7 +645,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
 
   app.post("/api/v1/jobs", async (c) => {
     const schema = z
-      .object({
+      .strictObject({
         id: z.string().min(1).optional(),
         kind: z.enum(["imatrix-quantize", "finetune"]),
         baseModelId: z.string().min(1).optional(),
@@ -643,7 +654,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         outputS3Uri: z.string().startsWith("s3://"),
         targetQuant: z.string().min(1).optional(),
         params: z
-          .object({
+          .strictObject({
             chunks: z.number().int().positive().optional(),
             epochs: z.number().int().positive().optional(),
             learningRate: z.number().positive().optional(),
@@ -661,7 +672,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
         }
       });
 
-    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = schema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -707,7 +718,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
 
   app.patch("/api/v1/jobs/:id", async (c) => {
     const jobId = c.req.param("id");
-    const schema = z.object({
+    const schema = z.strictObject({
       status: z
         .enum(["pending", "running", "completed", "failed", "promoted", "rejected"])
         .optional(),
@@ -715,7 +726,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
       candidateScorePct: z.number().min(0).max(100).nullable().optional(),
       errorMessage: z.string().nullable().optional(),
     });
-    const parsed = schema.safeParse(await c.req.json().catch(() => ({})));
+    const parsed = schema.safeParse(await c.req.json());
     if (!parsed.success) {
       return c.json({ error: parsed.error.flatten() }, 400);
     }
@@ -1038,6 +1049,7 @@ export function createControlPlaneApp(deps: ControlPlaneDeps) {
     if (c.req.header("x-internal-secret") !== internalSecret) {
       return c.json({ error: "Forbidden" }, 403);
     }
+    // Ignores unknown fields, because the Gateway is updated first and may send new ones
     const schema = z.object({
       workerId: z.string().min(1),
       deploymentId: z.string().min(1).optional(),

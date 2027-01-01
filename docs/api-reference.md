@@ -13,6 +13,21 @@ The Control Plane manages operator authentication, scoped `ngpu_sk_...` API keys
 - **Catalog Routes (`/api/v1/*`):** Every request needs the login of an operator, which is a Better Auth session in `Authorization: Bearer <SESSION_TOKEN>` or in the session cookie. Without one the answer is `401 Unauthorized`, whatever the method, and also when there is no such route. An `ngpu_sk_...` API key is not a login. `GET /api/v1/models` and `GET /api/v1/deployments` accept `x-internal-secret: <INTERNAL_CONTROL_SECRET>` as well, because the Gateway reads these two lists.
 - **Internal Gateway Routes (`/internal/*`):** Require `x-internal-secret: <INTERNAL_CONTROL_SECRET>` (returns `403 Forbidden` on mismatch).
 
+### Request Bodies
+
+Every `POST` and `PATCH` under `/api/v1` needs a body in JSON, even if it is only `{}`. The answer is `400 Bad Request`, and nothing changes, if the body is empty, isn't valid JSON, or has a field that the route doesn't know. So a misspelled `allowedModels` can't give a key for all models. The answer names the field:
+
+```json
+{
+  "error": {
+    "formErrors": ["Unrecognized key: \"allowedModles\""],
+    "fieldErrors": {}
+  }
+}
+```
+
+An unknown field inside another object is under `fieldErrors`, for example as `"credentials": ["Unrecognized key: \"apikey\""]`.
+
 ---
 
 ### `GET /health`
