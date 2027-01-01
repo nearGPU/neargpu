@@ -20,15 +20,16 @@ You pay RunPod for every minute in which the machine exists, also while it waits
 - If your Mac sleeps or goes offline, or if you stop nearGPU, the machine notices it and ends by itself a few minutes later.
 - RunPod works with credit that you pay in beforehand. If you leave its **Auto-Pay** off, it can't take more than that.
 
-We have rented these three GPUs with nearGPU, on 31 December 2026 and 1 January 2027, for the model of this guide:
+We have rented these four GPUs with nearGPU, on 31 December 2026 and 1 January 2027, for the model of this guide:
 
 | GPU                           | Price per hour | First word, GPU not rented yet | First word, GPU running | Speed                     |
 | :---------------------------- | :------------- | :----------------------------- | :---------------------- | :------------------------ |
 | RTX A4000, 16 GB              | $0.25          | 70 seconds                     | not measured            | 103 tokens per second     |
 | RTX A5000, 24 GB              | $0.27          | 46 seconds                     | 0.2 seconds             | 164 tokens per second     |
-| RTX PRO 4000 Blackwell, 24 GB | $0.57          | 40 seconds                     | 0.1 seconds             | 167–192 tokens per second |
+| RTX PRO 4000 Blackwell, 24 GB | $0.57          | 29 and 40 seconds              | 0.1 seconds             | 167–192 tokens per second |
+| A40, 48 GB                    | $0.59          | 51 seconds                     | 0.2 seconds             | 159 tokens per second     |
 
-Before a machine can answer, it loads nearGPU's worker, the software that runs the model there. That is 2.7 GB, and each of these three already had a part of it. A machine that has to load all of it takes longer, and we haven't measured that yet.
+Before a machine can answer, it loads nearGPU's worker, the software that runs the model there. That is 2.7 GB, and each of these machines already had a part of it. A machine that has to load all of it takes longer, and we haven't measured that yet.
 
 ## How It Fits Together
 
@@ -262,7 +263,7 @@ Go on only if it says `sharded model weights already present in S3`. If it ends 
 - If that uploads the model, the first upload wasn't complete. Run the check again afterwards.
 - If that says `already present`, the model is there, but the read-only token can't read it. It may be for another bucket. Create a new one as in step 2, and add RunPod again, as the [last table](#if-something-goes-wrong) says for `401`.
 
-**The next command rents a GPU.** In our tests, the first word came after 40 to 70 seconds. If a start hangs, nearGPU gives up after 15 minutes. If you press Ctrl+C before the answer comes, that ends only the question: the machine starts all the same, and goes two minutes later. To get rid of it at once, restart the Gateway as in step 5.
+**The next command rents a GPU.** In our tests, the first word came after 30 to 70 seconds. If the machine can't load the model, RunPod starts its worker again up to three times, and then you get an error. In our test with a missing file, it came a minute and a half after the question. If the machine only hangs, nearGPU gives up after 15 minutes. If you press Ctrl+C before the answer comes, that ends only the question: the machine starts all the same, and goes two minutes later. To get rid of it at once, restart the Gateway as in step 5.
 
 ```bash
 curl -N http://127.0.0.1:8080/v1/chat/completions \
@@ -337,17 +338,18 @@ Before the first question, nothing has been rented yet:
 | `Address already in use`, or `Is port 3001 in use?`                         | Another program has the port 8080, 8081 or 3001 | The first command of step 5 names it. End it and try again                 |
 | `401` from `ngpu`, or `Invalid or missing API key`                          | This terminal doesn't know your keys            | Run `. .data/rented/env` in it                                             |
 
-After a question, `ngpu fleet` shows what RunPod has said:
+After a question, `ngpu fleet` shows what has gone wrong. In a line with `[failed]`, look at what comes right after `ago:`.
 
-| What you see                                                 | What it means                                                                                                           | What to do                                                                                                                                                                                                  |
-| :----------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `[failed]` with `400` for every GPU                          | All of them are sold out                                                                                                | Try later, or name others: run `ngpu deployments delete first-gpu`, and create it again as in step 6. [RunPod's list](https://docs.runpod.io/references/gpu-types) has the names                            |
-| `[failed]` with `402`                                        | Your credit is used up                                                                                                  | Pay in more                                                                                                                                                                                                 |
-| `[failed]` with `401` or `403`                               | RunPod doesn't accept the key, or the key lacks **Read** and **Write** for **Pods**                                     | Create a new key, put it into the file and load that. Add RunPod again as in step 6, but with `--id runpod-2`. Then run `ngpu deployments delete first-gpu`, and create it again with `--provider runpod-2` |
-| `state=starting` for more than five minutes                  | The machine is slow, or it can't load the model                                                                         | Open the Pod in RunPod's list and read its **Logs**                                                                                                                                                         |
-| `state=starting`, but RunPod's list has no such Pod any more | Its worker has given up. It couldn't reach your Gateway for two minutes, or it couldn't load the model in four attempts | Compare the address that the Gateway has printed with the one of the tunnel, and repeat the check of step 7                                                                                                 |
+| What you see                                                                            | What it means                                                                                                                  | What to do                                                                                                                                                                                                  |
+| :-------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `400` for every GPU                                                                     | All of them are sold out                                                                                                       | Try later, or name others: run `ngpu deployments delete first-gpu`, and create it again as in step 6. [RunPod's list](https://docs.runpod.io/references/gpu-types) has the names                            |
+| `402`                                                                                   | Your credit is used up                                                                                                         | Pay in more                                                                                                                                                                                                 |
+| `401` or `403`                                                                          | RunPod doesn't accept the key, or the key lacks **Read** and **Write** for **Pods**                                            | Create a new key, put it into the file and load that. Add RunPod again as in step 6, but with `--id runpod-2`. Then run `ngpu deployments delete first-gpu`, and create it again with `--provider runpod-2` |
+| `the machine has ended`, and further on `The worker has reported:`                      | The machine couldn't load or run the model. RunPod has started its worker again, up to three times, and then ended the machine | Look up what comes after `reported:` under [Why a start has failed](./cloud-deployment.md#why-a-start-has-failed). If it has `AccessDenied` or `NoSuchKey` in it, repeat the check of step 7                |
+| `the machine has ended`, and further on `The worker has reported nothing to` an address | The machine couldn't reach your Gateway there for two minutes, or its worker has never run                                     | Compare the address with the one of the tunnel, and repeat the check with `/health` from step 5. If both are right, ask again, and read the Pod's **Logs** in RunPod's list while it starts                 |
+| `state=starting` for more than five minutes, without an `error`                         | The machine is slow                                                                                                            | Open the Pod in RunPod's list and read its **Logs**. If you don't want to wait, restart the Gateway: it deletes the machine at once                                                                         |
 
-In both cases with `state=starting`, a restart of the Gateway ends the waiting. It deletes the machine at once, and your next question rents a new one. If RunPod has no such Pod any more, the old one can stay in `ngpu fleet` as `state=deleting` for a few minutes. It costs nothing.
+While RunPod still tries to start the worker, the machine has `state=starting` in `ngpu fleet`, with the reason after `error=`. After a failed start, your next question rents a new machine. The old one can stay in `ngpu fleet` as `state=deleting` for a few minutes, even if RunPod's list has no such Pod any more. Then it costs nothing.
 
 ## Where to Go from Here
 
