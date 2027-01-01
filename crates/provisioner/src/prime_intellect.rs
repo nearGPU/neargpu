@@ -1,6 +1,6 @@
 use crate::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnError, SpawnWorkerRequest, Termination,
-    api_client, read_termination, spawn_error::send_order,
+    ComputeProvider, InstanceHandle, InstanceState, InstanceStatus, SpawnError, SpawnWorkerRequest,
+    Termination, api_client, read_termination, spawn_error::send_order, status::ask_about_machine,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -64,27 +64,18 @@ impl ComputeProvider for PrimeIntellectProvider {
         })
     }
 
-    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceState> {
-        let resp: serde_json::Value = self
+    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceStatus> {
+        let question = self
             .http
             .get(format!("{}/pods/{}", self.base_url, handle.instance_id))
-            .bearer_auth(&self.api_key)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        let status = resp
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("UNKNOWN");
-        Ok(match status {
-            "PROVISIONING" | "PENDING" => InstanceState::Pending,
-            "ACTIVE" | "RUNNING" => InstanceState::Running,
-            "TERMINATED" | "STOPPED" => InstanceState::Terminated,
-            _ => InstanceState::Unknown,
+            .bearer_auth(&self.api_key);
+        ask_about_machine(question, |pod| match pod["status"].as_str() {
+            Some("PROVISIONING" | "PENDING") => InstanceState::Pending.into(),
+            Some("ACTIVE" | "RUNNING") => InstanceState::Running.into(),
+            Some("TERMINATED" | "STOPPED") => InstanceState::Terminated.into(),
+            _ => InstanceState::Unknown.into(),
         })
+        .await
     }
 
     async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination> {

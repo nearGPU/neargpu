@@ -6,6 +6,7 @@ pub mod prime_intellect;
 mod redirects;
 pub mod runpod;
 mod spawn_error;
+mod status;
 #[cfg(test)]
 mod test_server;
 
@@ -15,10 +16,14 @@ use neargpu_protocol::{ProviderKind, ProviderRecord, WorkerBootstrapPayload};
 pub use redirects::{describe_redirect, http_client, successful};
 use serde::{Deserialize, Serialize};
 pub use spawn_error::{SpawnError, SpawnFailure};
+pub use status::{InstanceState, InstanceStatus};
 use std::time::Duration;
 
 /// How long a provider may take to answer a call completely.
 pub(crate) const CALL_LIMIT: Duration = Duration::from_secs(30);
+
+/// How many bytes of an answer are read. What RunPod says about a pod holds the whole order.
+pub(crate) const LONGEST_ANSWER: usize = 1024 * 1024;
 
 /// How often a create call is sent at most. After a timeout, a broken connection or a server error,
 /// nobody knows whether there is a machine now. RunPod and EC2 then get the same call again, and
@@ -59,15 +64,6 @@ pub struct InstanceHandle {
     pub instance_id: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InstanceState {
-    Pending,
-    Running,
-    Terminated,
-    Unknown,
-}
-
 /// What a provider answered when it was asked to delete a machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Termination {
@@ -84,7 +80,7 @@ pub enum Termination {
 pub trait ComputeProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
     async fn spawn(&self, req: &SpawnWorkerRequest) -> Result<InstanceHandle, SpawnError>;
-    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceState>;
+    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceStatus>;
     async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination>;
 }
 
@@ -94,6 +90,21 @@ pub(crate) fn api_client() -> reqwest::Client {
         .timeout(CALL_LIMIT)
         .build()
         .expect("building an HTTP client needs nothing from outside")
+}
+
+/// The body of an answer, or nothing if it is longer than `limit` bytes.
+pub(crate) async fn read_body(
+    mut answer: reqwest::Response,
+    limit: usize,
+) -> reqwest::Result<Option<Vec<u8>>> {
+    let mut body = Vec::new();
+    while let Some(part) = answer.chunk().await? {
+        body.extend_from_slice(&part);
+        if body.len() > limit {
+            return Ok(None);
+        }
+    }
+    Ok(Some(body))
 }
 
 /// Reads the answer to a `DELETE` request for a machine.
@@ -420,7 +431,7 @@ mod tests {
     }
 
     /// The drivers that work without a library of the provider. The one for EC2 follows no redirect.
-    fn rest_clouds() -> impl Iterator<Item = ProviderKind> {
+    pub(crate) fn rest_clouds() -> impl Iterator<Item = ProviderKind> {
         CLOUDS
             .into_iter()
             .filter(|kind| *kind != ProviderKind::AwsEc2)
@@ -600,7 +611,7 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let req_str = read_http_request(&mut stream).await;
             assert!(req_str.starts_with("GET /pods/pod_abc123 "));
-            let resp_body = r#"{"id":"pod_abc123","desiredStatus":"RUNNING"}"#;
+            let resp_body = r#"{"id":"pod_abc123","status":"RUNNING"}"#;
             let http_resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_body.len(),
@@ -646,8 +657,8 @@ mod tests {
         assert_eq!(handle.instance_id, "pod_abc123");
         assert_eq!(handle.provider_kind, ProviderKind::Runpod);
 
-        let state = provider.status(&handle).await.unwrap();
-        assert_eq!(state, InstanceState::Running);
+        let status = provider.status(&handle).await.unwrap();
+        assert_eq!(status, InstanceState::Running.into());
 
         provider.terminate(&handle).await.unwrap();
         server_task.await.unwrap();

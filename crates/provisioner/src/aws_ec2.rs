@@ -1,6 +1,6 @@
 use crate::{
-    CALL_LIMIT, CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnError,
-    SpawnFailure, SpawnWorkerRequest, Termination,
+    CALL_LIMIT, CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, InstanceStatus,
+    SpawnError, SpawnFailure, SpawnWorkerRequest, Termination,
     aws_client::{AwsEndpointOptions, build_ec2_client_with_credentials},
     redirects::describe_redirect,
     spawn_error::{describe, without_secrets},
@@ -81,6 +81,11 @@ where
         describe_redirect(answer.status().as_u16(), answer.headers().get("location"))
     });
     redirect.map_or_else(|| err.into(), |problem| anyhow!(problem))
+}
+
+/// Whether EC2 doesn't know the instance that a call was about.
+fn not_found<E: ProvideErrorMetadata>(err: &SdkError<E>) -> bool {
+    err.code() == Some("InvalidInstanceID.NotFound")
 }
 
 /// Why `RunInstances` has failed. The library has repeated the call by then, if that can help.
@@ -232,31 +237,35 @@ impl ComputeProvider for AwsEc2Provider {
         })
     }
 
-    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceState> {
-        let resp = self
+    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceStatus> {
+        let answer = self
             .client
             .describe_instances()
             .instance_ids(&handle.instance_id)
             .send()
-            .await
+            .await;
+        if answer.as_ref().is_err_and(not_found) {
+            return Ok(InstanceState::NotFound.into());
+        }
+        let answer = answer
             .map_err(explained)
             .context("ec2:DescribeInstances failed")?;
-
-        for res in resp.reservations() {
-            for inst in res.instances() {
-                if let Some(state) = inst.state().and_then(|s| s.name()) {
-                    return Ok(match state.as_str() {
-                        "pending" => InstanceState::Pending,
-                        "running" => InstanceState::Running,
-                        "shutting-down" | "terminated" | "stopping" | "stopped" => {
-                            InstanceState::Terminated
-                        }
-                        _ => InstanceState::Unknown,
-                    });
-                }
+        let reservations = answer.reservations().iter();
+        let instance = reservations.flat_map(|r| r.instances()).next();
+        let state = instance.and_then(|instance| instance.state()?.name());
+        let state = match state.map(|name| name.as_str()) {
+            Some("pending") => InstanceState::Pending,
+            Some("running") => InstanceState::Running,
+            Some("shutting-down" | "terminated" | "stopping" | "stopped") => {
+                InstanceState::Terminated
             }
-        }
-        Ok(InstanceState::Unknown)
+            _ => InstanceState::Unknown,
+        };
+        let message = instance.and_then(|instance| instance.state_reason()?.message());
+        Ok(InstanceStatus {
+            state,
+            message: message.map(str::to_string),
+        })
     }
 
     async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination> {
@@ -266,9 +275,7 @@ impl ComputeProvider for AwsEc2Provider {
             .instance_ids(&handle.instance_id)
             .send()
             .await;
-        if let Err(err) = &answer
-            && err.code() == Some("InvalidInstanceID.NotFound")
-        {
+        if answer.as_ref().is_err_and(not_found) {
             return Ok(Termination::NotKnown);
         }
         answer

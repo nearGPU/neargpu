@@ -2,7 +2,7 @@
 
 ## 1. Drivers
 
-- [ ] 1.1 Let `status` of all five drivers say whether a machine is there, has ended or is not known, and what the provider says about it. Test each driver against the local stand-in with every state from the table in `design.md`, an unknown state, `404`, `500`, silence, an answer that isn't JSON and one that doesn't end. Test RunPod's `EXITED` before, between and after the restarts, and an answer that holds an order with its secrets. Verify `bun run check` passes
+- [x] 1.1 Let `status` of all five drivers say whether a machine is there, has ended or is not known, and what the provider says about it. Test each driver against the local stand-in with every state from the table in `design.md`, an unknown state, `404`, `500`, silence, an answer that isn't JSON and one that doesn't end. Test RunPod's `EXITED` before, between and after the restarts, and an answer that holds an order with its secrets. Verify `bun run check` passes
 
 ## 2. Gateway
 

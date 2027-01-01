@@ -11,8 +11,8 @@ pub use neargpu_protocol::{
     WorkerBootstrapPayload,
 };
 pub use neargpu_provisioner::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnError, SpawnFailure, SpawnWorkerRequest,
-    build_provider_from_record,
+    ComputeProvider, InstanceHandle, InstanceState, InstanceStatus, SpawnError, SpawnFailure,
+    SpawnWorkerRequest, build_provider_from_record,
 };
 
 #[cfg(test)]

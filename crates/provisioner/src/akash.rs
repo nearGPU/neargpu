@@ -1,6 +1,6 @@
 use crate::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnError, SpawnWorkerRequest, Termination,
-    api_client, read_termination, spawn_error::send_order,
+    ComputeProvider, InstanceHandle, InstanceState, InstanceStatus, SpawnError, SpawnWorkerRequest,
+    Termination, api_client, read_termination, spawn_error::send_order, status::ask_about_machine,
 };
 use anyhow::Result;
 use async_trait::async_trait;
@@ -112,30 +112,23 @@ impl ComputeProvider for AkashProvider {
         })
     }
 
-    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceState> {
-        let resp: serde_json::Value = self
+    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceStatus> {
+        let question = self
             .http
             .get(format!(
                 "{}/v1/deployments/{}",
                 self.base_url, handle.instance_id
             ))
-            .header("x-api-key", &self.api_key)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        let state_str = resp
-            .pointer("/data/deployment/state")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
-
-        Ok(match state_str {
-            "active" => InstanceState::Running,
-            "closed" => InstanceState::Terminated,
-            _ => InstanceState::Pending,
-        })
+            .header("x-api-key", &self.api_key);
+        ask_about_machine(
+            question,
+            |answer| match answer["data"]["deployment"]["state"].as_str() {
+                Some("active") => InstanceState::Running.into(),
+                Some("closed") => InstanceState::Terminated.into(),
+                _ => InstanceState::Unknown.into(),
+            },
+        )
+        .await
     }
 
     async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination> {

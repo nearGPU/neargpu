@@ -4,7 +4,8 @@
 //! repeat the order, which holds storage keys and tokens. So clients only get the status, and each
 //! message is searched for secrets before anything else is done with it.
 
-use crate::CALL_LIMIT;
+use crate::{CALL_LIMIT, LONGEST_ANSWER, read_body};
+use anyhow::Context;
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -109,7 +110,13 @@ pub(crate) async fn send_order<T: DeserializeOwned>(
     let answer = order.send().await.map_err(unanswered)?;
     let status = answer.status();
     if status.is_success() {
-        return answer.json().await.map_err(unanswered);
+        let body = read_body(answer, LONGEST_ANSWER)
+            .await
+            .map_err(unanswered)?;
+        let machine = body
+            .context("the answer is too long")
+            .and_then(|body| serde_json::from_slice(&body).context("the answer cannot be read"));
+        return machine.map_err(|err| SpawnError::unanswered(false, err, secrets));
     }
     let explanation = read_explanation(answer).await;
     Err(SpawnError {
@@ -129,14 +136,8 @@ pub(crate) fn describe(status: u16) -> String {
 }
 
 /// The text of a refusal, if the provider's answer can be read to its end.
-async fn read_explanation(mut answer: Response) -> Option<String> {
-    let mut body = Vec::new();
-    while let Some(part) = answer.chunk().await.ok()? {
-        body.extend_from_slice(&part);
-        if body.len() > LONGEST_REFUSAL {
-            return None;
-        }
-    }
+async fn read_explanation(answer: Response) -> Option<String> {
+    let body = read_body(answer, LONGEST_REFUSAL).await.ok()??;
     let body = serde_json::from_slice(&body).ok()?;
     let mut texts = Vec::new();
     find_texts(&body, &mut texts);

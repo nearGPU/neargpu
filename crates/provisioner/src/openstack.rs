@@ -1,13 +1,13 @@
 use crate::{
-    ComputeProvider, InstanceHandle, InstanceState, SpawnError, SpawnWorkerRequest, Termination,
-    api_client, read_termination, spawn_error::send_order,
+    ComputeProvider, InstanceHandle, InstanceState, InstanceStatus, SpawnError, SpawnWorkerRequest,
+    Termination, api_client, read_termination, spawn_error::send_order, status::ask_about_machine,
 };
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use neargpu_protocol::ProviderKind;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// 100% Open-Source Cloud Stack Driver (OpenStack Nova / Ironic Compute API v2.1).
 /// Compatible with sovereign & bare-metal GPU clouds (OVHcloud, Infomaniak, Chameleon, Genesis, private OpenStack).
@@ -28,6 +28,18 @@ impl OpenStackProvider {
                 .unwrap_or_else(|_| "ubuntu-24.04-cuda-node-agent".to_string()),
         }
     }
+}
+
+fn read_server(answer: &Value) -> InstanceStatus {
+    let server = &answer["server"];
+    let state = match server["status"].as_str() {
+        Some("BUILD") => InstanceState::Pending,
+        Some("ACTIVE") => InstanceState::Running,
+        Some("DELETED" | "SHUTOFF" | "ERROR") => InstanceState::Terminated,
+        _ => InstanceState::Unknown,
+    };
+    let message = server["fault"]["message"].as_str().map(str::to_string);
+    InstanceStatus { state, message }
 }
 
 #[derive(Deserialize)]
@@ -77,31 +89,15 @@ impl ComputeProvider for OpenStackProvider {
         })
     }
 
-    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceState> {
-        let resp: serde_json::Value = self
+    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceStatus> {
+        let question = self
             .http
             .get(format!(
                 "{}/servers/{}",
                 self.compute_endpoint, handle.instance_id
             ))
-            .header("X-Auth-Token", &self.auth_token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        let status = resp
-            .pointer("/server/status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("UNKNOWN");
-
-        Ok(match status {
-            "BUILD" => InstanceState::Pending,
-            "ACTIVE" => InstanceState::Running,
-            "DELETED" | "SHUTOFF" | "ERROR" => InstanceState::Terminated,
-            _ => InstanceState::Unknown,
-        })
+            .header("X-Auth-Token", &self.auth_token);
+        ask_about_machine(question, read_server).await
     }
 
     async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination> {

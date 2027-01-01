@@ -1,12 +1,13 @@
 use crate::{
-    CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, SpawnError, SpawnFailure,
-    SpawnWorkerRequest, Termination, api_client, read_termination, spawn_error::send_order,
+    CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, InstanceStatus, SpawnError,
+    SpawnFailure, SpawnWorkerRequest, Termination, api_client, read_termination,
+    spawn_error::send_order, status::ask_about_machine,
 };
 use anyhow::Result;
 use async_trait::async_trait;
 use neargpu_protocol::ProviderKind;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 use tracing::warn;
 
@@ -36,6 +37,35 @@ fn min_cuda_version(setting: Option<&str>) -> Option<String> {
     (!version.is_empty()).then(|| version.to_string())
 }
 
+/// Reads what RunPod says about a pod. Its answer also holds the order with all secrets, so nothing but
+/// these numbers goes into the message.
+fn read_pod(pod: &Value) -> InstanceStatus {
+    let restarts = &pod["restarts"];
+    let count = restarts["count"].as_u64();
+    let exit_code = restarts["lastExitCode"].as_i64();
+    // RunPod doesn't say whether a pod is called `EXITED` between two restarts
+    let stays_down = match restarts["policy"].as_str() {
+        Some("NEVER") => true,
+        Some("ON_FAILURE") if exit_code == Some(0) => true,
+        _ => {
+            let most = restarts["max"].as_u64();
+            count.zip(most).is_some_and(|(count, most)| count >= most)
+        }
+    };
+    let state = match pod["status"].as_str() {
+        Some("PROVISIONING" | "STARTING") => InstanceState::Pending,
+        Some("RUNNING") => InstanceState::Running,
+        Some("EXITED") if !stays_down => InstanceState::Pending,
+        Some("EXITED" | "ERROR" | "TERMINATED") => InstanceState::Terminated,
+        _ => InstanceState::Unknown,
+    };
+    let message = count.zip(exit_code).map(|(count, code)| {
+        let restarts = if count == 1 { "restart" } else { "restarts" };
+        format!("{count} {restarts}, last exit code {code}")
+    });
+    InstanceStatus { state, message }
+}
+
 impl RunPodProvider {
     pub fn new(base_url: String, api_key: String) -> Self {
         Self {
@@ -52,7 +82,7 @@ impl RunPodProvider {
     async fn create_pod(
         &self,
         key: &str,
-        body: &serde_json::Value,
+        body: &Value,
         secrets: &[&str],
     ) -> Result<Pod, SpawnError> {
         let order = self
@@ -131,29 +161,12 @@ impl ComputeProvider for RunPodProvider {
         })
     }
 
-    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceState> {
-        let resp: serde_json::Value = self
+    async fn status(&self, handle: &InstanceHandle) -> Result<InstanceStatus> {
+        let question = self
             .http
             .get(format!("{}/pods/{}", self.base_url, handle.instance_id))
-            .bearer_auth(&self.api_key)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-
-        let status = resp
-            .get("desiredStatus")
-            .or_else(|| resp.get("status"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("UNKNOWN");
-
-        Ok(match status {
-            "CREATED" | "PROVISIONING" | "PENDING" => InstanceState::Pending,
-            "RUNNING" => InstanceState::Running,
-            "EXITED" | "TERMINATED" | "STOPPED" => InstanceState::Terminated,
-            _ => InstanceState::Unknown,
-        })
+            .bearer_auth(&self.api_key);
+        ask_about_machine(question, read_pod).await
     }
 
     async fn terminate(&self, handle: &InstanceHandle) -> Result<Termination> {
@@ -193,6 +206,55 @@ mod tests {
                 gpu["minCudaVersion"] = json!(version);
             }
             assert_eq!(body["gpu"], gpu, "{setting:?}");
+        }
+    }
+
+    #[test]
+    fn a_pod_has_ended_once_nothing_starts_its_worker_again() {
+        let none = Value::Null;
+        for (policy, max, count, exit_code, ended) in [
+            // With the policy of our orders: before, between and after the restarts
+            ("ON_FAILURE", json!(3), json!(0), json!(1), false),
+            ("ON_FAILURE", json!(3), json!(1), json!(1), false),
+            ("ON_FAILURE", json!(3), json!(2), json!(137), false),
+            ("ON_FAILURE", json!(3), json!(3), json!(1), true),
+            // A worker that nobody needs any more
+            ("ON_FAILURE", json!(3), json!(0), json!(0), true),
+            ("ON_FAILURE", json!(3), json!(2), json!(0), true),
+            // Nothing says that it is over
+            ("ON_FAILURE", json!(3), json!(0), none.clone(), false),
+            ("ON_FAILURE", json!(3), none.clone(), json!(1), false),
+            ("", none.clone(), none.clone(), none.clone(), false),
+            ("ALWAYS", json!(3), json!(2), json!(0), false),
+            ("ALWAYS", json!(3), json!(3), json!(0), true),
+            ("ALWAYS", none.clone(), json!(99), json!(1), false),
+            ("NEVER", none.clone(), json!(0), json!(1), true),
+        ] {
+            let restarts = json!({
+                "policy": policy, "max": max, "count": count, "lastExitCode": exit_code,
+                "terminateOnExit": true,
+            });
+            let state = read_pod(&json!({ "status": "EXITED", "restarts": restarts })).state;
+            assert_eq!(state == InstanceState::Terminated, ended, "{restarts}");
+            assert_eq!(state == InstanceState::Pending, !ended, "{restarts}");
+        }
+        let without = read_pod(&json!({ "status": "EXITED" }));
+        assert_eq!(without, InstanceState::Pending.into());
+    }
+
+    #[test]
+    fn the_message_about_a_pod_has_its_restarts_and_the_last_exit_code() {
+        for (count, exit_code, expected) in [
+            (json!(0), Value::Null, None),
+            (json!(0), json!(1), Some("0 restarts, last exit code 1")),
+            (json!(1), json!(1), Some("1 restart, last exit code 1")),
+            (json!(2), json!(137), Some("2 restarts, last exit code 137")),
+            (json!("2"), json!("137"), None),
+        ] {
+            let restarts = json!({ "count": count, "lastExitCode": exit_code });
+            let status = read_pod(&json!({ "status": "RUNNING", "restarts": restarts }));
+            assert_eq!(status.message.as_deref(), expected, "{restarts}");
+            assert_eq!(status.state, InstanceState::Running);
         }
     }
 }
