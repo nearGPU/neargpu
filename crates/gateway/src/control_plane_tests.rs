@@ -95,9 +95,12 @@ async fn no_call_to_the_control_plane_goes_on_to_another_server() {
         cloud.answer_at(path, move || redirect_to(&address));
 
         let reply = cloud.gateway.ask(false);
+        // Connected until the client has its reply, because the end of a connection can swallow the rest
+        let mut worker = None;
         if expected == 200 {
             let machine = cloud.machine(1).await;
-            cloud.join(&machine).await.answer_request().await;
+            let worker = worker.insert(cloud.join(&machine).await);
+            worker.answer_request().await;
         }
         let (status, body) = finished(reply).await;
         assert_eq!(status, expected, "{path}: {body}");
