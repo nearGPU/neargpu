@@ -18,15 +18,23 @@ When a worker on a rented machine cannot fetch its model or start its engine, it
 - **THEN** the worker SHALL exit at most 10 seconds later, with the same status
 
 ### Requirement: Explanation of a Refusal by the Storage
-When the storage refuses a download or an upload, the worker's error SHALL name the file, and the status, the error code and the message of the storage's answer. It SHALL contain nothing else from that answer, because the storage can repeat the key in it, and because the errors of a standby node reach clients.
+When the storage refuses a download or an upload, the worker's error SHALL name the file that was asked for, and the status, the error code and the message of the storage's answer. It SHALL contain nothing else from that answer, and no message that repeats one of the worker's keys, because the errors of a standby node reach clients.
 
 #### Scenario: The storage does not know the key
 - **WHEN** Amazon S3 refuses a download with status `403`, the code `InvalidAccessKeyId`, a message and the ID of the key
 - **THEN** the error SHALL contain the status, the code and the message, but not the ID
 
+#### Scenario: The storage names the key in its message
+- **WHEN** a storage refuses a download with the message `The key 'AKIA…' is not valid`, which holds the ID of the worker's key
+- **THEN** the error SHALL contain the status and the code, and a note in place of the message
+
 #### Scenario: A web page in place of the storage
 - **WHEN** the address of the storage answers with status `403` and a web page of 20,000 characters
 - **THEN** the error SHALL contain the status, and nothing of the page
+
+#### Scenario: A file that is not a manifest
+- **WHEN** the address of the storage answers every request with status `200` and a web page
+- **THEN** the error SHALL say that the file is not the manifest of a model, and contain nothing of the page
 
 #### Scenario: Nobody answers at the address
 - **WHEN** no connection to the storage can be opened

@@ -115,6 +115,26 @@ struct Storage {
 }
 
 impl Storage {
+    /// Refuses every request with this explanation.
+    async fn refusing(explanation: String) -> Self {
+        let listener = listen("127.0.0.1:0");
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 8192]).await;
+                let length = explanation.len();
+                let head = format!("HTTP/1.1 403 Forbidden\r\nContent-Length: {length}");
+                let answer = format!("{head}\r\nConnection: close\r\n\r\n{explanation}");
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        Self {
+            endpoint,
+            requested: watch::channel(0).1,
+            send_weights: watch::channel(false).0,
+        }
+    }
+
     async fn start() -> Self {
         let listener = listen("127.0.0.1:0");
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
@@ -512,6 +532,46 @@ async fn a_standby_worker_gives_up_a_start_when_the_gateway_does() {
     // It goes away
     drop(node);
     expect_gone(&third).await;
+}
+
+/// The Gateway passes the errors of a standby node on to its clients.
+#[tokio::test]
+async fn a_standby_worker_repeats_neither_a_key_nor_a_page_from_the_storage() {
+    let unknown_key = "<Error><Code>InvalidAccessKeyId</Code><Message>No such key.</Message>\
+                       <AWSAccessKeyId>storage-key-id</AWSAccessKeyId></Error>";
+    let page = format!("<html>{}</html>", "Who are you? ".repeat(1500));
+    let workplace = Workplace::new("storage-refuses");
+    let gateway = listen("127.0.0.1:0");
+    let _worker = workplace.run_standby(&gateway);
+    let mut node = Tunnel::of_standby_node(&gateway).await;
+    for (explanation, expected) in [
+        (
+            unknown_key.to_string(),
+            "403 Forbidden, InvalidAccessKeyId: No such key.",
+        ),
+        (page, "403 Forbidden"),
+    ] {
+        let storage = Storage::refusing(explanation).await;
+        node.send(GatewayToNodeFrame::SpawnEngine {
+            request_id: "start".to_string(),
+            worker_id: "worker-1".to_string(),
+            bootstrap: Box::new(WorkerBootstrapPayload {
+                s3_access_key_id: Some("storage-key-id".to_string()),
+                s3_secret_access_key: Some("storage-secret".to_string()),
+                ..storage.bootstrap()
+            }),
+        })
+        .await;
+        match node.answer().await {
+            NodeToGatewayFrame::EngineError { message, .. } => assert_eq!(
+                message,
+                format!(
+                    "S3 GetObject failed for s3://weights/model.gguf.manifest.json: {expected}"
+                )
+            ),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

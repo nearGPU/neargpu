@@ -90,13 +90,17 @@ Both foreign texts go through the filter that exists for a provider's message ab
 If the storage refuses a file, the worker's error names the file, and the status, the error code and the message of the answer:
 
 ```text
-S3 GetObject failed for s3://my-models/qwen3-4b/model.gguf: 403 Forbidden, InvalidAccessKeyId:
-The AWS Access Key Id you provided does not exist in our records.
+S3 GetObject failed for s3://my-models/qwen3-4b/model.gguf.manifest.json: 403 Forbidden,
+InvalidAccessKeyId: The AWS Access Key Id you provided does not exist in our records.
 ```
+
+It names the file that was really asked for, here the manifest that `ngpu models push` uploads next to the parts of a model. Somebody who has uploaded a plain `model.gguf` would otherwise read that this file doesn't exist.
 
 With the whole answer, as today, the filter would leave this text out, because it repeats the ID of the key. So the operator would learn nothing about one of the likeliest mistakes. Uploads get the same wording. So do standby Macs, whose errors go to clients.
 
-If the storage can't be reached, the error says why, such as `Connection refused`.
+Some storages repeat the key in the message itself. So the message goes through the filter of decision 4 in the worker as well, with the worker's own keys.
+
+If the storage can't be reached, the error says why, such as `Connection refused`. If a web page with the status `200` comes instead of the manifest, the error says that this is not the manifest of a model. The parser's own error isn't passed on, because it can quote what it has read.
 
 ### 6. The lines of `llama-server`
 

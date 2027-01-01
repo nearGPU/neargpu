@@ -75,7 +75,7 @@ AWS_ENDPOINT_URL=https://127.0.0.1:9297 \
 
 > **Note on `aws/aws-emulator`'s 1 GiB S3 Cap:** `aws/aws-emulator` holds S3 objects in RAM and returns `503 ServiceUnavailable` past ~992 MiB. When targeting localhost, `seed-s3` automatically uploads the first 16 shards (256 MiB) + `.manifest.json` into `aws/aws-emulator` S3 and spills remaining shards to `.data/s3-overflow/` so multi-GB models (4B–30B+) stream cleanly offline. Against Cloudflare R2 or AWS S3, 100% of shards upload directly to S3.
 
-> **Seed again after the emulator restarts:** `aws/aws-emulator` loses its S3 objects when it stops, for example when you quit Docker or reboot. The catalog still lists your models, but waking one fails with `S3 GetObject manifest failed`, even if its weights are still in `.data/worker-cache/`. Run `seed-s3` again with the same file and the same `s3://` address, once for each file or folder the model uses (weights, draft model, LoRA adapters). It only uploads files, so the model's settings in the catalog stay as they are.
+> **Seed again after the emulator restarts:** `aws/aws-emulator` loses its S3 objects when it stops, for example when you quit Docker or reboot. The catalog still lists your models, but waking one fails with `S3 GetObject failed` and `404 Not Found`, even if its weights are still in `.data/worker-cache/`. Run `seed-s3` again with the same file and the same `s3://` address, once for each file or folder the model uses (weights, draft model, LoRA adapters). It only uploads files, so the model's settings in the catalog stay as they are.
 
 ---
 

@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use neargpu_protocol::ProviderRuntimeCredentials;
 use neargpu_provisioner::{
-    aws_client::{AwsEndpointOptions, build_s3_client_with_credentials},
+    aws_client::{AwsEndpointOptions, build_s3_client_with_credentials, explain_s3_error},
     http_client, successful,
 };
 use rustls_pki_types::{CertificateDer, pem::PemObject};
@@ -43,6 +43,47 @@ struct ShardedWeightManifest {
     overflow_dir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_format: Option<String>,
+}
+
+/// The S3-compatible storage that has the files of the models.
+struct Storage<'a> {
+    client: aws_sdk_s3::Client,
+    credentials: Option<&'a ProviderRuntimeCredentials>,
+}
+
+impl<'a> Storage<'a> {
+    async fn at(
+        options: &AwsEndpointOptions,
+        credentials: Option<&'a ProviderRuntimeCredentials>,
+    ) -> Result<Self> {
+        Ok(Self {
+            client: build_s3_client_with_credentials(options, credentials).await?,
+            credentials,
+        })
+    }
+
+    async fn get(&self, bucket: &str, key: &str) -> Result<Bytes> {
+        let request = self.client.get_object().bucket(bucket).key(key);
+        let answer = request.send().await.map_err(|err| {
+            let reason = explain_s3_error(err, self.credentials);
+            anyhow!("S3 GetObject failed for s3://{bucket}/{key}: {reason}")
+        })?;
+        let content = answer.body.collect().await.map_err(|err| {
+            let reason = anyhow::Error::from(err);
+            anyhow!("the download of s3://{bucket}/{key} has broken off: {reason:#}")
+        })?;
+        Ok(content.into_bytes())
+    }
+
+    async fn put(&self, bucket: &str, key: &str, content: Vec<u8>) -> Result<()> {
+        let request = self.client.put_object().bucket(bucket).key(key);
+        let request = request.body(ByteStream::from(content));
+        request.send().await.map_err(|err| {
+            let reason = explain_s3_error(err, self.credentials);
+            anyhow!("S3 PutObject failed for s3://{bucket}/{key}: {reason}")
+        })?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -301,9 +342,9 @@ pub async fn seed_file_to_s3_with_credentials(
         ca_bundle_path: None,
     };
     let is_local_emu = aws_opts.is_local_emulator();
-    let client = build_s3_client_with_credentials(&aws_opts, runtime_s3_creds).await?;
+    let storage = Storage::at(&aws_opts, runtime_s3_creds).await?;
 
-    let _ = client.create_bucket().bucket(&bucket).send().await;
+    let _ = storage.client.create_bucket().bucket(&bucket).send().await;
 
     let input_meta = tokio::fs::metadata(local_path)
         .await
@@ -323,14 +364,8 @@ pub async fn seed_file_to_s3_with_credentials(
             .join(".data/s3-overflow")
             .join(&bucket);
         let manifest_key = manifest_key_for(&key);
-        if let Ok(existing_obj) = client
-            .get_object()
-            .bucket(&bucket)
-            .key(&manifest_key)
-            .send()
-            .await
-            && let Ok(raw) = existing_obj.body.collect().await
-            && let Ok(m) = serde_json::from_slice::<ShardedWeightManifest>(&raw.into_bytes())
+        if let Ok(raw) = storage.get(&bucket, &manifest_key).await
+            && let Ok(m) = serde_json::from_slice::<ShardedWeightManifest>(&raw)
             && m.total_bytes == total_bytes
             && m.archive_format == archive_format
         {
@@ -387,7 +422,7 @@ pub async fn seed_file_to_s3_with_credentials(
         let path_buf = upload_source_path.clone();
         let bucket_ref = &bucket;
         let key_ref = &key;
-        let client_ref = &client;
+        let storage_ref = &storage;
         let overflow_ref = overflow_dir.as_deref();
 
         let results: Vec<Result<()>> = stream::iter(0..shard_count)
@@ -403,14 +438,7 @@ pub async fn seed_file_to_s3_with_credentials(
 
                     let shard_key = shard_key_for(key_ref, idx);
                     if idx < s3_shard_count {
-                        client_ref
-                            .put_object()
-                            .bucket(bucket_ref)
-                            .key(&shard_key)
-                            .body(ByteStream::from(Bytes::from(buf)))
-                            .send()
-                            .await
-                            .map_err(|e| anyhow!("S3 PutObject failed on shard {idx}: {e:?}"))?;
+                        storage_ref.put(bucket_ref, &shard_key, buf).await?;
                     } else if let Some(ov_dir) = overflow_ref {
                         let safe_shard = shard_key.replace('/', "__");
                         tokio::fs::write(ov_dir.join(safe_shard), &buf).await?;
@@ -440,14 +468,7 @@ pub async fn seed_file_to_s3_with_credentials(
             archive_format,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-        client
-            .put_object()
-            .bucket(&bucket)
-            .key(&manifest_key)
-            .body(ByteStream::from(Bytes::from(manifest_bytes)))
-            .send()
-            .await
-            .map_err(|e| anyhow!("S3 PutObject manifest failed: {e:?}"))?;
+        storage.put(&bucket, &manifest_key, manifest_bytes).await?;
 
         info!(
             s3_uri = %s3_uri,
@@ -496,7 +517,7 @@ pub async fn ensure_weights_from_s3_with_overflow(
     overflow_fetch: Option<&OverflowFetchConfig>,
 ) -> Result<PathBuf> {
     let (bucket, key) = parse_s3_uri(s3_uri)?;
-    let client = build_s3_client_with_credentials(
+    let storage = Storage::at(
         &AwsEndpointOptions {
             endpoint_url,
             region,
@@ -530,15 +551,10 @@ pub async fn ensure_weights_from_s3_with_overflow(
     };
 
     let manifest_key = manifest_key_for(&key);
-    let manifest_obj = client
-        .get_object()
-        .bucket(&bucket)
-        .key(&manifest_key)
-        .send()
-        .await
-        .map_err(|e| anyhow!("S3 GetObject manifest failed for {s3_uri}: {e:?}"))?;
-    let manifest_raw = manifest_obj.body.collect().await?.into_bytes();
-    let manifest: ShardedWeightManifest = serde_json::from_slice(&manifest_raw)?;
+    let manifest_raw = storage.get(&bucket, &manifest_key).await?;
+    // The parser's error can quote the file. At a wrong address, that is something else.
+    let manifest: ShardedWeightManifest = serde_json::from_slice(&manifest_raw)
+        .map_err(|_| anyhow!("s3://{bucket}/{manifest_key} is not the manifest of a model"))?;
     let is_tar_dir = manifest.archive_format.as_deref() == Some("tar");
 
     if is_tar_dir {
@@ -586,7 +602,7 @@ pub async fn ensure_weights_from_s3_with_overflow(
     let overflow_http_ref = &overflow_http;
     let bucket_ref = &bucket;
     let key_ref = &key;
-    let client_ref = &client;
+    let storage_ref = &storage;
     let tmp_ref = &tmp_file;
     let shard_sz = manifest.shard_size_bytes;
     let s3_limit = manifest.s3_shard_count;
@@ -597,14 +613,7 @@ pub async fn ensure_weights_from_s3_with_overflow(
         .map(|idx| async move {
             let shard_key = shard_key_for(key_ref, idx);
             let data: Bytes = if idx < s3_limit {
-                let obj = client_ref
-                    .get_object()
-                    .bucket(bucket_ref)
-                    .key(&shard_key)
-                    .send()
-                    .await
-                    .map_err(|e| anyhow!("S3 GetObject failed for {shard_key}: {e:?}"))?;
-                obj.body.collect().await?.into_bytes()
+                storage_ref.get(bucket_ref, &shard_key).await?
             } else {
                 let safe_shard = shard_key.replace('/', "__");
                 fetch_overflow_shard_bytes(
@@ -678,7 +687,7 @@ pub async fn ensure_artifact_from_s3(
     }
 
     let (bucket, key) = parse_s3_uri(s3_uri)?;
-    let client = build_s3_client_with_credentials(
+    let storage = Storage::at(
         &AwsEndpointOptions {
             endpoint_url,
             region,
@@ -687,15 +696,7 @@ pub async fn ensure_artifact_from_s3(
         runtime_s3_creds,
     )
     .await?;
-
-    let obj = client
-        .get_object()
-        .bucket(&bucket)
-        .key(&key)
-        .send()
-        .await
-        .map_err(|e| anyhow!("S3 GetObject failed for {s3_uri}: {e:?}"))?;
-    let bytes = obj.body.collect().await?.into_bytes();
+    let bytes = storage.get(&bucket, &key).await?;
 
     let safe_key = key.replace('/', "__");
     let target_dir = cache_dir.join(&bucket);
@@ -708,6 +709,132 @@ pub async fn ensure_artifact_from_s3(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader, copy, sink},
+        net::TcpListener,
+    };
+
+    const ACCESS_DENIED: &str = "<Error><Code>AccessDenied</Code><Message>No.</Message></Error>";
+    const MODEL: &str = "s3://weights/qwen/model.gguf";
+
+    /// What a server answers, with `length` instead of the length of the body if it breaks off.
+    fn answer(status: &str, body: &str, length: Option<usize>) -> String {
+        let length = length.unwrap_or(body.len());
+        format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    /// Starts a storage that answers each request by its first line, such as
+    /// `GET /weights/model.gguf.manifest.json?x-id=GetObject HTTP/1.1`.
+    async fn storage(answers: impl Fn(&str) -> String + Send + 'static) -> Option<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let mut client = BufReader::new(client);
+                let mut request = String::new();
+                let _ = client.read_line(&mut request).await;
+                let _ = client.write_all(answers(&request).as_bytes()).await;
+                let _ = client.shutdown().await;
+                // Closing while a part of the request is unread could take the answer away again
+                let _ = copy(&mut client, &mut sink()).await;
+            }
+        });
+        Some(url)
+    }
+
+    fn keys() -> ProviderRuntimeCredentials {
+        ProviderRuntimeCredentials {
+            s3_access_key_id: Some("storage-key-id".to_string()),
+            s3_secret_access_key: Some("storage-secret".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_error_of_a_download_names_the_file_and_what_was_wrong_with_it() {
+        let manifest = serde_json::json!({
+            "fileName": "model.gguf",
+            "totalBytes": 4,
+            "shardSizeBytes": 4,
+            "shardCount": 1,
+            "s3ShardCount": 1,
+            "overflowDir": null,
+        });
+        let manifest = answer("200 OK", &manifest.to_string(), None);
+        let page = format!("<html>{}</html>", "Who are you? ".repeat(1500));
+        let keys = keys();
+        // The answers for the manifest and for the weights, and the beginning of the error
+        for (for_manifest, for_weights, expected) in [
+            (
+                answer("403 Forbidden", ACCESS_DENIED, None),
+                String::new(),
+                "S3 GetObject failed for s3://weights/qwen/model.gguf.manifest.json: \
+                 403 Forbidden, AccessDenied: No.",
+            ),
+            (
+                answer("200 OK", &page, None),
+                String::new(),
+                "s3://weights/qwen/model.gguf.manifest.json is not the manifest of a model",
+            ),
+            (
+                manifest.clone(),
+                answer("403 Forbidden", ACCESS_DENIED, None),
+                "S3 GetObject failed for s3://weights/qwen/model.gguf.part.00000: \
+                 403 Forbidden, AccessDenied: No.",
+            ),
+            (
+                manifest,
+                answer("200 OK", "GG", Some(4)),
+                "the download of s3://weights/qwen/model.gguf.part.00000 has broken off: ",
+            ),
+        ] {
+            let endpoint = storage(move |request| {
+                let about_manifest = request.contains(".manifest.json");
+                let answer = if about_manifest {
+                    &for_manifest
+                } else {
+                    &for_weights
+                };
+                answer.clone()
+            })
+            .await;
+            let cache = std::env::temp_dir().join(format!("ngpu-download-{}", Uuid::new_v4()));
+            let region = "auto".to_string();
+            let weights = ensure_weights_from_s3(MODEL, endpoint, region, Some(&keys), &cache);
+            let error = format!("{:#}", weights.await.unwrap_err());
+            assert!(error.starts_with(expected), "{error}");
+            assert!(error.len() < expected.len() + 200, "{error}");
+            let _ = tokio::fs::remove_dir_all(&cache).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_error_of_an_upload_names_the_file_and_what_was_wrong_with_it() {
+        let weights = std::env::temp_dir().join(format!("ngpu-upload-{}.gguf", Uuid::new_v4()));
+        tokio::fs::write(&weights, b"GGUF").await.unwrap();
+        let keys = keys();
+        for refused in ["model.gguf.part.00000", "model.gguf.manifest.json"] {
+            let endpoint = storage(move |request| {
+                if request.contains(refused) {
+                    answer("403 Forbidden", ACCESS_DENIED, None)
+                } else {
+                    answer("200 OK", "", None)
+                }
+            })
+            .await;
+            let region = "auto".to_string();
+            let upload =
+                seed_file_to_s3_with_credentials(&weights, MODEL, endpoint, region, Some(&keys));
+            assert_eq!(
+                format!("{:#}", upload.await.unwrap_err()),
+                format!(
+                    "S3 PutObject failed for s3://weights/qwen/{refused}: \
+                     403 Forbidden, AccessDenied: No."
+                )
+            );
+        }
+        tokio::fs::remove_file(&weights).await.unwrap();
+    }
 
     #[test]
     fn parses_valid_s3_uris_and_rejects_malformed_inputs() {

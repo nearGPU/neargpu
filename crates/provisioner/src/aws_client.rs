@@ -1,8 +1,12 @@
-use crate::CALL_LIMIT;
+use crate::{
+    CALL_LIMIT, aws_keys,
+    spawn_error::{describe, without_secrets},
+};
 use anyhow::{Context, Result};
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_credential_types::Credentials;
 use aws_sdk_ec2::config::timeout::TimeoutConfig;
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_http_client::{
     Builder as HttpClientBuilder,
     tls::{self, rustls_provider::CryptoMode},
@@ -149,6 +153,53 @@ pub async fn build_s3_client_with_credentials(
     Ok(aws_sdk_s3::Client::from_conf(s3_cfg))
 }
 
+/// Every key that can sign the calls of an S3 client, if it was built with these credentials.
+fn s3_keys(runtime_creds: Option<&ProviderRuntimeCredentials>) -> Vec<String> {
+    let storage = runtime_creds
+        .into_iter()
+        .flat_map(|creds| [&creds.s3_access_key_id, &creds.s3_secret_access_key]);
+    let environment = [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var(name).ok());
+    let mut keys = aws_keys(runtime_creds);
+    keys.extend(storage.flatten().cloned());
+    keys.extend(environment);
+    keys
+}
+
+/// Why a call to an S3-compatible storage has failed, in one line: the status, the error code and the
+/// message of its answer, or why there was none. `runtime_creds` are those that the client was built with.
+///
+/// Nothing else of an answer is repeated. Amazon S3 adds the ID of a key that it doesn't know, and at a
+/// wrong address the answer can be a whole web page. A code or a message with a key in it is left out.
+pub fn explain_s3_error<E>(
+    err: SdkError<E>,
+    runtime_creds: Option<&ProviderRuntimeCredentials>,
+) -> String
+where
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
+{
+    let keys = s3_keys(runtime_creds);
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let clean = |text: &str| without_secrets(text, &keys);
+    let status = err.raw_response().map(|answer| answer.status().as_u16());
+    let Some(status @ 300..) = status else {
+        return clean(&format!("{:#}", anyhow::Error::from(err))).unwrap_or_default();
+    };
+    let mut explanation = describe(status);
+    if let Some(code) = err.code().and_then(clean) {
+        explanation += &format!(", {code}");
+    }
+    if let Some(message) = err.message().and_then(clean) {
+        explanation += &format!(": {message}");
+    }
+    explanation
+}
+
 pub async fn build_ec2_client(opts: &AwsEndpointOptions) -> Result<aws_sdk_ec2::Client> {
     build_ec2_client_with_credentials(opts, None).await
 }
@@ -196,6 +247,20 @@ mod tests {
         }
     }
 
+    /// Runs a test again with keys in its environment. The SDK reads that of its process, so the test
+    /// gets one of its own.
+    async fn run_again_with_keys(test: &str) {
+        let run = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("aws_client::tests::{test}")])
+            .env("AWS_ACCESS_KEY_ID", GATEWAY_KEY)
+            .env("AWS_SECRET_ACCESS_KEY", "gateway-secret")
+            .output()
+            .await
+            .unwrap();
+        let report = String::from_utf8_lossy(&run.stdout);
+        assert!(report.contains("1 passed"), "{report}");
+    }
+
     /// The ID of the key that a request is signed with.
     fn signer(request: &str) -> String {
         let (_, credential) = request.split_once("Credential=").expect("not signed");
@@ -236,31 +301,126 @@ mod tests {
             assert_eq!(ec2_signer(&storage_keys_only()).await, GATEWAY_KEY);
             return;
         }
-        // The SDK reads the environment of its process, so this test runs again in one of its own
-        let name = "aws_client::tests::ec2_uses_the_gateways_own_login_next_to_storage_keys";
-        let run = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name])
-            .env("AWS_ACCESS_KEY_ID", GATEWAY_KEY)
-            .env("AWS_SECRET_ACCESS_KEY", "gateway-secret")
-            .output()
+        run_again_with_keys("ec2_uses_the_gateways_own_login_next_to_storage_keys").await;
+    }
+
+    async fn s3_at(url: &str, creds: Option<&ProviderRuntimeCredentials>) -> aws_sdk_s3::Client {
+        let opts = AwsEndpointOptions {
+            endpoint_url: Some(url.to_string()),
+            region: "auto".to_string(),
+            ca_bundle_path: None,
+        };
+        build_s3_client_with_credentials(&opts, creds)
             .await
-            .unwrap();
-        let report = String::from_utf8_lossy(&run.stdout);
-        assert!(report.contains("1 passed"), "{report}");
+            .unwrap()
     }
 
     #[tokio::test]
     async fn s3_still_uses_storage_keys() {
         let mut api = ApiStandIn::answering("400 Bad Request", "").await;
-        let opts = AwsEndpointOptions {
-            endpoint_url: Some(api.url.clone()),
-            region: "auto".to_string(),
-            ca_bundle_path: None,
-        };
-        let s3 = build_s3_client_with_credentials(&opts, Some(&storage_keys_only()))
-            .await
-            .unwrap();
+        let s3 = s3_at(&api.url, Some(&storage_keys_only())).await;
         let _ = s3.head_object().bucket("weights").key("model").send().await;
         assert_eq!(signer(&api.next_request().await), STORAGE_KEY);
+    }
+
+    /// How a download and an upload that fail at this address are explained.
+    async fn explained(url: &str, creds: Option<&ProviderRuntimeCredentials>) -> [String; 2] {
+        let s3 = s3_at(url, creds).await;
+        let download = s3.get_object().bucket("weights").key("model").send().await;
+        let upload = s3.put_object().bucket("weights").key("model").send().await;
+        [
+            explain_s3_error(download.unwrap_err(), creds),
+            explain_s3_error(upload.unwrap_err(), creds),
+        ]
+    }
+
+    /// The answer of an S3-compatible storage that refuses a call.
+    fn refusal(code: &str, message: &str, more: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>{code}</Code>\
+             <Message>{message}</Message>{more}<RequestId>R1</RequestId></Error>"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refusal_by_the_storage_is_explained_without_the_rest_of_its_answer() {
+        let key_id = format!("<AWSAccessKeyId>{STORAGE_KEY}</AWSAccessKeyId>");
+        let unknown = "The AWS Access Key Id you provided does not exist in our records.";
+        let page = format!("<!DOCTYPE html><html>{}</html>", "Sorry. ".repeat(3000));
+        let left_out = "the message is left out because it repeats a secret";
+        for (status, answer, expected) in [
+            (
+                "403 Forbidden",
+                refusal("AccessDenied", "Access Denied", ""),
+                "403 Forbidden, AccessDenied: Access Denied",
+            ),
+            (
+                "403 Forbidden",
+                refusal("InvalidAccessKeyId", unknown, &key_id),
+                &format!("403 Forbidden, InvalidAccessKeyId: {unknown}"),
+            ),
+            (
+                "403 Forbidden",
+                refusal("SignatureDoesNotMatch", "Check your key.", &key_id),
+                "403 Forbidden, SignatureDoesNotMatch: Check your key.",
+            ),
+            (
+                "404 Not Found",
+                refusal("NoSuchKey", "The key does not exist.", ""),
+                "404 Not Found, NoSuchKey: The key does not exist.",
+            ),
+            (
+                "404 Not Found",
+                refusal("NoSuchBucket", "The bucket does not exist.", ""),
+                "404 Not Found, NoSuchBucket: The bucket does not exist.",
+            ),
+            (
+                "301 Moved Permanently",
+                refusal("PermanentRedirect", "Use another endpoint.", ""),
+                "301 Moved Permanently, PermanentRedirect: Use another endpoint.",
+            ),
+            // Some storages name the key in the message itself
+            (
+                "403 Forbidden",
+                refusal(
+                    "InvalidAccessKeyId",
+                    &format!("The key '{STORAGE_KEY}' is not valid"),
+                    "",
+                ),
+                &format!("403 Forbidden, InvalidAccessKeyId: {left_out}"),
+            ),
+            ("403 Forbidden", page, "403 Forbidden"),
+            ("403 Forbidden", String::new(), "403 Forbidden"),
+        ] {
+            let api = ApiStandIn::answering(status, &answer).await;
+            let explained = explained(&api.url, Some(&storage_keys_only())).await;
+            assert_eq!(explained, [expected; 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_storage_that_cannot_be_reached_is_explained_too() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        for explained in explained(&nobody, Some(&storage_keys_only())).await {
+            assert!(explained.contains("Connection refused"), "{explained}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explanation_does_not_repeat_a_key_from_the_environment_either() {
+        if std::env::var("AWS_ACCESS_KEY_ID").as_deref() == Ok(GATEWAY_KEY) {
+            let message = format!("The key '{GATEWAY_KEY}' is not valid");
+            let answer = refusal("InvalidAccessKeyId", &message, "");
+            let api = ApiStandIn::answering("403 Forbidden", &answer).await;
+            for explained in explained(&api.url, None).await {
+                assert!(explained.contains("InvalidAccessKeyId"), "{explained}");
+                assert!(!explained.contains(GATEWAY_KEY), "{explained}");
+            }
+            return;
+        }
+        run_again_with_keys("an_explanation_does_not_repeat_a_key_from_the_environment_either")
+            .await;
     }
 }
