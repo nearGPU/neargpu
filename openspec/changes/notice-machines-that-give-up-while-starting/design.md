@@ -104,13 +104,17 @@ If the storage can't be reached, the error says why, such as `Connection refused
 
 ### 6. The lines of `llama-server`
 
-The worker passes each line of `llama-server` on to its own log, as before, and keeps the last 50. If `llama-server` ends during the start, the worker reports the first three of them that are marked with `E` for an error, or contain `error` or `fail`. If there is none, it reports the last line. It shortens each line to 400 characters, as it does for other engines today.
+The worker passes each line of `llama-server` on to its own log, as before, and keeps the last 200, because a crash can write a long backtrace after its cause. If `llama-server` ends during the start, the worker reports the first three lines about an error. It shortens each to 400 characters, as it does for other engines today.
+
+`llama-server` marks the lines of its log with a level, and then only `E` counts. A warning doesn't, even if it says `failed`: when the memory is too small, such a warning comes before the cause. Some lines have no mark, such as those of a crash, or the system's line about a missing library. They count if they contain `error`, `fail` or `what():`, with which Linux introduces the message of an exception.
+
+If no line is about an error, the worker reports the last one, but only if `llama-server` has ended by itself. If it was killed, its last line says nothing about that.
 
 Tried with the output of llama.cpp 1.2.0 on a Mac, the first of these lines names the cause in all five cases: a file that was cut off, a file that is no model, too little memory, an unknown flag and a flag with a wrong value. The last line alone names it in one of them, the unknown flag. The mark is needed for the file that is no model. The line `E gguf_init_from_reader: invalid magic characters` contains neither word.
 
-Only rented machines report these lines, and only when a start has failed. What a standby node reports, and what a worker says when its engine crashes later, also goes to clients. There, `llama-server`'s lines could show a path on the operator's Mac, or a part of somebody else's request.
+Only rented machines report these lines, and only when a start has failed. What a standby node reports, and what a worker says when its engine crashes later, also goes to clients. There, `llama-server`'s lines could show a path on the operator's Mac, or a part of somebody else's request. So a standby node doesn't read them at all. They go straight to its terminal, as before.
 
-_Alternative:_ report all 50 lines. Then the operator has to look for the cause in a wall of text, and the filter would leave all of it out because of one secret in one line.
+_Alternative:_ report all 200 lines. Then the operator has to look for the cause in a wall of text, and the filter would leave all of it out because of one secret in one line.
 
 ### 7. After the end, everything goes as after the time limit
 
@@ -133,7 +137,7 @@ _Alternative:_ a second function next to `status`. Nothing would break, but ther
 - **A client that repeats its request at once rents the next machine sooner than today.** → There is still only one start at a time for a model at a provider. So while clients keep asking, a model that can't start costs about as much as one that runs. A pause between failed starts can follow if this isn't enough.
 - **RunPod doesn't document which state a pod has between two restarts.** → The rule goes by the restarts and the exit code, and asks for two answers. Before the release, a pod that fails on purpose can show the states, if the maintainer agrees to the price.
 - **On Akash, OpenStack and Prime Intellect, a machine runs on after its worker has failed.** → There the Gateway waits for `WORKER_JOIN_TIMEOUT_SEC` and then deletes the machine, as today. But `ngpu fleet` shows the worker's report at once.
-- **A later `llama-server` may word its errors differently.** → Then the worker reports the last line, and its log still has all of them.
+- **A later `llama-server` may word its errors differently.** → Then the worker reports the last line, if `llama-server` has ended by itself. Its log still has all lines.
 - **Each machine that is starting causes six calls a minute, and seven in its first one.** RunPod counts all calls of an account together, and its documentation names a limit of 60 a minute as an example. Ten machines that start at once would use that up, and RunPod would then refuse orders and deletions too. → A refused call makes the pauses longer and doesn't end the start. A refused deletion is repeated, and a refused order fails as it does today.
 - **A worker from another image can send a long or misleading report.** → It needs both tokens, each machine has one report, the Gateway takes at most 16 KiB, and `ngpu fleet` shows control characters as text.
 

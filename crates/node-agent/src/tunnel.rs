@@ -3,7 +3,7 @@ mod cloud_worker;
 pub use cloud_worker::run_ephemeral_worker_tunnel;
 
 use crate::{
-    engine::{StderrTail, describe_exit},
+    engine::{Audience, StderrTail, describe_exit},
     sync_and_start_engine,
 };
 use anyhow::{Context, Result, anyhow};
@@ -193,6 +193,9 @@ impl SpawnedLocalEngine {
             terminate_child_gracefully(comp, grace).await;
         }
         self.companion_child = None;
+        if let Some(tail) = &mut self.stderr_tail {
+            tail.finish().await;
+        }
     }
 }
 
@@ -208,7 +211,8 @@ pub struct RealS3EngineSpawner {
 #[async_trait]
 impl LocalEngineSpawner for RealS3EngineSpawner {
     async fn spawn_engine(&self, bootstrap: &WorkerBootstrapPayload) -> Result<SpawnedLocalEngine> {
-        let running = sync_and_start_engine(bootstrap, &self.cache_dir).await?;
+        // The Gateway passes the error on to the clients that are waiting
+        let running = sync_and_start_engine(bootstrap, &self.cache_dir, Audience::Clients).await?;
         Ok(SpawnedLocalEngine::from_running(running))
     }
 }

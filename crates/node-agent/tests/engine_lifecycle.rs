@@ -58,6 +58,15 @@ echo $$ > "$ENGINE_PID_FILE.tmp" && mv "$ENGINE_PID_FILE.tmp" "$ENGINE_PID_FILE"
 exec sleep 600
 "#;
 
+/// Ends like `llama-server` when it cannot load its model, and writes a last line without an end.
+const FAILING_ENGINE: &str = r#"#!/bin/sh
+echo "0.00.100.000 I srv    load_model: loading model '/a/path'" >&2
+echo "0.00.200.000 E llama_model_load: the file is cut off" >&2
+echo "0.00.300.000 I srv    operator(): cleaning up before exit..." >&2
+printf "0.00.400.000 E srv  server_run_i: exiting" >&2
+exit 3
+"#;
+
 /// Ready at once. It answers over HTTP/1.0 like `mlx-lm`, where a crash looks like the end of a reply, or
 /// in chunks like `llama-server`, and crashes when it is asked to. It ends by itself after a minute,
 /// because a test that fails can leave it behind.
@@ -76,6 +85,8 @@ class Engine(http.server.BaseHTTPRequestHandler):
         request = self.rfile.read(int(self.headers["Content-Length"]))
         if request == b"crash before the reply":
             os.kill(os.getpid(), signal.SIGKILL)
+        if request == b"exit before the reply":
+            end_with("error in the request: hello", 3)
         in_chunks = request == b"crash in a reply in chunks"
         if in_chunks:
             self.protocol_version = "HTTP/1.1"
@@ -90,6 +101,11 @@ class Engine(http.server.BaseHTTPRequestHandler):
             time.sleep(0.05)
             os.kill(os.getpid(), signal.SIGKILL)
 
+def end_with(last_words, status):
+    sys.stderr.write("one more line\n" * 1000 + last_words + "\n")
+    os._exit(status)
+
+signal.signal(signal.SIGTERM, lambda *_: end_with("the engine cleans up", 0))
 signal.alarm(60)
 # Not an HTTPServer: it looks up its own name first, and a Mac of GitHub takes half a minute for that
 socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), Engine).serve_forever()
@@ -257,6 +273,15 @@ impl Workplace {
         self.dir.join("cache/weights/model.gguf")
     }
 
+    /// Lets a worker write its log into a file of this folder.
+    fn logged<'a>(&self, worker: &'a mut Command) -> &'a mut Command {
+        worker.stderr(std::fs::File::create(self.dir.join("worker.log")).unwrap())
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("worker.log")).unwrap()
+    }
+
     fn run(&self, worker: &mut Command) -> Child {
         let _alone = SOCKET_OR_WORKER.lock().unwrap();
         worker
@@ -269,16 +294,7 @@ impl Workplace {
     }
 
     fn run_standby(&self, gateway: &TcpListener) -> Child {
-        let gateway_url = format!("http://{}", gateway.local_addr().unwrap());
-        self.run(
-            Command::new(env!("CARGO_BIN_EXE_neargpu-node-agent")).args([
-                "standby",
-                "--node-id",
-                "node-1",
-                "--gateway-url",
-                &gateway_url,
-            ]),
-        )
+        self.run(&mut standby_worker(gateway))
     }
 
     /// Runs a worker as on a rented machine that nobody can connect to.
@@ -305,6 +321,14 @@ impl Workplace {
             sleep(Duration::from_millis(20)).await;
         }
     }
+}
+
+fn standby_worker(gateway: &TcpListener) -> Command {
+    let gateway_url = format!("http://{}", gateway.local_addr().unwrap());
+    let mut worker = Command::new(env!("CARGO_BIN_EXE_neargpu-node-agent"));
+    worker.args(["standby", "--node-id", "node-1", "--gateway-url"]);
+    worker.arg(gateway_url);
+    worker
 }
 
 /// The command that starts a worker on a rented machine that nobody can connect to.
@@ -732,6 +756,75 @@ async fn a_cloud_worker_says_why_it_could_not_start() {
             connection.write_all(taken.as_bytes()).await.unwrap();
             assert_fails_within(5, worker).await;
         }
+    }
+}
+
+/// The Gateway keeps what a cloud worker says from its clients, but not what a standby node says.
+#[tokio::test]
+async fn only_a_cloud_worker_quotes_an_engine_that_could_not_start() {
+    let storage = Storage::start().await;
+    let exited = "inference engine exited prematurely with exit status: 3";
+    let quoted = "0.00.200.000 E llama_model_load: the file is cut off; \
+                  0.00.400.000 E srv  server_run_i: exiting";
+    let whole_output = [
+        "0.00.100.000 I srv    load_model: loading model '/a/path'\n",
+        "0.00.200.000 E llama_model_load: the file is cut off\n",
+        "0.00.300.000 I srv    operator(): cleaning up before exit...\n",
+        "0.00.400.000 E srv  server_run_i: exiting",
+    ];
+
+    let workplace = Workplace::with_cached_weights("quoted-engine");
+    std::fs::write(workplace.dir.join("engine.sh"), FAILING_ENGINE).unwrap();
+    let gateway = listen("127.0.0.1:0");
+    let gateway_url = format!("http://{}", gateway.local_addr().unwrap());
+    let mut worker = cloud_worker(&gateway_url, &storage, 600);
+    let worker = workplace.run(workplace.logged(&mut worker));
+    let (connection, reason) = next_failed_start(&gateway).await;
+    assert_eq!(reason, format!("{exited}: {quoted}"));
+    drop(connection);
+    assert_fails_within(5, worker).await;
+    let log = workplace.log();
+    assert!(log.contains(&whole_output.concat()), "{log}");
+
+    let _worker = workplace.run(workplace.logged(&mut standby_worker(&gateway)));
+    let mut node = Tunnel::of_standby_node(&gateway).await;
+    node.spawn_engine("start", &storage).await;
+    match node.answer().await {
+        NodeToGatewayFrame::EngineError { message, .. } => assert_eq!(message, exited),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    let log = workplace.log();
+    assert!(log.contains(&whole_output.concat()), "{log}");
+}
+
+#[tokio::test]
+async fn a_cloud_worker_does_not_quote_an_engine_that_ends_later() {
+    let storage = Storage::start().await;
+    let gateway = listen("127.0.0.1:0");
+    let gateway_url = format!("http://{}", gateway.local_addr().unwrap());
+    for (name, last_words) in [
+        ("engine-exits", "error in the request: hello\n"),
+        ("engine-is-stopped", "the engine cleans up\n"),
+    ] {
+        let workplace = Workplace::with_ready_engine(name);
+        let mut worker = cloud_worker(&gateway_url, &storage, 600);
+        let worker = workplace.run(workplace.logged(&mut worker));
+        let mut tunnel = Tunnel::of_cloud_worker(&gateway).await;
+        let engine = workplace.next_engine().await;
+        if name == "engine-exits" {
+            tunnel.request("exit before the reply").await;
+            let reason = "the engine stopped (exit status: 3)";
+            tunnel.expect_report(reason).await;
+            drop(tunnel);
+            assert_ends_with_its_engine(worker, &engine).await;
+        } else {
+            drop(tunnel);
+            assert_stops_with_its_engine(worker, &engine).await;
+        }
+        // The operator finds everything in the worker's log
+        let log = workplace.log();
+        assert!(log.contains(last_words), "{log}");
+        assert!(log.contains("GET /health"), "{log}");
     }
 }
 

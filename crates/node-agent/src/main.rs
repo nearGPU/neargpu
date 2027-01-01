@@ -8,7 +8,7 @@ mod s3_sync;
 pub mod tunnel;
 
 use anyhow::{Context, Result, anyhow};
-use engine::{GangRingWorkerSpec, build_engine_backend, run_gang_ring_worker};
+use engine::{Audience, GangRingWorkerSpec, build_engine_backend, run_gang_ring_worker};
 use jobs::{AdaptationRuntimeOptions, execute_adaptation_job, load_job_spec_from_arg};
 use neargpu_protocol::{
     NodeHeartbeatRequest, NodeRegistrationRequest, NodeStartFailedRequest,
@@ -117,9 +117,11 @@ async fn sync_model_files(
     })
 }
 
+/// Fetches a model and starts its engine. `audience` gets to read why, if that fails.
 pub async fn sync_and_start_engine(
     bootstrap: &WorkerBootstrapPayload,
     cache_dir: &Path,
+    audience: Audience,
 ) -> Result<engine::RunningEngine> {
     // The download has a task of its own, which goes on when the start is given up. Otherwise a
     // model that takes longer to download than the Gateway waits would start from zero every time.
@@ -135,7 +137,7 @@ pub async fn sync_and_start_engine(
     };
     let files = download.await??;
 
-    let backend = build_engine_backend(&bootstrap.engine);
+    let backend = build_engine_backend(&bootstrap.engine, audience);
     backend
         .start(
             &bootstrap.model_id,
@@ -313,7 +315,7 @@ async fn main() -> Result<()> {
             info!(worker_id = %worker_id, "received shutdown signal while starting the engine");
             return Ok(());
         }
-        started = sync_and_start_engine(&bootstrap, &cache_dir) => started,
+        started = sync_and_start_engine(&bootstrap, &cache_dir, Audience::Operator) => started,
     };
     let running = match started {
         Ok(running) => running,

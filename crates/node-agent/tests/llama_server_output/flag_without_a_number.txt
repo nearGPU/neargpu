@@ -1,0 +1,8 @@
+error while handling argument "--ctx-size": stoi: no conversion
+
+usage:
+-c,    --ctx-size N                     size of the prompt context (default: 0, 0 = loaded from model)
+                                        (env: LLAMA_ARG_CTX_SIZE)
+
+
+to show complete usage, run with -h

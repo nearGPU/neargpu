@@ -22,10 +22,10 @@ After a start with a model file that was cut off, the operator sees this (here w
 ```text
   [failed]  model=qwen3-4b provider=runpod instanceType="NVIDIA RTX A5000" 12s ago:
             the machine has ended before its worker had joined. The worker has reported:
-            llama-server stopped (exit status: 1): 0.00.392.414 E llama_model_load: error
-            loading model: tensor 'token_embd.weight' data is not within the file bounds,
-            model is corrupted or incomplete. The provider says: 3 restarts, last exit
-            code 1
+            inference engine exited prematurely with exit status: 1: 0.00.392.414 E
+            llama_model_load: error loading model: tensor 'token_embd.weight' data is not
+            within the file bounds, model is corrupted or incomplete. The provider says: 3
+            restarts, last exit code 1
 ```
 
 And after a start with a wrong address:

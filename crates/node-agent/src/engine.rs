@@ -8,6 +8,7 @@ use neargpu_provisioner::http_client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     ffi::OsString,
     net::TcpListener,
     path::{Component, Path, PathBuf},
@@ -16,12 +17,26 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, Command},
     task::JoinHandle,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
+
+/// How many of an engine's last lines are kept. A crash can write a long backtrace after its cause.
+const KEPT_LINES: usize = 200;
+
+/// How many characters of a line go into an error.
+const LONGEST_LINE: usize = 400;
+
+/// Who gets to read why an engine has not started, or has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Audience {
+    Operator,
+    /// What `llama-server` writes is not for them, because it can contain paths or a part of a request.
+    Clients,
+}
 
 pub struct RunningEngine {
     pub base_url: String,
@@ -48,53 +63,115 @@ impl RunningEngine {
     }
 }
 
-/// Passes an engine's stderr on to ours and keeps its last line, so that a failure can say why.
+/// Passes an engine's stderr on to ours and keeps its last lines, so that a failure can say why.
 pub struct StderrTail {
-    last_line: Arc<Mutex<String>>,
+    lines: Arc<Mutex<VecDeque<String>>>,
     copying: JoinHandle<()>,
+    /// Who may read these lines
+    audience: Audience,
 }
 
 impl StderrTail {
-    pub fn follow(stderr: ChildStderr) -> Self {
-        let last_line = Arc::new(Mutex::new(String::new()));
-        let keep = Arc::clone(&last_line);
+    fn follow(stderr: ChildStderr, audience: Audience) -> Self {
+        Self::copy(stderr, tokio::io::stderr(), audience)
+    }
+
+    fn copy(
+        from: impl AsyncRead + Unpin + Send + 'static,
+        mut to: impl AsyncWrite + Unpin + Send + 'static,
+        audience: Audience,
+    ) -> Self {
+        let lines = Arc::<Mutex<VecDeque<String>>>::default();
+        let kept = Arc::clone(&lines);
         let copying = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr);
+            let mut from = BufReader::new(from);
             let mut line = Vec::new();
-            while matches!(lines.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
-                let mut ours = tokio::io::stderr();
-                let _ = ours.write_all(&line).await;
-                let _ = ours.flush().await;
+            loop {
+                // A line without an end comes in pieces, so that it cannot fill the memory
+                let mut piece = (&mut from).take(8192);
+                if !matches!(piece.read_until(b'\n', &mut line).await, Ok(n) if n > 0) {
+                    return;
+                }
+                let _ = to.write_all(&line).await;
+                let _ = to.flush().await;
                 let text = String::from_utf8_lossy(&line);
                 if !text.trim().is_empty() {
-                    *keep.lock().unwrap() = text.trim().chars().take(400).collect();
+                    let mut kept = kept.lock().unwrap();
+                    if kept.len() == KEPT_LINES {
+                        kept.pop_front();
+                    }
+                    kept.push_back(text.trim().chars().take(LONGEST_LINE).collect());
                 }
                 line.clear();
             }
         });
-        Self { last_line, copying }
+        Self {
+            lines,
+            copying,
+            audience,
+        }
+    }
+
+    /// Waits until everything that the engine has written is in our own log. Not for long, because a
+    /// process that the engine has started can keep stderr open.
+    pub async fn finish(&mut self) {
+        if !self.copying.is_finished() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.copying).await;
+        }
+    }
+
+    /// Why `llama-server` has ended, in its own words. It names the cause first, and then what follows
+    /// from it, so these are its first lines about an error.
+    async fn cause(&mut self, status: ExitStatus) -> Option<String> {
+        self.finish().await;
+        let lines = self.lines.lock().unwrap();
+        let errors = lines.iter().filter(|line| names_an_error(line));
+        let mut cause: Vec<&str> = errors.take(3).map(String::as_str).collect();
+        if cause.is_empty() && has_said_why(status) {
+            cause.extend(lines.back().map(String::as_str));
+        }
+        (!cause.is_empty()).then(|| cause.join("; "))
     }
 }
 
-/// Says how an engine process ended, with the last thing it wrote if that can be the reason. A process
-/// that exits or aborts says why before it does. For one that any other signal ends, it is just a line.
-pub async fn describe_exit(status: ExitStatus, stderr_tail: Option<&mut StderrTail>) -> String {
+/// Whether a line of `llama-server` is about an error. Its log marks each line with a level, as in
+/// `0.00.193.607 E gguf_init: …`, and that decides, because a warning can say "failed" as well. A line
+/// without a mark, such as the last ones of a crash, has to sound like an error.
+fn names_an_error(line: &str) -> bool {
+    let mut first_words = line.split_whitespace().take(2);
+    if let Some(level) = first_words.find(|word| ["D", "I", "W", "E"].contains(word)) {
+        return level == "E";
+    }
+    let line = line.to_lowercase();
+    ["error", "fail", "what():"]
+        .iter()
+        .any(|sound| line.contains(sound))
+}
+
+/// Whether the last line of a process can be the reason of its end. One that exits or aborts says why
+/// before it does. For one that any other signal ends, it is just a line.
+fn has_said_why(status: ExitStatus) -> bool {
     #[cfg(unix)]
-    let has_said_why = {
+    {
         use std::os::unix::process::ExitStatusExt;
         matches!(status.signal(), None | Some(6))
-    };
+    }
     #[cfg(not(unix))]
-    let has_said_why = true;
-
-    if let Some(tail) = stderr_tail
-        && has_said_why
     {
-        // The rest of its output may still be on the way. Do not wait for long, because a process
-        // that the engine has started can keep stderr open.
-        let _ = tokio::time::timeout(Duration::from_secs(1), &mut tail.copying).await;
-        let last_line = tail.last_line.lock().unwrap();
-        if !last_line.is_empty() {
+        let _ = status;
+        true
+    }
+}
+
+/// Tells clients how an engine process ended, with the last thing it wrote if that can be the reason and
+/// they may read it.
+pub async fn describe_exit(status: ExitStatus, stderr_tail: Option<&mut StderrTail>) -> String {
+    if let Some(tail) = stderr_tail
+        && tail.audience == Audience::Clients
+        && has_said_why(status)
+    {
+        tail.finish().await;
+        if let Some(last_line) = tail.lines.lock().unwrap().back() {
             return format!("stopped ({status}): {last_line}");
         }
     }
@@ -798,10 +875,11 @@ pub async fn run_gang_ring_worker(spec: &GangRingWorkerSpec) -> Result<()> {
 /// Native C++ `llama-server` (`llama.cpp`) backend supporting Metal (macOS) & CUDA/ROCm/Vulkan.
 pub struct LlamaServerBackend {
     binary_path: PathBuf,
+    audience: Audience,
 }
 
 impl LlamaServerBackend {
-    pub fn new() -> Self {
+    pub fn new(audience: Audience) -> Self {
         let bin = std::env::var("LLAMA_SERVER_BIN").unwrap_or_else(|_| {
             if Path::new("/opt/homebrew/bin/llama-server").exists() {
                 "/opt/homebrew/bin/llama-server".to_string()
@@ -811,6 +889,7 @@ impl LlamaServerBackend {
         });
         Self {
             binary_path: PathBuf::from(bin),
+            audience,
         }
     }
 }
@@ -894,7 +973,10 @@ impl LlamaServerBackend {
         let mut cmd = Command::new(&self.binary_path);
         cmd.args(&args)
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
+            .stderr(match self.audience {
+                Audience::Operator => Stdio::piped(),
+                Audience::Clients => Stdio::inherit(),
+            })
             .kill_on_drop(true);
 
         info!(
@@ -908,17 +990,29 @@ impl LlamaServerBackend {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed spawning {}", self.binary_path.display()))?;
+        let stderr = child.stderr.take();
+        let mut stderr_tail = stderr.map(|stderr| StderrTail::follow(stderr, self.audience));
 
         let base_url = format!("http://127.0.0.1:{port}");
-        wait_for_http_ready(
-            &format!("{base_url}/health"),
-            &mut child,
-            resolve_engine_ready_timeout(180),
-        )
-        .await?;
+        let health_url = format!("{base_url}/health");
+        let ready_timeout = resolve_engine_ready_timeout(180);
+        let ready = wait_for_http_ready(&health_url, &mut child, ready_timeout).await;
+        if let Err(err) = ready {
+            let cause = match (&mut stderr_tail, child.try_wait()?) {
+                (Some(tail), Some(status)) => tail.cause(status).await,
+                _ => None,
+            };
+            return Err(match cause {
+                Some(cause) => anyhow!("{err}: {cause}"),
+                None => err,
+            });
+        }
 
         info!(base_url = %base_url, "llama-server passed /health check");
-        Ok(RunningEngine::new(base_url, child))
+        Ok(RunningEngine {
+            stderr_tail,
+            ..RunningEngine::new(base_url, child)
+        })
     }
 }
 
@@ -1040,13 +1134,14 @@ pub struct MlxBackend {
     custom_runner_bin: Option<PathBuf>,
     mlx_python_bin: Option<PathBuf>,
     allow_unsharded_fallback: bool,
+    audience: Audience,
 }
 
 /// What MLX needs to find the other ranks: the gang, its hostfile and, for RDMA, its device file.
 type MlxGang<'a> = (&'a GangBootstrapConfig, &'a (PathBuf, Option<PathBuf>));
 
 impl MlxBackend {
-    pub fn new() -> Self {
+    pub fn new(audience: Audience) -> Self {
         let custom_runner_bin = std::env::var("MLX_DISTRIBUTED_BIN")
             .ok()
             .map(|s| s.trim().to_string())
@@ -1063,6 +1158,7 @@ impl MlxBackend {
             custom_runner_bin,
             mlx_python_bin,
             allow_unsharded_fallback,
+            audience,
         }
     }
 
@@ -1117,7 +1213,8 @@ impl MlxBackend {
                 python_bin.display()
             )
         })?;
-        let mut stderr_tail = child.stderr.take().map(StderrTail::follow);
+        let stderr = child.stderr.take();
+        let mut stderr_tail = stderr.map(|stderr| StderrTail::follow(stderr, Audience::Clients));
 
         let http = http_client().build()?;
         let ready_timeout = resolve_engine_ready_timeout(180);
@@ -1285,7 +1382,7 @@ impl EngineBackend for MlxBackend {
                 return Ok(RunningEngine::follower(g.rank, ring_child));
             }
 
-            let llama = LlamaServerBackend::new();
+            let llama = LlamaServerBackend::new(self.audience);
             let mut head = match llama
                 .start_local_http(model_id, weights_path, cfg, draft_weights_path, lora_mounts)
                 .await
@@ -1302,7 +1399,7 @@ impl EngineBackend for MlxBackend {
         }
 
         // Standalone single-node fallback when `MLX_DISTRIBUTED_BIN` is unset (e.g., offline cloud failover)
-        LlamaServerBackend::new()
+        LlamaServerBackend::new(self.audience)
             .start_local_http(model_id, weights_path, cfg, draft_weights_path, lora_mounts)
             .await
     }
@@ -1416,11 +1513,11 @@ impl EngineBackend for SplashBackend {
     }
 }
 
-pub fn build_engine_backend(kind: &EngineKind) -> Box<dyn EngineBackend> {
+pub fn build_engine_backend(kind: &EngineKind, audience: Audience) -> Box<dyn EngineBackend> {
     match kind {
-        EngineKind::LlamaServer => Box::new(LlamaServerBackend::new()),
+        EngineKind::LlamaServer => Box::new(LlamaServerBackend::new(audience)),
         EngineKind::MistralRs => Box::new(MistralRsBackend::new()),
-        EngineKind::Mlx => Box::new(MlxBackend::new()),
+        EngineKind::Mlx => Box::new(MlxBackend::new(audience)),
         EngineKind::Splash => Box::new(SplashBackend::new()),
     }
 }
@@ -1833,6 +1930,7 @@ mod tests {
             custom_runner_bin: Some(mock_bin),
             mlx_python_bin: None,
             allow_unsharded_fallback: false,
+            audience: Audience::Clients,
         };
         let cfg = ModelEngineConfig {
             context_length: 32768,
@@ -1928,6 +2026,7 @@ mod tests {
             custom_runner_bin: None,
             mlx_python_bin: Some(tmp_dir.join("missing-python")),
             allow_unsharded_fallback: false,
+            audience: Audience::Clients,
         };
         let oom_err = unsharded_backend
             .start(
@@ -2083,6 +2182,7 @@ mod tests {
                 custom_runner_bin: None,
                 mlx_python_bin: Some(python_bin),
                 allow_unsharded_fallback: false,
+                audience: Audience::Clients,
             };
             let weights = self.dir.join("weights");
             let cfg = Self::cfg();
@@ -2247,6 +2347,114 @@ mod tests {
         let _ = tokio::fs::remove_dir_all(&test.dir).await;
     }
 
+    /// How `llama-server` with this output names the cause of its end.
+    async fn cause_of(output: impl Into<Vec<u8>>, raw_status: i32) -> Option<String> {
+        use std::os::unix::process::ExitStatusExt;
+
+        let output = std::io::Cursor::new(output.into());
+        let mut tail = StderrTail::copy(output, tokio::io::sink(), Audience::Operator);
+        tail.cause(ExitStatus::from_raw(raw_status)).await
+    }
+
+    /// Recorded with llama.cpp 1.2.0 on a Mac.
+    #[tokio::test]
+    async fn llama_server_names_the_cause_in_its_first_lines_about_an_error() {
+        for (output, first, lines) in [
+            (
+                include_str!("../tests/llama_server_output/model_cut_off.txt"),
+                "0.00.392.414 E llama_model_load: error loading model: tensor 'token_embd.weight' data \
+                 is not within the file bounds, model is corrupted or incomplete",
+                3,
+            ),
+            (
+                include_str!("../tests/llama_server_output/not_a_model.txt"),
+                "0.00.193.607 E gguf_init_from_reader: invalid magic characters: 'this', expected \
+                 'GGUF'",
+                3,
+            ),
+            (
+                include_str!("../tests/llama_server_output/too_little_memory.txt"),
+                "0.03.575.403 E ggml_metal_buffer_init: error: failed to allocate buffer, size = \
+                 117187.50 MiB",
+                3,
+            ),
+            (
+                include_str!("../tests/llama_server_output/unknown_flag.txt"),
+                "error: invalid argument: --no-such-flag",
+                1,
+            ),
+            (
+                include_str!("../tests/llama_server_output/flag_without_a_number.txt"),
+                "error while handling argument \"--ctx-size\": stoi: no conversion",
+                1,
+            ),
+        ] {
+            let cause = cause_of(output, 1 << 8).await.unwrap();
+            let named: Vec<&str> = cause.split("; ").collect();
+            assert_eq!((named[0], named.len()), (first, lines), "{cause}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_cause_is_found_whatever_else_llama_server_writes() {
+        const EXITED: i32 = 1 << 8;
+        const ABORTED: i32 = 6;
+        const KILLED: i32 = 9;
+        let layers = "load_tensors: one more layer\n".repeat(5000);
+        let backtrace = "0   libggml-base.dylib   0x0000000104c1a2b4\n".repeat(150);
+        let assertion = "ggml.c:42: GGML_ASSERT(size > 0) failed";
+        let crash = format!("{layers}{assertion}\n{backtrace}");
+        let exception = "terminate called after throwing an instance of 'std::runtime_error'";
+        let exception_on_linux = format!("{layers}{exception}\n  what():  no such layer\n");
+        for (output, status, cause) in [
+            (crash.as_str(), ABORTED, Some(assertion)),
+            (
+                exception_on_linux.as_str(),
+                ABORTED,
+                Some(format!("{exception}; what():  no such layer")).as_deref(),
+            ),
+            (
+                "0.1 I failed: 0\n0.2 W it failed to fit\n0.3 E out of memory\n0.4 I the end",
+                EXITED,
+                Some("0.3 E out of memory"),
+            ),
+            // Nothing sounds like an error, so it is the last line of a process that has ended by itself
+            (
+                layers.as_str(),
+                EXITED,
+                Some("load_tensors: one more layer"),
+            ),
+            (layers.as_str(), KILLED, None),
+            ("E out of memory\nloading", KILLED, Some("E out of memory")),
+            (" \n\n", EXITED, None),
+            ("", EXITED, None),
+        ] {
+            assert_eq!(cause_of(output, status).await.as_deref(), cause);
+        }
+
+        let long = "x".repeat(5000);
+        assert_eq!(cause_of(long, EXITED).await, Some("x".repeat(400)));
+    }
+
+    #[tokio::test]
+    async fn a_line_without_an_end_is_passed_on_in_pieces() {
+        let (mut engine, stderr) = tokio::io::duplex(1024);
+        let (log, mut our_log) = tokio::io::duplex(1024);
+        let _tail = StderrTail::copy(stderr, log, Audience::Operator);
+        let output = vec![b'.'; 80 * 1024];
+        let mut passed_on = vec![0; output.len()];
+        let arrives = async {
+            tokio::join!(
+                engine.write_all(&output),
+                our_log.read_exact(&mut passed_on)
+            )
+            .1
+        };
+        let arrived = tokio::time::timeout(Duration::from_secs(5), arrives).await;
+        arrived.expect("something was held back").unwrap();
+        assert_eq!(passed_on, output);
+    }
+
     #[tokio::test]
     async fn an_exit_is_described_with_the_last_line_if_that_can_be_the_reason() {
         use std::os::unix::process::ExitStatusExt;
@@ -2262,12 +2470,18 @@ mod tests {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            let mut tail = engine.stderr.take().map(StderrTail::follow);
+            let stderr = engine.stderr.take().unwrap();
+            let mut tail = StderrTail::follow(stderr, Audience::Clients);
             // Asked before any of the output was read
             let status = ExitStatus::from_raw(raw_status);
-            assert_eq!(describe_exit(status, tail.as_mut()).await, expected);
+            assert_eq!(describe_exit(status, Some(&mut tail)).await, expected);
             engine.wait().await.unwrap();
         }
+        // Clients must not read what `llama-server` writes
+        let output = "error in '/Users/me/model.gguf'".as_bytes();
+        let mut tail = StderrTail::copy(output, tokio::io::sink(), Audience::Operator);
+        let status = describe_exit(ExitStatus::from_raw(3 << 8), Some(&mut tail)).await;
+        assert_eq!(status, "stopped (exit status: 3)");
     }
 
     #[tokio::test]
@@ -2295,6 +2509,7 @@ mod tests {
             custom_runner_bin: None,
             mlx_python_bin: Some(test.dir.join("no-python")),
             allow_unsharded_fallback: false,
+            audience: Audience::Clients,
         };
         let cfg = MlxTest::cfg();
         for (model_id, expected) in [
