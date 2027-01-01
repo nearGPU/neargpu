@@ -18,10 +18,14 @@
 - [x] 3.1 Give each command a table of its flags, and refuse everything else before anything is sent or started. Test a mistyped flag, a flag of another command, a missing and an empty value, a list of commas, a value for a switch, `10m`, `1.9` and `-5` where a whole number belongs, a word too many, a password and an `--extra-arg` with a dash at the beginning, and `--help`. Check every `ngpu` command in the guides against the tables. Update `docs/api-reference.md`, verifying `bun run check` passes
 - [x] 3.2 Replace control characters in every value that `ngpu` prints, and in its errors. Test every list with a name that contains U+001B, U+009B, U+202E, a tab and a line break, an error of the Control Plane and of the Gateway, the device login, and that `--json` stays as it is. Update `docs/api-reference.md`, verifying `bun run check` passes
 
+## 4. Input of the Control Plane
+
+- [ ] 4.1 Refuse every body under `/api/v1` that isn't JSON, and every field that a route doesn't know, also inside another object. Keep ignoring unknown fields under `/internal`. Test both with every registered route and that nothing in the catalog changes, a misspelled field in each object and the same body without it, a key from `{}`, and a Gateway that sends more fields. Update `docs/api-reference.md`, verifying `bun run check` passes
+
 ## Workflow follow-up
 
 - Publish this change only together with its fixes, because 0.1.0 and 0.2.0 have the gaps that it describes, and release soon afterwards.
-- Begin the notes of that release with the order of the updates, which differs from the one in `fall-back-to-other-instance-types`, and with what stops working: addresses that redirect elsewhere, reading the catalog without a login, a stored login at another address, and input that `ngpu` used to ignore.
+- Begin the notes of that release with the order of the updates, which differs from the one in `fall-back-to-other-instance-types`, and with what stops working: addresses that redirect elsewhere, reading the catalog without a login, a stored login at another address, and input that `ngpu` and the Control Plane used to ignore.
 - Before the release, try the order of the updates with the programs of 0.1.0 and with those of 0.2.0 as the starting point.
 - Decide with the maintainer whether to publish a security advisory for 0.1.0 and 0.2.0.
 - Sync delta specifications to `openspec/specs/` and archive `close-access-and-limit-gaps` once all task commits are reviewed and verified.

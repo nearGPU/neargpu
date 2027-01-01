@@ -12,6 +12,7 @@ See `proposal.md` for the reasons. These facts shape the approach. Most of them 
 - **Who can send one.** Only the server that is asked, or someone in between if the address begins with `http://`. The default addresses of the drivers don't redirect today.
 - **The catalog.** Six routes have no check: the lists of providers, models, adapters, deployments and jobs, and the usage. Three programs of ours read them without a login: `ngpu`, the Gateway for `GET /v1/models`, and the benchmark runner. The runner reads the usage only after its last task.
 - **`ngpu`.** It has one table of flags for all commands, and tells its parser to accept everything else.
+- **Bodies.** The Control Plane takes a body that it can't parse for `{}`, and leaves out fields that it doesn't know. Without `allowedModels` a key is for all models, and without `maxReplicas` a deployment can have two machines. All released versions of `ngpu` and the benchmark runner send only known fields.
 
 ## Goals / Non-Goals
 
@@ -20,7 +21,7 @@ See `proposal.md` for the reasons. These facts shape the approach. Most of them 
 - No spelling of a name gives a client more than the name itself.
 - No secret goes to a server that nobody has configured, whatever a server answers.
 - A new route of the catalog is closed without anyone having to think of it.
-- A typing mistake in `ngpu` never gives more access or a higher limit than intended.
+- A typing mistake never gives more access or a higher limit than intended, neither in `ngpu` nor in a request to the Control Plane.
 - Inference goes on while the parts are updated one after the other.
 
 **Non-Goals:** see `proposal.md`.
@@ -108,6 +109,21 @@ _Alternative:_ the strict mode of Node's parser. It refuses a value with a dash 
 
 The lists separate their columns with tabs. So `ngpu` cleans each value before it puts the line together, and not the finished line. The function for it exists, and `ngpu fleet` uses it for rented machines and failed attempts. Now all lists, messages and errors use it. The output of `--json` stays as it is, because programs read it.
 
+### 11. The Control Plane refuses what it doesn't understand
+
+One check in front of all routes under `/api/v1` refuses a body that isn't JSON. Each route then refuses the fields that it doesn't know, also those inside another object. A test sends both to every registered route, so it also covers the routes to come.
+
+An empty body isn't JSON, so it is refused as well. Whoever wants a key with all defaults sends `{}`.
+
+This also helps with later updates. Today, an older Control Plane drops a field that only a newer `ngpu` knows, as it does with `fallbackInstanceTypes`. From now on, it answers with an error that names the field.
+
+The routes under `/internal` still ignore unknown fields. Only the Gateway calls them, and it is updated first, so it may send a field that the Control Plane doesn't know yet.
+
+_Alternatives:_
+
+- Refuse only a key without `allowedModels`. Then a mistake in a limit stays silent, and every script that relies on the default stops working.
+- Leave the field out as today, and say so in the answer. A script doesn't read that, and the key exists already.
+
 ## Risks / Trade-offs
 
 - **In the wrong order, an update shows errors.** With an updated Control Plane, every list of an older `ngpu` fails with status `401`, and an older Gateway answers `GET /v1/models` with an empty list. Inference goes on. → The release notes begin with the order.
@@ -115,7 +131,7 @@ The lists separate their columns with tabs. So `ngpu` cleans each value before i
 - **A server in front of a hosted Control Plane can change an encoded slash.** Then a model with a slash in its name stays unknown there, as it is today. This was tested only with the standalone server. → The comparison makes sure that nothing else starts instead.
 - **Scripts that read the catalog without a login stop working.** → They can use `ngpu … --json`, or send a login as the bearer token.
 - **A login ends after seven days without use.** Until now, that didn't matter for lists. → Using it extends it, and `ngpu` says when it has ended and what to do.
-- **A script with a mistake that had no effect so far stops working.** → The error names the flag. A test checks every `ngpu` command in the guides against the new tables.
+- **A script with a mistake that had no effect so far stops working.** → The error names the flag or the field. A test checks every `ngpu` command in the guides against the new tables.
 - **This text describes gaps that released versions have.** → It is published only together with the fixes, and a release follows soon.
 
 ## Migration Plan

@@ -32,6 +32,29 @@ The control plane SHALL answer every request under `/api/v1` with HTTP `401` unl
 - **WHEN** a request to `GET /api/v1/usage` or `POST /api/v1/models` carries the valid internal secret and no login
 - **THEN** the control plane SHALL return HTTP `401`
 
+### Requirement: Refused Request Bodies
+The control plane SHALL answer a `POST`, `PUT` or `PATCH` request under `/api/v1` with HTTP `400` and change nothing if its body is empty, is not valid JSON, or has a field that the route doesn't know, also inside another object. The answer SHALL name an unknown field but not its value. The routes under `/internal` SHALL ignore unknown fields.
+
+#### Scenario: A misspelled field
+- **WHEN** an operator posts `{"name": "laptop", "allowedModles": ["qwen-coder"]}` to `POST /api/v1/keys`
+- **THEN** the control plane SHALL return HTTP `400` with an error that names `allowedModles`, and SHALL NOT issue a key
+
+#### Scenario: A misspelled field inside another object
+- **WHEN** an operator posts a provider with `credentials: {"apikey": "<secret>"}` to `POST /api/v1/providers`
+- **THEN** the control plane SHALL return HTTP `400` with an error that names `apikey` but not the secret, and SHALL NOT register the provider
+
+#### Scenario: A body that can't be parsed
+- **WHEN** an operator posts nothing, or `{"allowedModels": ["qwen-coder"],}`, to `POST /api/v1/keys`
+- **THEN** the control plane SHALL return HTTP `400` and SHALL NOT issue a key
+
+#### Scenario: An empty object
+- **WHEN** an operator posts `{}` to `POST /api/v1/keys`
+- **THEN** the control plane SHALL issue a key with the documented defaults
+
+#### Scenario: A newer gateway
+- **WHEN** the gateway posts a lease with a field that the control plane doesn't know
+- **THEN** the control plane SHALL store the lease and ignore the field
+
 ## MODIFIED Requirements
 
 ### Requirement: Encrypted Provider Credential Storage and Registration
