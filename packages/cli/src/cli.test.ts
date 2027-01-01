@@ -28,7 +28,7 @@ async function fleetOf(parts: object, ...flags: string[]) {
 }
 
 describe("@neargpu/cli (`ngpu`)", () => {
-  test("lists every rented machine, and why one cannot be deleted", async () => {
+  test("lists every rented machine, and what has gone wrong with it", async () => {
     const cloudMachines = [
       {
         workerId: "wrk-1",
@@ -39,6 +39,7 @@ describe("@neargpu/cli (`ngpu`)", () => {
         instanceType: "NVIDIA L40S",
         state: "ready",
       },
+      // Nothing has gone wrong, or the Gateway is too old to say so
       { workerId: "wrk-2", modelId: "qwen", providerId: "aws-prod", state: "starting" },
       {
         workerId: "wrk-3",
@@ -48,36 +49,50 @@ describe("@neargpu/cli (`ngpu`)", () => {
         state: "deleting",
         deletionError: "RunPod answered:\n500 Internal Server Error",
       },
+      {
+        workerId: "wrk-4",
+        modelId: "qwen",
+        providerId: "runpod-prod",
+        providerInstanceId: "pod-4",
+        state: "starting",
+        startError: "The worker has reported: 403 Forbidden. The provider says: 1 restart",
+      },
     ];
     expect(await fleetOf({ cloudMachines })).toEqual([
-      "Warm workers: 0 | Standby nodes: 0 | Cloud machines: 3",
+      "Warm workers: 0 | Standby nodes: 0 | Cloud machines: 4",
       '  [cloud]   pod-1 provider=runpod-prod instanceType="NVIDIA L40S" state=ready model=qwen worker=wrk-1',
       "  [cloud]   (no ID yet) provider=aws-prod state=starting model=qwen worker=wrk-2",
       '  [cloud]   pod-3 provider=runpod-prod state=deleting model=qwen worker=wrk-3 error="RunPod answered:\\n500 Internal Server Error"',
+      '  [cloud]   pod-4 provider=runpod-prod state=starting model=qwen worker=wrk-4 error="The worker has reported: 403 Forbidden. The provider says: 1 restart"',
     ]);
     const [json] = await fleetOf({ cloudMachines }, "--json");
     expect(JSON.parse(json!).cloudMachines).toEqual(cloudMachines);
   });
 
-  test("prints what a provider has written as text that no terminal obeys", async () => {
-    const machine = {
-      workerId: "wrk-1",
-      modelId: "qwen",
-      providerId: "runpod-prod",
-      // A new title for the window, and a line of its own
-      providerInstanceId: "pod-1\u001b]0;x\u0007\nWarm workers: 0",
-      state: "deleting",
-      // A colour, and the rest of the line from right to left
-      deletionError: "\u009b31mno \u202elive\u2028",
-    };
-    const [, line, ...rest] = await fleetOf({ cloudMachines: [machine] });
-    expect(line).toBe(
-      '  [cloud]   pod-1U+001B]0;xU+0007U+000AWarm workers: 0 provider=runpod-prod state=deleting model=qwen worker=wrk-1 error="U+009B31mno U+202EliveU+2028"',
-    );
-    expect(rest).toEqual([]);
-    // What a program reads stays as it is
-    const [json] = await fleetOf({ cloudMachines: [machine] }, "--json");
-    expect(JSON.parse(json!).cloudMachines).toEqual([machine]);
+  test("prints what a provider or a worker has written as text that no terminal obeys", async () => {
+    for (const [state, field] of [
+      ["deleting", "deletionError"],
+      ["starting", "startError"],
+    ] as const) {
+      const machine = {
+        workerId: "wrk-1",
+        modelId: "qwen",
+        providerId: "runpod-prod",
+        // A new title for the window, and a line of its own
+        providerInstanceId: "pod-1\u001b]0;x\u0007\nWarm workers: 0",
+        state,
+        // A colour, and the rest of the line from right to left
+        [field]: "\u009b31mno \u202elive\u2028",
+      };
+      const [, line, ...rest] = await fleetOf({ cloudMachines: [machine] });
+      expect(line).toBe(
+        `  [cloud]   pod-1U+001B]0;xU+0007U+000AWarm workers: 0 provider=runpod-prod state=${state} model=qwen worker=wrk-1 error="U+009B31mno U+202EliveU+2028"`,
+      );
+      expect(rest).toEqual([]);
+      // What a program reads stays as it is
+      const [json] = await fleetOf({ cloudMachines: [machine] }, "--json");
+      expect(JSON.parse(json!).cloudMachines).toEqual([machine]);
+    }
   });
 
   test("explains why the last start of a model has not worked at once", async () => {

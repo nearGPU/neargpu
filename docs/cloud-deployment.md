@@ -126,7 +126,7 @@ WORKER_JOIN_TIMEOUT_SEC=900
 COLD_START_TIMEOUT_SEC=900
 ```
 
-The Gateway doesn't wait that long for a machine that has ended. It asks the provider about a new machine every 10 seconds, and fails the waiting requests within half a minute after the machine's end. The next request then starts a new one. On RunPod and EC2, a machine ends soon after its worker has failed for good. On Akash, OpenStack and Prime Intellect, it runs on without its worker, so the limit decides there.
+The Gateway doesn't wait that long for a machine that has ended. It asks the provider about a new machine every 10 seconds, and fails the waiting requests within half a minute after the machine's end. The next request then starts a new one. On RunPod and EC2, a machine ends soon after its worker has failed for good. On Akash, OpenStack and Prime Intellect, it runs on without its worker, so the limit decides there. Either way, `ngpu fleet` shows [why the worker has failed](#why-a-start-has-failed) as soon as it has said so.
 
 ### Use an image of your own
 
@@ -154,7 +154,7 @@ Then name it on the Gateway:
 WORKER_CONTAINER_IMAGE=ghcr.io/<org>/neargpu-worker-cuda:latest
 ```
 
-Build and push it again whenever you update the Gateway. An older worker still runs, but without what has been fixed since. One from 0.1.0, for example, doesn't come back after a broken connection, and doesn't report an engine that has crashed.
+Build and push it again whenever you update the Gateway. An older worker still runs, but without what has been fixed since. One from 0.3.0, for example, doesn't say why its start has failed. One from 0.1.0 also doesn't come back after a broken connection, and doesn't report an engine that has crashed.
 
 ---
 
@@ -512,32 +512,55 @@ Warm workers: 0 | Standby nodes: 0 | Cloud machines: 1
 
 A machine is `starting` until its worker has joined, `ready` as long as the worker takes requests, and `reconnecting` while the Gateway waits for a worker that has lost its connection. After that it is `deleting`.
 
-A machine with an `error` could not be deleted yet. The Gateway tries again on its own, at first after 5 seconds and later every 5 minutes. If the error can't go away by itself, for example because the API key was revoked, delete the machine at the provider yourself. The first value of the line is its ID there. Then delete its record with [`DELETE /internal/leases/:workerId`](./api-reference.md#internal-control-plane-endpoints-x-internal-secret) and restart the Gateway, which would otherwise go on trying.
+A machine that is `deleting` with an `error` could not be deleted yet. The Gateway tries again on its own, at first after 5 seconds and later every 5 minutes. If the error can't go away by itself, for example because the API key was revoked, delete the machine at the provider yourself. The first value of the line is its ID there. Then delete its record with [`DELETE /internal/leases/:workerId`](./api-reference.md#internal-control-plane-endpoints-x-internal-secret) and restart the Gateway, which would otherwise go on trying.
 
-`ngpu fleet` also shows what has not worked at the last start of each model, even if the start has succeeded in the end. In this example, no Mac was free, RunPod has refused the first GPU, and the second one is starting:
+### Why a start has failed
+
+`ngpu fleet` also shows what has not worked at the last start of each model, even if the start has succeeded in the end. In this example, no Mac was free, RunPod has refused the first GPU, and the worker on the second one isn't allowed to read the model:
 
 ```text
 Warm workers: 0 | Standby nodes: 0 | Cloud machines: 1
-  [cloud]   p3v8q1 provider=runpod-prod instanceType="NVIDIA L40S" state=starting model=qwen3-coder-30b worker=wrk-c41d...
-  [failed]  model=qwen3-coder-30b provider=mac-pool 14s ago: no connected idle standby node with >= 24576 MiB VRAM
-  [failed]  model=qwen3-coder-30b provider=runpod-prod instanceType="NVIDIA RTX A6000" 13s ago: 400 Bad Request: <what RunPod says about it>
+  [cloud]   p3v8q1 provider=runpod-prod instanceType="NVIDIA L40S" state=starting model=qwen3-coder-30b worker=wrk-c41d... error="The worker has reported: S3 GetObject failed for s3://inference-weights/Qwen3-Coder-30B-A3B-Q4_K_M.gguf.manifest.json: 403 Forbidden, AccessDenied: Access Denied. The provider says: 1 restart, last exit code 1"
+  [failed]  model=qwen3-coder-30b provider=mac-pool 54s ago: no connected idle standby node with >= 24576 MiB VRAM
+  [failed]  model=qwen3-coder-30b provider=runpod-prod instanceType="NVIDIA RTX A6000" 53s ago: 400 Bad Request: <what RunPod says about it>
 ```
 
-The reason begins with the status of the provider's answer, with the error code of AWS, or with what has become of the machine. It ends with the provider's own words:
+A machine that is `starting` with an `error` has a worker that has failed. The Gateway goes on waiting, because the provider may start the worker again: RunPod does that up to three times. Once the machine has ended, or `WORKER_JOIN_TIMEOUT_SEC` is over, a `[failed]` line says the same.
 
-| Reason                                                                          | What it means                                                                                  | What you can do                                                                     |
-| :------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- |
-| `400` or another status up to `499`, or `InsufficientInstanceCapacity` from AWS | The GPU is sold out, or the provider doesn't know the name                                     | Name another GPU, or correct the name                                               |
-| `401`, `403`, or `UnauthorizedOperation` from AWS                               | The provider doesn't accept your key, or the key lacks a permission                            | Check the key at the provider                                                       |
-| `402`                                                                           | Your credit at the provider is used up                                                         | Add credit                                                                          |
-| `429`                                                                           | The provider got too many calls                                                                | Wait a moment                                                                       |
-| `no answer within 30 seconds`, `no clear answer`, `500` or higher               | The provider has a problem, or the Gateway can't reach it                                      | Look at the provider's status page                                                  |
-| `the machine has ended before its worker had joined`                            | The worker couldn't load the model or reach the Gateway, or the provider has ended the machine | Look at the provider's words, and at the machine's log if the provider still has it |
-| `the worker has not joined within 180 seconds`                                  | The machine was too slow, or its worker has failed                                             | Raise `WORKER_JOIN_TIMEOUT_SEC`, or look at the machine's log at the provider       |
+The reason in such a line begins with the status of the provider's answer, with the error code of AWS, or with what has become of the machine:
 
-The reply to the client names the same providers and types with the first part of the reason. It leaves out the provider's own words, because they can be about your account. If a provider repeats a secret of the order, such as a storage key, `ngpu fleet` and the Gateway's log only say that the message was left out.
+| Reason                                                                          | What it means                                                                | What you can do                                                                                            |
+| :------------------------------------------------------------------------------ | :--------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------- |
+| `400` or another status up to `499`, or `InsufficientInstanceCapacity` from AWS | The GPU is sold out, or the provider doesn't know the name                   | Name another GPU, or correct the name                                                                      |
+| `401`, `403`, or `UnauthorizedOperation` from AWS                               | The provider doesn't accept your key, or the key lacks a permission          | Check the key at the provider                                                                              |
+| `402`                                                                           | Your credit at the provider is used up                                       | Add credit                                                                                                 |
+| `429`                                                                           | The provider got too many calls                                              | Wait a moment                                                                                              |
+| `no answer within 30 seconds`, `no clear answer`, `500` or higher               | The provider has a problem, or the Gateway can't reach it                    | Look at the provider's status page                                                                         |
+| `the machine has ended before its worker had joined`                            | The worker has failed for good, or the provider couldn't deliver the machine | Look for the rest of the reason in the next table                                                          |
+| `the worker has not joined within 180 seconds`                                  | The worker has failed, or it needed more time                                | Look for the rest of the reason in the next table. If it names no failure, raise `WORKER_JOIN_TIMEOUT_SEC` |
+
+If a machine was started, the reason then says what its worker has reported, and what the provider says about the machine. To correct a model, use `ngpu models update`, which also uploads another file with `--file` and `--s3-uri`. To correct a provider, register it again under a new ID, and create its deployments with that ID.
+
+| Reason                                                                                         | What it means                                                                                                                                                    | What you can do                                                                                                                               |
+| :--------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
+| `S3 GetObject failed` with `Unauthorized`, `InvalidAccessKeyId` or `SignatureDoesNotMatch`     | The storage doesn't accept the provider's storage keys                                                                                                           | Correct the provider's `--s3-access-key-id` and `--s3-secret-access-key`                                                                      |
+| `S3 GetObject failed` with `AccessDenied`                                                      | The keys aren't allowed to read this file. Amazon S3 also says so about a missing file, if they aren't allowed to list the bucket                                | Allow the keys to read the bucket, or correct the model's `--s3-uri`                                                                          |
+| `S3 GetObject failed` with `NoSuchKey` or `NoSuchBucket`                                       | There is no model at this address                                                                                                                                | Upload the file, or correct the model's `--s3-uri`                                                                                            |
+| `S3 GetObject failed` with a problem of the network, or `is not the manifest of a model`       | A rented machine doesn't find your storage at the provider's `--s3-endpoint-url`                                                                                 | Correct the provider's `--s3-endpoint-url`                                                                                                    |
+| `out of memory`                                                                                | The model doesn't fit into the memory of the GPU                                                                                                                 | Name a larger GPU in the deployment, or lower the model's `--context-length`                                                                  |
+| `model is corrupted or incomplete`, or `invalid magic characters`                              | The model file was cut off, or it is no GGUF file                                                                                                                | Download it again, compare its size with the original, and upload it again                                                                    |
+| `invalid argument`, or `error while handling argument`                                         | `llama-server` doesn't know one of the model's flags, or the flag has a wrong value                                                                              | Correct the model's `--extra-arg`                                                                                                             |
+| `timed out waiting for engine readiness`                                                       | The engine needed more than three minutes to load the model                                                                                                      | Use [an image of your own](#use-an-image-of-your-own), with the line `ENV ENGINE_READY_TIMEOUT_SEC=600` in its Dockerfile                     |
+| `signal: 9 (SIGKILL)`, or `last exit code 137`                                                 | The system of the machine has ended the engine or the worker, mostly because its main memory was full                                                            | Name a machine with more main memory                                                                                                          |
+| `The worker has reported nothing to` an address                                                | The worker couldn't reach your Gateway there, it has never run, or it was still loading when the time was over. A worker image from 0.3.0 or older never reports | Open the address with `/health` at its end from another network. If that works, look at the machine's log at the provider, if it still has it |
+| `Client.InstanceInitiatedShutdown` from AWS                                                    | The instance has shut itself down, because its worker has ended or could not be started                                                                          | Look at what the worker has reported                                                                                                          |
+| Other words of the provider, such as `No valid host was found` or `Client.VolumeLimitExceeded` | The provider took the order, but couldn't deliver the machine                                                                                                    | Name another type, or ask the provider for a higher limit                                                                                     |
+
+The reply to the client names the same providers and types with the first part of the reason. It leaves out what the provider and the worker have written, because that can be about your account or your files. If such a text repeats a secret of the order, such as a storage key, `ngpu fleet` and the Gateway's log only say that the message was left out.
 
 The next start of the model replaces the list, and a restart of the Gateway clears it. The Gateway's log keeps the reasons.
+
+### Run a benchmark
 
 Because public sign-up is closed on a hosted Control Plane, issue a scoped benchmark key once (`bun run ngpu keys create --name bench --models qwen3-coder-30b`) and pass `--api-key` and `--api-key-id` when running `@neargpu/bench` (`local-polyglot`, `swebench`, or `session-replay` across `1,2,4` concurrent streams). The run reads the usage with the login that `ngpu login` has stored, so use the same `--control-plane-url` as there:
 

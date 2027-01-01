@@ -1362,10 +1362,9 @@ export async function runNgpuCli(
               ? ` instanceType=${JSON.stringify(ordered.instanceType)}`
               : "";
           for (const m of cloudMachines) {
-            const error =
-              typeof m.deletionError === "string"
-                ? ` error=${JSON.stringify(m.deletionError)}`
-                : "";
+            // Why it has no worker yet, or why it cannot be deleted
+            const wrong = m.startError ?? m.deletionError;
+            const error = typeof wrong === "string" ? ` error=${JSON.stringify(wrong)}` : "";
             deps.stdout(
               plain`  [cloud]   ${m.providerInstanceId ?? "(no ID yet)"} provider=${m.providerId}${typeOf(m)} state=${m.state} model=${m.modelId} worker=${m.workerId}${error}`,
             );

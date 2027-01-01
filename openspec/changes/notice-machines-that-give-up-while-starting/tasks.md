@@ -16,7 +16,7 @@
 
 ## 4. CLI and guide
 
-- [ ] 4.1 Show `startError` in `ngpu fleet`, and explain in `docs/cloud-deployment.md` what each new reason means and what to do about it. Test a machine with a report, one with control characters in it, and the answer of an older Gateway. Update `docs/api-reference.md`, verifying `bun run check` passes
+- [x] 4.1 Show `startError` in `ngpu fleet`, and explain in `docs/cloud-deployment.md` what each new reason means and what to do about it. Test a machine with a report, one with control characters in it, and the answer of an older Gateway. Update `docs/api-reference.md`, verifying `bun run check` passes
 
 ## Workflow follow-up
 
