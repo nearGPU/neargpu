@@ -43,7 +43,7 @@ The Gateway doesn't start without `GATEWAY_CLUSTER_TOKEN`, and says so. On Cloud
 
 Pulling a 20–140 GB model from standard cloud object storage into external GPU clouds (RunPod, Akash, OpenStack, Prime Intellect) can incur heavy per-GB egress charges on every cold start. **Cloudflare R2** exposes an S3-compatible API with **`$0` egress fees**.
 
-1. Create an R2 bucket (e.g., `inference-weights`) and an R2 API token with Object Read & Write permissions.
+1. Create an R2 bucket (e.g., `inference-weights`) and an R2 API token with Object Read & Write permissions. Limit the token to this bucket, because Cloudflare's form starts with all buckets of the account.
 2. Seed your `.gguf` / `.safetensors` file — or an entire multi-file MLX / `.safetensors` checkpoint directory (packed automatically into concurrent 16 MiB tar shards + `.manifest.json`) — into R2 using `neargpu-node-agent seed-s3` (or directly via `ngpu models push --file <file_or_dir>` in Step 6):
 
 ```bash
@@ -56,7 +56,7 @@ AWS_SECRET_ACCESS_KEY="<r2-write-secret-access-key>" \
   s3://inference-weights/Qwen3-Coder-30B-A3B-Q4_K_M.gguf
 ```
 
-Create a **read-only** R2 token for GPU workers — you will attach those read-only credentials when registering your compute provider in Step 6.
+Create a **read-only** R2 token for GPU workers, limited to the same bucket — you will attach those read-only credentials when registering your compute provider in Step 6. Of the values that Cloudflare shows for a token, nearGPU needs the Access Key ID and the Secret Access Key.
 
 ---
 
@@ -107,7 +107,7 @@ Run with `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `INTERNAL_CONT
 
 ## 4. The Worker Image for Rented GPUs
 
-A rented machine runs the worker from a container image. You don't have to build or name one: the Gateway asks the provider for `ghcr.io/neargpu/worker-cuda:<version>`, with its own version. Every release after 0.2.0 has this image. It is for `linux/amd64` and NVIDIA GPUs, opens no port, and needs a host that offers CUDA 12.8 or later.
+A rented machine runs the worker from a container image. You don't have to build or name one: the Gateway asks the provider for `ghcr.io/neargpu/worker-cuda:<version>`, with its own version. Every version since 0.3.0 has this image. It is for `linux/amd64` and NVIDIA GPUs, opens no port, and needs a host that offers CUDA 12.8 or later.
 
 Anyone can load it without a login, and check which commit and workflow it was built from:
 
@@ -126,7 +126,7 @@ COLD_START_TIMEOUT_SEC=900
 
 ### Use an image of your own
 
-You need one if you have changed the worker, if you want another `llama.cpp`, or if your Gateway still has version 0.2.0. Build it for `linux/amd64` and push it to a container registry. It has to be public, because the Gateway can't pass a registry login to the providers:
+You need one if you have changed the worker, if you want another `llama.cpp`, or if your Gateway is older than 0.3.0. Build it for `linux/amd64` and push it to a container registry. It has to be public, because the Gateway can't pass a registry login to the providers:
 
 ```bash
 docker buildx build --platform linux/amd64 \
@@ -150,7 +150,7 @@ Then name it on the Gateway:
 WORKER_CONTAINER_IMAGE=ghcr.io/<org>/neargpu-worker-cuda:latest
 ```
 
-Build and push it again whenever you update the Gateway. An older worker still runs, but it does not come back after a broken connection, and it does not report an engine that has crashed.
+Build and push it again whenever you update the Gateway. An older worker still runs, but without what has been fixed since. One from 0.1.0, for example, doesn't come back after a broken connection, and doesn't report an engine that has crashed.
 
 ---
 
@@ -273,7 +273,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 
    Uses the RunPod Pod REST v2 API (`https://api.runpod.io/v2`, `POST /pods` / `GET /pods/{id}` / `DELETE /pods/{id}`):
 
-   - **Authentication:** Pass `--api-key "<RUNPOD_API_KEY>"` (encrypted in PostgreSQL) or set `RUNPOD_API_KEY` on the Gateway as a fallback.
+   - **Authentication:** Pass `--api-key "<RUNPOD_API_KEY>"` (encrypted in PostgreSQL) or set `RUNPOD_API_KEY` on the Gateway as a fallback. In RunPod's form for a new key, allow Read and Write for Pods. The Gateway needs nothing else.
    - **GPU sizing (`--instance-type` on `ngpu deployments create`):** Maps directly to RunPod's `gpu.id` string — for example `"NVIDIA L40S"`, `"NVIDIA RTX A6000"`, `"NVIDIA GeForce RTX 4090"`, or `"NVIDIA H100 80GB HBM3"`.
    - **CUDA version of the host:** The Gateway asks only for hosts that offer CUDA 12.8 or later, because the worker image needs it. If your own image needs another version, set `RUNPOD_MIN_CUDA_VERSION` on the Gateway, for example to `13.0`. Set it to a blank value if the image doesn't use CUDA.
    - **Container & disk:** Boots `WORKER_CONTAINER_IMAGE` with `gpu.count = 1`, automatically sizes container disk to `max(40 GB, ceil(vramRequiredMb / 1024 * 2))`, and exposes zero inbound ports.
@@ -415,7 +415,7 @@ Use the `ngpu` operator CLI (`bun run ngpu`)—or the underlying REST endpoints 
 
    - **When a GPU is sold out (`--fallback-instance-types`):** A provider can run out of a GPU at any moment, even while its page still shows it as available. The Gateway then orders the others in the list from left to right, until the provider accepts one. Every start begins with `--instance-type` again, so name the GPU that you prefer there.
    - **What to check before you name a GPU:** Its memory has to be at least `--vram-mb`, and nearGPU doesn't check that. [RunPod](https://docs.runpod.io/references/gpu-types) and [AWS](https://docs.aws.amazon.com/ec2/latest/instancetypes/ac.html) list the memory of each type. `--max-concurrent` is the same for every GPU in the list, so choose it for the slowest one.
-   - **RunPod and AWS in one deployment:** The list is for all cloud providers of the deployment, so name the types of both, such as `--fallback-providers runpod-prod,aws-us-east --instance-type "NVIDIA RTX A6000" --fallback-instance-types "NVIDIA L40S,g6e.xlarge"`. The Gateway goes through the whole list at one provider before it turns to the next, and each provider refuses the names that it doesn't know. There is one exception: two OpenStack clouds that use the same name for different machines can't share a deployment.
+   - **RunPod and AWS in one deployment:** The list is for all cloud providers of the deployment, so name the types of both, such as `--fallback-providers runpod-prod,aws-us-east --instance-type "NVIDIA RTX A6000" --fallback-instance-types "NVIDIA L40S,g6e.xlarge"`. The Gateway goes through the whole list at one provider before it turns to the next, and each provider refuses the names that it doesn't know. So for an AWS name, `ngpu fleet` shows a refusal by RunPod with the status `422`, and that is normal. There is one exception: two OpenStack clouds that use the same name for different machines can't share a deployment.
    - **Changing the list:** Delete the deployment with `ngpu deployments delete <id>` and create it again. The model and its weights stay.
 
 4. **Issue Scoped or Provider-Pinned `ngpu_sk_...` API Keys for Your Harnesses:**
