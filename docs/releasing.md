@@ -79,6 +79,7 @@ When you no longer need a trial image, delete it on the [page of the package](ht
 
 ## If a run fails
 
+- **`The job was not acquired by Runner of type hosted`:** GitHub had no free machine for a job, most likely no Mac, and cancelled it after 15 minutes. Nothing is wrong with the version. Click **Re-run failed jobs** on the run's page, and again if that doesn't help. Jobs that have passed don't run again.
 - **Before the approval,** nothing is published. Fix the cause on `main`, and begin again with the dry run.
 - **After the approval,** click **Re-run failed jobs** on the run's page, and approve again. Only the failed jobs run again, and crates that crates.io already has are left out. If the cause is in the code, release the next version instead, because neither the crates nor the worker image that are out can be replaced.
 - **The worker image can't be loaded without a login:** its package is private. Make it public as described under [Set up once](#set-up-once), then re-run the failed job.
