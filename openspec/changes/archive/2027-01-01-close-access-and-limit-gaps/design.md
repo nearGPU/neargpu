@@ -139,8 +139,10 @@ _Alternatives:_
 1. Look for addresses that redirect: `CONTROL_PLANE_URL`, `GATEWAY_PUBLIC_CONTROL_URL`, `GATEWAY_CONTROL_URL`, the two that `ngpu config` shows, and the endpoints in `ngpu providers list --json`. `curl -sI <address>` prints a line with `location:` if one does. Use the server in that line.
 2. Update the Gateway and the workers. They work with the older Control Plane.
 3. Update `ngpu` and the benchmark runner. They do too.
-4. Update the Control Plane.
+4. Update the Control Plane. On Vercel and Cloudflare, it needs `AUTO_BOOTSTRAP_SCHEMA=1` for its first request, because the same release adds a column to the database. Without it, every lookup of a deployment fails with status `500`.
+
+This order was tried with the programs of 0.1.0 and with those of 0.2.0, also backwards: after every step, requests to a Mac and to a rented machine, all lists and the benchmark runner worked. 0.1.0 differs in one point: its Control Plane refuses the record of a rented machine until the worker has connected, so a Gateway that crashes before that loses the machine. Whoever comes from 0.1.0 should do all steps in one go.
 
 The same release brings several instance types for one deployment, and the plan for that change begins with the Control Plane. The order here works for both: a new Gateway takes a deployment without the list as one with a single type. But an older Control Plane drops the list without a word, so `--fallback-instance-types` has to wait until step 4 is done.
 
-To go back, install the earlier versions in the opposite order. Nothing in the database changes.
+To go back, install the earlier versions in the opposite order. They work with the database as it is then.

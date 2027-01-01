@@ -87,4 +87,4 @@ Except with `--json`, `ngpu` SHALL show every character that a terminal obeys in
 
 #### Scenario: A program reads the list
 - **WHEN** the same list is read with `--json`
-- **THEN** the output SHALL be the same as before this change
+- **THEN** the output SHALL be valid JSON with the stored name, and nothing in it SHALL be replaced

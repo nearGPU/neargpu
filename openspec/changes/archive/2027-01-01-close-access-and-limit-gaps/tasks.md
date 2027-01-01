@@ -26,6 +26,6 @@
 
 - Publish this change only together with its fixes, because 0.1.0 and 0.2.0 have the gaps that it describes, and release soon afterwards.
 - Begin the notes of that release with the order of the updates, which differs from the one in `fall-back-to-other-instance-types`, and with what stops working: addresses that redirect elsewhere, reading the catalog without a login, a stored login at another address, and input that `ngpu` and the Control Plane used to ignore.
-- Before the release, try the order of the updates with the programs of 0.1.0 and with those of 0.2.0 as the starting point.
+- Try the order of the updates with the programs of 0.1.0 and with those of 0.2.0 as the starting point. Done on 2027-01-01 with debug builds: the migration plan in `design.md` has the result.
 - Decide with the maintainer whether to publish a security advisory for 0.1.0 and 0.2.0.
 - Sync delta specifications to `openspec/specs/` and archive `close-access-and-limit-gaps` once all task commits are reviewed and verified.

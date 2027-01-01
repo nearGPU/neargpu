@@ -15,7 +15,7 @@ The control plane SHALL answer every request under `/api/v1` with HTTP `401` unl
 
 #### Scenario: An operator reads the catalog
 - **WHEN** an operator requests the same lists with their login
-- **THEN** the control plane SHALL return them with the same fields as before
+- **THEN** the control plane SHALL return them
 
 #### Scenario: A route that is added later
 - **WHEN** a route is added under `/api/v1` without a check of its own, and someone without a login requests it
