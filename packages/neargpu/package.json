@@ -1,6 +1,6 @@
 {
   "name": "neargpu",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "nearGPU operator CLI (ngpu / neargpu): scale-to-zero inference for open-weights models",
   "keywords": [
     "cli",
