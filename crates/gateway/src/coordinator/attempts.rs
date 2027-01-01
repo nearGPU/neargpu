@@ -5,10 +5,11 @@ use neargpu_protocol::{ProviderKind, ProviderRecord};
 use serde::Serialize;
 use std::{fmt, time::Instant};
 
-/// An attempt to start a worker that has led to no worker and no machine.
+/// An attempt to start a worker that has led to none.
 ///
 /// `{}` is for clients. `{:#}` is for the operator: it adds the details, such as what the provider says
 /// about the account.
+#[derive(Clone)]
 pub(super) struct FailedAttempt {
     provider_id: String,
     provider_kind: ProviderKind,
@@ -51,6 +52,13 @@ impl fmt::Display for FailedAttempt {
         };
         write!(f, ": {reason}")
     }
+}
+
+/// What the clients get to know about a start that has failed.
+pub(super) fn for_clients(attempts: &[FailedAttempt]) -> String {
+    let attempts: Vec<String> = attempts.iter().map(FailedAttempt::to_string).collect();
+    let attempts = attempts.join("; ");
+    format!("{attempts}. The operator can find out more with `ngpu fleet`.")
 }
 
 /// A failed attempt, as the fleet shows it.

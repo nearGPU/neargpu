@@ -6,7 +6,7 @@
 
 ## 2. Gateway
 
-- [ ] 2.1 Ask the provider about machines that are starting, and give up those that have ended. Name a machine that was given up, also after `WORKER_JOIN_TIMEOUT_SEC`, in the failed attempts and in the reply, next to the instance types that were refused before it. Test a pod that is deleted, one between two restarts, a server with the status `ERROR`, an emulated instance that was terminated, a machine that isn't known yet, one that never is, a provider that is out of order or silent, a worker that joins right after the second answer, a replica that fails next to a running one, and the start after a failure. Update `docs/api-reference.md` and `docs/cloud-deployment.md`, verifying `bun run check` passes
+- [x] 2.1 Ask the provider about machines that are starting, and give up those that have ended. Name a machine that was given up, also after `WORKER_JOIN_TIMEOUT_SEC`, in the failed attempts and in the reply, next to the instance types that were refused before it. Test a pod that is deleted, one that is gone within seconds, one between two restarts, a server with the status `ERROR`, an emulated instance that was terminated, a machine that isn't known yet, one that never is, a provider that is out of order or silent, a worker that joins right after the second answer, a replica that fails next to a running one, and the start after a failure. Update `docs/api-reference.md` and `docs/cloud-deployment.md`, verifying `bun run check` passes
 
 ## 3. Reports
 

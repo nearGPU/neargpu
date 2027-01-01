@@ -12,9 +12,12 @@ mod test_server;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use neargpu_protocol::{ProviderKind, ProviderRecord, WorkerBootstrapPayload};
+use neargpu_protocol::{
+    ProviderKind, ProviderRecord, ProviderRuntimeCredentials, WorkerBootstrapPayload,
+};
 pub use redirects::{describe_redirect, http_client, successful};
 use serde::{Deserialize, Serialize};
+use spawn_error::without_secrets;
 pub use spawn_error::{SpawnError, SpawnFailure};
 pub use status::{InstanceState, InstanceStatus};
 use std::time::Duration;
@@ -44,18 +47,38 @@ impl SpawnWorkerRequest {
     /// The secrets that the provider gets with the order. A driver adds its login, and the order itself if
     /// it sends it in Base64, where nobody would recognize the secrets.
     pub(crate) fn secrets<'a>(&'a self, others: &[&'a str]) -> Vec<&'a str> {
-        let worker = &self.bootstrap;
-        [
-            worker.s3_access_key_id.as_deref(),
-            worker.s3_secret_access_key.as_deref(),
-            Some(worker.join_token.as_str()),
-            worker.cluster_token.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(others.iter().copied())
-        .collect()
+        let own = worker_secrets(&self.bootstrap);
+        own.chain(others.iter().copied()).collect()
     }
+}
+
+/// The secrets that a worker gets with its order.
+fn worker_secrets(order: &WorkerBootstrapPayload) -> impl Iterator<Item = &str> {
+    [
+        order.s3_access_key_id.as_deref(),
+        order.s3_secret_access_key.as_deref(),
+        Some(order.join_token.as_str()),
+        order.cluster_token.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// Makes one short line of what a provider or a worker says about a machine, or nothing if it is blank.
+/// A text that repeats a secret of the machine's order or the login at the provider is left out as a
+/// whole, with a note in its place.
+pub fn clean_message(
+    text: &str,
+    order: &WorkerBootstrapPayload,
+    provider: &ProviderRecord,
+) -> Option<String> {
+    let mut login = aws_keys(provider.credentials.as_ref());
+    login.push(resolve_api_key(provider));
+    let login = login.iter().map(String::as_str);
+    without_secrets(
+        text,
+        &worker_secrets(order).chain(login).collect::<Vec<_>>(),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,13 +139,34 @@ pub(crate) fn read_termination(answer: reqwest::Response) -> Result<Termination>
     Ok(Termination::Accepted)
 }
 
-fn resolve_api_key(record: &ProviderRecord, fallback_env: &str) -> String {
-    record
-        .credentials
-        .as_ref()
-        .and_then(|c| c.api_key.clone())
-        .or_else(|| std::env::var(fallback_env).ok())
-        .unwrap_or_default()
+/// The environment variable with the API key of a provider whose record has none.
+fn api_key_variable(kind: &ProviderKind) -> Option<&'static str> {
+    match kind {
+        ProviderKind::Akash => Some("AKASH_CONSOLE_API_KEY"),
+        ProviderKind::Openstack => Some("OS_AUTH_TOKEN"),
+        ProviderKind::PrimeIntellect => Some("PRIME_INTELLECT_API_KEY"),
+        ProviderKind::Runpod => Some("RUNPOD_API_KEY"),
+        // AWS has keys of its own kind, and our own nodes need none
+        ProviderKind::AwsEc2 | ProviderKind::RemoteNode => None,
+    }
+}
+
+fn resolve_api_key(record: &ProviderRecord) -> String {
+    let stored = record.credentials.as_ref().and_then(|c| c.api_key.clone());
+    let from_env = || std::env::var(api_key_variable(&record.kind)?).ok();
+    stored.or_else(from_env).unwrap_or_default()
+}
+
+/// The keys for AWS itself, if the provider has some of its own.
+pub(crate) fn aws_keys(credentials: Option<&ProviderRuntimeCredentials>) -> Vec<String> {
+    let keys = credentials.into_iter().flat_map(|credentials| {
+        [
+            &credentials.aws_access_key_id,
+            &credentials.aws_secret_access_key,
+            &credentials.aws_session_token,
+        ]
+    });
+    keys.flatten().cloned().collect()
 }
 
 pub async fn build_provider_from_record(
@@ -143,28 +187,28 @@ pub async fn build_provider_from_record(
                 .endpoint_url
                 .clone()
                 .unwrap_or_else(|| "https://console-api.akash.network".to_string()),
-            resolve_api_key(record, "AKASH_CONSOLE_API_KEY"),
+            resolve_api_key(record),
         ))),
         ProviderKind::Openstack => Ok(Box::new(openstack::OpenStackProvider::new(
             record
                 .endpoint_url
                 .clone()
                 .unwrap_or_else(|| "https://compute.openstack.internal/v2.1".to_string()),
-            resolve_api_key(record, "OS_AUTH_TOKEN"),
+            resolve_api_key(record),
         ))),
         ProviderKind::PrimeIntellect => Ok(Box::new(prime_intellect::PrimeIntellectProvider::new(
             record
                 .endpoint_url
                 .clone()
                 .unwrap_or_else(|| "https://api.primeintellect.ai/api/v1".to_string()),
-            resolve_api_key(record, "PRIME_INTELLECT_API_KEY"),
+            resolve_api_key(record),
         ))),
         ProviderKind::Runpod => Ok(Box::new(runpod::RunPodProvider::new(
             record
                 .endpoint_url
                 .clone()
                 .unwrap_or_else(|| "https://api.runpod.io/v2".to_string()),
-            resolve_api_key(record, "RUNPOD_API_KEY"),
+            resolve_api_key(record),
         ))),
         ProviderKind::RemoteNode => Err(anyhow::anyhow!(
             "remote-node providers operate over /internal/tunnel WebSockets rather than ComputeProvider::spawn"
@@ -177,9 +221,10 @@ mod tests {
     use super::*;
     use crate::{
         aws_ec2::{decode_bootstrap_from_user_data_bytes, render_cloud_init_script},
+        spawn_error::tests::LEFT_OUT,
         test_server::ApiStandIn,
     };
-    use neargpu_protocol::{EngineKind, ModelEngineConfig, ProviderRuntimeCredentials};
+    use neargpu_protocol::{EngineKind, ModelEngineConfig};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -246,30 +291,100 @@ mod tests {
     /// The key with which the Gateway logs in to each of them.
     pub(crate) const LOGIN: &str = "provider-login-0123456789";
 
+    fn provider_at(
+        kind: &ProviderKind,
+        url: Option<&str>,
+        credentials: Option<ProviderRuntimeCredentials>,
+    ) -> ProviderRecord {
+        ProviderRecord {
+            id: "cloud".to_string(),
+            name: "Cloud".to_string(),
+            kind: kind.clone(),
+            endpoint_url: url.map(str::to_string),
+            region: "us-east-1".to_string(),
+            credentials,
+            s3_endpoint_url: None,
+        }
+    }
+
     /// The driver of a provider whose API is at `url`, and a machine to ask about.
     pub(crate) async fn cloud_at(
         kind: &ProviderKind,
         url: &str,
     ) -> (Box<dyn ComputeProvider>, InstanceHandle) {
-        let record = ProviderRecord {
-            id: "cloud".to_string(),
-            name: "Cloud".to_string(),
-            kind: kind.clone(),
-            endpoint_url: Some(url.to_string()),
-            region: "us-east-1".to_string(),
-            credentials: Some(ProviderRuntimeCredentials {
-                api_key: Some(LOGIN.to_string()),
-                aws_access_key_id: Some(LOGIN.to_string()),
-                aws_secret_access_key: Some(LOGIN.to_string()),
-                ..Default::default()
-            }),
-            s3_endpoint_url: None,
+        let login = ProviderRuntimeCredentials {
+            api_key: Some(LOGIN.to_string()),
+            aws_access_key_id: Some(LOGIN.to_string()),
+            aws_secret_access_key: Some(LOGIN.to_string()),
+            ..Default::default()
         };
+        let record = provider_at(kind, Some(url), Some(login));
         let machine = InstanceHandle {
             provider_kind: kind.clone(),
             instance_id: "machine-1".to_string(),
         };
         (build_provider_from_record(&record).await.unwrap(), machine)
+    }
+
+    #[test]
+    fn a_message_repeats_neither_the_secrets_of_the_order_nor_the_login() {
+        let order = sample_bootstrap();
+        let login = ProviderRuntimeCredentials {
+            api_key: Some("provider-key".to_string()),
+            aws_access_key_id: Some("aws-id".to_string()),
+            aws_secret_access_key: Some("aws-secret".to_string()),
+            aws_session_token: Some("aws-session".to_string()),
+            ..Default::default()
+        };
+        let provider = provider_at(&ProviderKind::Runpod, None, Some(login));
+        let clean = |text: &str| clean_message(text, &order, &provider);
+        for secret in [
+            "r2-id",
+            "r2-secret",
+            "join-uuid-1234",
+            "cluster-tok-xyz",
+            "provider-key",
+            "aws-id",
+            "aws-secret",
+            "aws-session",
+        ] {
+            let text = format!("No host was found for {secret}.");
+            assert_eq!(clean(&text).as_deref(), Some(LEFT_OUT), "{secret}");
+        }
+        let text = "No host\nwas found.";
+        assert_eq!(clean(text).as_deref(), Some("No host was found."));
+        assert_eq!(clean(" \n"), None);
+    }
+
+    #[test]
+    fn a_message_does_not_repeat_a_login_from_the_environment_either() {
+        const KEY: &str = "key-of-this-test";
+        let variables = CLOUDS.iter().filter_map(api_key_variable);
+        if variables
+            .clone()
+            .all(|name| std::env::var(name).as_deref() == Ok(KEY))
+        {
+            for kind in CLOUDS {
+                let provider = provider_at(&kind, None, None);
+                let text = clean_message(KEY, &sample_bootstrap(), &provider).unwrap();
+                // AWS has keys of another kind
+                let expected = match kind {
+                    ProviderKind::AwsEc2 => KEY,
+                    _ => LEFT_OUT,
+                };
+                assert_eq!(text, expected, "{kind:?}");
+            }
+            return;
+        }
+        // Other tests read the environment as well, so this one runs again in a process of its own
+        let name = "tests::a_message_does_not_repeat_a_login_from_the_environment_either";
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .envs(variables.map(|name| (name, KEY)))
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&run.stdout);
+        assert!(report.contains("1 passed"), "{report}");
     }
 
     #[tokio::test]

@@ -208,7 +208,7 @@ fn repeats(text: &str, secret: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         aws_ec2::render_cloud_init_script,
@@ -221,7 +221,7 @@ mod tests {
     use std::time::Duration;
     use tokio::time::timeout;
 
-    const LEFT_OUT: &str = "the message is left out because it repeats a secret";
+    pub(crate) const LEFT_OUT: &str = "the message is left out because it repeats a secret";
 
     /// How a provider words a refusal with this explanation.
     fn refusal(kind: &ProviderKind, text: &str) -> String {

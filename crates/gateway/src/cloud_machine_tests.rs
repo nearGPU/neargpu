@@ -9,7 +9,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{Form, Path, Request},
     http::StatusCode,
     middleware::{Next, from_fn},
@@ -30,7 +30,10 @@ use std::{
     future::pending,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, Once, atomic::Ordering},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -61,6 +64,10 @@ pub(crate) struct Outside {
     provider_is_slow: bool,
     /// The orders that a provider doesn't accept, such as `cloud: gpu`, and the status of its answer
     refusals: BTreeMap<&'static str, u16>,
+    /// What the provider says about every machine, instead of that it runs
+    about_machines: Option<Answer>,
+    /// How often the provider was asked about a machine since a test has last changed its answer
+    questions: usize,
     /// Each time that the provider was asked to delete a machine: which one, and whether the Control
     /// Plane still had its lease
     deletions: Vec<(String, bool)>,
@@ -157,20 +164,53 @@ fn introduction(machine: &WorkerBootstrapPayload) -> NodeRegistrationRequest {
     }
 }
 
+/// What RunPod says about a pod in this state after so many restarts.
+fn pod(state: &str, restarts: u32, exit_code: Option<i32>) -> Json<Value> {
+    Json(json!({
+        "id": "pod",
+        "status": state,
+        "restarts": {
+            "policy": "ON_FAILURE",
+            "max": 3,
+            "terminateOnExit": true,
+            "count": restarts,
+            "lastExitCode": exit_code,
+        },
+    }))
+}
+
+/// What EC2 says about an instance in this state.
+fn instance(state: &str, reason: &str) -> String {
+    format!(
+        "<DescribeInstancesResponse><reservationSet><item><instancesSet><item>\
+         <instanceState><name>{state}</name></instanceState>\
+         <stateReason><message>{reason}</message></stateReason>\
+         </item></instancesSet></item></reservationSet></DescribeInstancesResponse>"
+    )
+}
+
 /// A call to delete a machine that still had its lease.
 fn recorded(instance_id: &str) -> (String, bool) {
     (instance_id.to_string(), true)
 }
 
-/// An order that `cloud` has refused, as the fleet shows it.
-fn refused(instance_type: &str, status: &str) -> Value {
+/// What has not worked with an instance type at `cloud`, as the fleet shows it.
+fn attempt(instance_type: &str, reason: &str) -> Value {
     json!({
         "modelId": "model-1",
         "providerId": "cloud",
         "providerKind": "runpod",
         "instanceType": instance_type,
-        "reason": format!("{status}: no capacity for account-1"),
+        "reason": reason,
     })
+}
+
+/// An order that `cloud` has refused, as the fleet shows it.
+fn refused(instance_type: &str, status: &str) -> Value {
+    attempt(
+        instance_type,
+        &format!("{status}: no capacity for account-1"),
+    )
 }
 
 /// The failed attempts that the fleet shows, without their age.
@@ -231,6 +271,8 @@ impl Log {
 /// The Gateway's own times, but with short pauses.
 fn quick() -> MachineTiming {
     MachineTiming {
+        first_question: Duration::from_millis(10),
+        question_pause: Duration::from_millis(50),
         lease_pause: Duration::from_millis(50),
         deletion_pause: Duration::from_millis(50),
         second_look: Duration::from_millis(50),
@@ -260,6 +302,7 @@ impl Cloud {
         if let Some(kind) = fallback {
             let api = match kind {
                 ProviderKind::AwsEc2 => ec2("other", &outside),
+                ProviderKind::Openstack => openstack("other", &outside),
                 _ => runpod("other", &outside),
             };
             topology.fallback_providers = vec![provider_at(serve(api).await, "other", kind)];
@@ -322,6 +365,23 @@ impl Cloud {
     ) {
         let answer = Arc::new(move || answer().into_response());
         self.set(|outside| outside.instead = Some((path, answer)));
+    }
+
+    /// From now on, the provider says this about every machine.
+    fn say<R: IntoResponse>(&self, answer: impl Fn() -> R + Send + Sync + 'static) {
+        let answer = Arc::new(move || answer().into_response());
+        self.set(|outside| {
+            outside.about_machines = Some(answer);
+            outside.questions = 0;
+        });
+    }
+
+    /// Waits until the provider has said so many times what it is to say now.
+    async fn said(&self, count: usize) {
+        self.find(&format!("{count} questions about machines"), |outside| {
+            (outside.questions >= count).then_some(())
+        })
+        .await;
     }
 
     /// Looks at the provider and the Control Plane until there is something to find.
@@ -570,32 +630,96 @@ async fn take_order(
     }
 }
 
-/// Plays EC2 as far as a start needs it.
+/// What the provider says about a machine. Without other words from the test, it runs.
+fn describe_machine(outside: &Mutex<Outside>, running: impl IntoResponse) -> Response {
+    let answer = {
+        let mut outside = outside.lock().unwrap();
+        outside.questions += 1;
+        outside.about_machines.clone()
+    };
+    answer.map_or_else(|| running.into_response(), |answer| answer())
+}
+
+/// Notes that a machine is to be deleted, and returns the status of the answer.
+async fn delete_machine(outside: &Mutex<Outside>, id: &str) -> StatusCode {
+    let answer = {
+        let mut outside = outside.lock().unwrap();
+        let mut leases = outside.leases.values();
+        let recorded = leases.any(|lease| lease["providerInstanceId"] == *id);
+        outside.deletions.push((id.to_string(), recorded));
+        let silent = outside.silent_about.as_deref() == Some(id);
+        let answer = outside.deletion_answer.unwrap_or(StatusCode::NO_CONTENT);
+        (!silent).then_some(answer)
+    };
+    match answer {
+        Some(status) => status,
+        None => pending().await,
+    }
+}
+
+/// Plays EC2.
 fn ec2(name: &'static str, outside: &Arc<Mutex<Outside>>) -> Router {
     let outside = Arc::clone(outside);
-    let create = async move |Form(call): Form<HashMap<String, String>>| {
-        let script = BASE64.decode(&call["UserData"]).unwrap();
-        let bootstrap = decode_bootstrap_from_user_data_bytes(&script).unwrap();
-        match take_order(&outside, name, &call["InstanceType"], bootstrap).await {
-            Ok(id) => {
-                let instance = format!("<item><instanceId>{id}</instanceId></item>");
-                let answer = format!("<instancesSet>{instance}</instancesSet>");
-                let answer = format!("<RunInstancesResponse>{answer}</RunInstancesResponse>");
-                (StatusCode::OK, answer)
-            }
-            Err(status) => {
-                let error = "<Code>InvalidParameterValue</Code><Message>no such type</Message>";
-                let answer = format!("<Errors><Error>{error}</Error></Errors>");
-                (status, format!("<Response>{answer}</Response>"))
+    let calls = async move |Form(call): Form<HashMap<String, String>>| match call["Action"].as_str()
+    {
+        "RunInstances" => {
+            let script = BASE64.decode(&call["UserData"]).unwrap();
+            let bootstrap = decode_bootstrap_from_user_data_bytes(&script).unwrap();
+            match take_order(&outside, name, &call["InstanceType"], bootstrap).await {
+                Ok(id) => format!(
+                    "<RunInstancesResponse><instancesSet><item><instanceId>{id}</instanceId>\
+                         </item></instancesSet></RunInstancesResponse>"
+                )
+                .into_response(),
+                Err(status) => {
+                    let error = "<Response><Errors><Error><Code>InvalidParameterValue</Code>\
+                                     <Message>no such type</Message></Error></Errors></Response>";
+                    (status, error).into_response()
+                }
             }
         }
+        "DescribeInstances" => describe_machine(&outside, instance("running", "")),
+        "TerminateInstances" => {
+            delete_machine(&outside, &call["InstanceId.1"]).await;
+            "<TerminateInstancesResponse/>".into_response()
+        }
+        other => panic!("{other}"),
     };
-    Router::new().route("/", post(create))
+    Router::new().route("/", post(calls))
+}
+
+/// Plays OpenStack.
+fn openstack(name: &'static str, outside: &Arc<Mutex<Outside>>) -> Router {
+    let (created, asked, deleted) = (
+        Arc::clone(outside),
+        Arc::clone(outside),
+        Arc::clone(outside),
+    );
+    let create = async move |Json(order): Json<Value>| {
+        let server = &order["server"];
+        let bootstrap = BASE64.decode(server["user_data"].as_str().unwrap());
+        let bootstrap = serde_json::from_slice(&bootstrap.unwrap()).unwrap();
+        let flavor = server["flavorRef"].as_str().unwrap();
+        match take_order(&created, name, flavor, bootstrap).await {
+            Ok(id) => Json(json!({ "server": { "id": id } })).into_response(),
+            Err(status) => status.into_response(),
+        }
+    };
+    let describe =
+        async move || describe_machine(&asked, Json(json!({ "server": { "status": "ACTIVE" } })));
+    let delete = async move |Path(id): Path<String>| delete_machine(&deleted, &id).await;
+    Router::new()
+        .route("/servers", post(create))
+        .route("/servers/{id}", get(describe).delete(delete))
 }
 
 /// Plays RunPod.
 fn runpod(name: &'static str, outside: &Arc<Mutex<Outside>>) -> Router {
-    let (created, deleted) = (Arc::clone(outside), Arc::clone(outside));
+    let (created, asked, deleted) = (
+        Arc::clone(outside),
+        Arc::clone(outside),
+        Arc::clone(outside),
+    );
     Router::new()
         .route(
             "/pods",
@@ -616,21 +740,8 @@ fn runpod(name: &'static str, outside: &Arc<Mutex<Outside>>) -> Router {
         )
         .route(
             "/pods/{id}",
-            delete(async move |Path(id): Path<String>| {
-                let answer = {
-                    let mut outside = deleted.lock().unwrap();
-                    let mut leases = outside.leases.values();
-                    let recorded = leases.any(|lease| lease["providerInstanceId"] == *id);
-                    outside.deletions.push((id.clone(), recorded));
-                    let silent = outside.silent_about.as_ref() == Some(&id);
-                    let answer = outside.deletion_answer.unwrap_or(StatusCode::NO_CONTENT);
-                    (!silent).then_some(answer)
-                };
-                match answer {
-                    Some(status) => status,
-                    None => pending().await,
-                }
-            }),
+            get(async move || describe_machine(&asked, pod("RUNNING", 0, None)))
+                .delete(async move |Path(id): Path<String>| delete_machine(&deleted, &id).await),
         )
 }
 
@@ -855,7 +966,12 @@ async fn a_machine_whose_worker_never_joins_is_deleted_until_the_provider_confir
     let machine = cloud.machine(1).await;
     let (status, body) = finished(reply).await;
     assert_eq!(status, 503, "{body}");
-    assert!(body.contains("pod-1"), "{body}");
+    let too_late = "the worker has not joined within 0 seconds";
+    assert!(
+        body.contains(&format!("'cloud' (runpod), 'gpu': {too_late}.")),
+        "{body}"
+    );
+    assert_eq!(cloud.failed(1).await, [attempt("gpu", too_late)]);
     assert_eq!(cloud.deletions(2).await[1], recorded("pod-1"));
 
     // Too late
@@ -865,6 +981,294 @@ async fn a_machine_whose_worker_never_joins_is_deleted_until_the_provider_confir
 
     cloud.set(|outside| outside.deletion_answer = None);
     cloud.lease_gone(&machine).await;
+}
+
+#[tokio::test]
+async fn a_start_fails_as_soon_as_its_machine_has_ended() {
+    let log = Log::of_this_test();
+    let outside = Outside {
+        instance_types: vec!["gpu-a", "gpu-b"],
+        refusals: [("cloud: gpu-a", 400)].into(),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(2).await;
+    // RunPod has started the worker again three times, and then it deletes the pod
+    cloud.say(|| pod("RUNNING", 3, Some(1)));
+    cloud.said(3).await;
+    assert!(!reply.is_finished());
+    cloud.say(|| StatusCode::NOT_FOUND);
+    let (status, body) = finished(reply).await;
+    assert_eq!(status, 503, "{body}");
+    let ended = "the machine has ended before its worker had joined";
+    for attempt in [
+        "'gpu-a': 400 Bad Request; ",
+        &format!("'gpu-b': {ended}. The"),
+    ] {
+        assert!(body.contains(attempt), "{attempt} is not in {body}");
+    }
+
+    // The operator gets to know more, and finds it at once
+    let reason = format!("{ended}. The provider says: 3 restarts, last exit code 1");
+    let expected = [
+        refused("gpu-a", "400 Bad Request"),
+        attempt("gpu-b", &reason),
+    ];
+    assert_eq!(failed_attempts(&cloud.fleet().await), expected);
+    assert!(!body.contains("exit code"), "{body}");
+    assert!(log.text().contains(&reason), "{}", log.text());
+
+    // The provider is still asked to delete the machine, and its worker would be too late
+    assert_eq!(cloud.deletions(1).await, [recorded("pod-2")]);
+    let mut worker = cloud.join(&machine).await;
+    assert_eq!(worker.closed().await, Some(REFUSED));
+
+    // The next request starts another machine
+    cloud.say(|| pod("RUNNING", 0, None));
+    cloud.set(|outside| outside.refusals.clear());
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(3).await;
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    assert_eq!(failed_attempts(&cloud.fleet().await), [] as [Value; 0]);
+}
+
+#[tokio::test]
+async fn a_start_fails_as_soon_as_any_provider_says_that_the_machine_has_ended() {
+    let no_host = "No valid host was found.";
+    let no_disk = "Client.VolumeLimitExceeded: Volume limit exceeded";
+    for kind in [ProviderKind::Openstack, ProviderKind::AwsEc2] {
+        let outside = Outside {
+            refusals: [("cloud: gpu", 400)].into(),
+            fallback: Some(kind.clone()),
+            ..Outside::default()
+        };
+        let cloud = Cloud::start_with(outside, quick()).await;
+        let reply = cloud.gateway.ask(false);
+        let machine = cloud.machine(2).await;
+        let says = match kind {
+            ProviderKind::Openstack => {
+                let fault = json!({ "status": "ERROR", "fault": { "message": no_host } });
+                cloud.say(move || Json(json!({ "server": fault.clone() })));
+                no_host
+            }
+            _ => {
+                cloud.say(|| instance("terminated", no_disk));
+                no_disk
+            }
+        };
+        let (status, body) = finished(reply).await;
+        assert_eq!(status, 503, "{body}");
+        let ended = "the machine has ended before its worker had joined";
+        let named = format!("'other' ({}), 'gpu': {ended}. The", kind.as_str());
+        assert!(body.contains(&named), "{body}");
+        assert!(!body.contains(says), "{body}");
+        let reason = &cloud.failed(2).await[1]["reason"];
+        assert_eq!(*reason, format!("{ended}. The provider says: {says}"));
+        assert_eq!(cloud.deletions(1).await, [recorded("pod-2")]);
+        cloud.lease_gone(&machine).await;
+    }
+}
+
+#[tokio::test]
+async fn a_start_goes_on_whatever_else_the_provider_says() {
+    let outside = Outside {
+        // At first, it doesn't find the new machine
+        about_machines: Some(Arc::new(|| StatusCode::NOT_FOUND.into_response())),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    cloud.said(4).await;
+    cloud.say(|| StatusCode::INTERNAL_SERVER_ERROR);
+    cloud.said(3).await;
+    cloud.say(|| "<html>Who are you?</html>");
+    cloud.said(3).await;
+    cloud.say(|| pod("RESTING", 0, None));
+    cloud.said(3).await;
+    cloud.say(|| pod("PROVISIONING", 0, None));
+    cloud.said(3).await;
+    // The worker has failed, and RunPod starts it again
+    cloud.say(|| pod("EXITED", 1, Some(1)));
+    cloud.said(3).await;
+    // Every other answer is out of date
+    for odd in [StatusCode::NOT_FOUND, StatusCode::OK] {
+        let count = AtomicUsize::new(0);
+        cloud.say(move || match count.fetch_add(1, Ordering::SeqCst) % 2 {
+            0 => (odd, pod("TERMINATED", 1, Some(1))),
+            _ => (StatusCode::OK, pod("RUNNING", 1, Some(1))),
+        });
+        cloud.said(6).await;
+    }
+    cloud.say(|| pod("RUNNING", 1, Some(1)));
+    cloud.said(2).await;
+    assert!(!reply.is_finished());
+
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    // Nobody asks about a machine whose worker has joined
+    cloud.say(|| StatusCode::NOT_FOUND);
+    sleep(Duration::from_millis(300)).await;
+    cloud.set(|outside| {
+        assert_eq!(outside.questions, 0);
+        assert!(outside.deletions.is_empty());
+    });
+}
+
+/// Otherwise a pod whose worker fails at once could be gone before RunPod was ever asked about it, and
+/// "not found" would not count as its end.
+#[tokio::test]
+async fn a_provider_is_soon_asked_about_a_new_machine() {
+    let timing = MachineTiming {
+        question_pause: Duration::from_secs(3600),
+        ..quick()
+    };
+    let cloud = Cloud::start_with(Outside::default(), timing).await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    cloud.said(1).await;
+    let mut worker = cloud.join(&machine).await;
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+}
+
+#[tokio::test]
+async fn a_machine_that_the_provider_never_finds_has_ended_once_it_is_old_enough() {
+    let timing = MachineTiming {
+        settling: Duration::from_secs(1),
+        ..quick()
+    };
+    let outside = Outside {
+        about_machines: Some(Arc::new(|| StatusCode::NOT_FOUND.into_response())),
+        deletion_answer: Some(StatusCode::NOT_FOUND),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, timing).await;
+    let started = Instant::now();
+    let (status, body) = finished(cloud.gateway.ask(false)).await;
+    assert!(started.elapsed() >= timing.settling);
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("the machine has ended"), "{body}");
+    cloud.lease_gone(&cloud.machine(1).await).await;
+}
+
+#[tokio::test]
+async fn a_provider_that_says_nothing_holds_up_neither_the_worker_nor_the_time_limit() {
+    let endless = || {
+        Response::new(Body::from_stream(futures_util::stream::pending::<
+            io::Result<Bytes>,
+        >()))
+    };
+    let answers: [Answer; 2] = [
+        Arc::new(endless),
+        Arc::new(|| StatusCode::SERVICE_UNAVAILABLE.into_response()),
+    ];
+    for answer in answers {
+        let timing = MachineTiming {
+            join: Duration::from_secs(1),
+            ..quick()
+        };
+        let outside = Outside {
+            about_machines: Some(answer),
+            ..Outside::default()
+        };
+        let cloud = Cloud::start_with(outside, timing).await;
+        let reply = cloud.gateway.ask(false);
+        let machine = cloud.machine(1).await;
+        cloud.said(1).await;
+        let mut worker = cloud.join(&machine).await;
+        worker.answer_request().await;
+        assert_eq!(finished(reply).await.0, 200);
+
+        cloud.let_idle("model-1").await;
+        cloud.lease_gone(&machine).await;
+        cloud.set(|outside| outside.questions = 0);
+        let (status, body) = finished(cloud.gateway.ask(false)).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("not joined within 1 seconds"), "{body}");
+        cloud.lease_gone(&cloud.machine(2).await).await;
+        // After 10, 60, 160, 360 and 760 ms, and not every 50 ms
+        cloud.set(|outside| assert!(outside.questions <= 5, "{}", outside.questions));
+    }
+}
+
+#[tokio::test]
+async fn a_worker_that_joins_at_the_last_moment_keeps_its_machine() {
+    let cloud = Cloud::start().await;
+    let reply = cloud.gateway.ask(false);
+    let machine = cloud.machine(1).await;
+    cloud.lease(&machine, "").await;
+    // While the Gateway is busy, first the worker asks to be let in, and then the machine seems to end
+    let busy = cloud.gateway.coordinator.hold("model-1").await;
+    let mut worker = cloud.join(&machine).await;
+    sleep(Duration::from_millis(300)).await;
+    cloud.say(|| pod("TERMINATED", 0, None));
+    cloud.said(2).await;
+    sleep(Duration::from_millis(300)).await;
+    cloud.set(|outside| assert_eq!(outside.questions, 2));
+    drop(busy);
+
+    worker.answer_request().await;
+    assert_eq!(finished(reply).await.0, 200);
+    cloud.shown("ready").await;
+    cloud.set(|outside| assert!(outside.deletions.is_empty()));
+}
+
+#[tokio::test]
+async fn a_replica_that_ends_during_its_start_leaves_the_other_one_alone() {
+    let outside = Outside {
+        replicas: 2,
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let (_machine, mut worker) = cloud.warm_worker("model-1").await;
+    let record = cloud.warm("model-1").await;
+    for number in [2, 3] {
+        record.in_flight.store(4, Ordering::SeqCst);
+        cloud.warm("model-1").await;
+        let second = cloud.machine(number).await;
+        record.in_flight.store(0, Ordering::SeqCst);
+        cloud.all_shown(&["ready", "starting"]).await;
+        cloud.say(|| pod("ERROR", 0, None));
+        cloud.lease_gone(&second).await;
+        cloud.say(|| pod("RUNNING", 0, None));
+
+        let ended = "the machine has ended before its worker had joined";
+        assert_eq!(cloud.failed(1).await, [attempt("gpu", ended)]);
+        let reply = cloud.gateway.ask(false);
+        worker.answer_request().await;
+        assert_eq!(finished(reply).await.0, 200);
+        cloud.shown("ready").await;
+    }
+}
+
+#[tokio::test]
+async fn what_a_provider_says_about_a_machine_is_searched_for_secrets() {
+    let log = Log::of_this_test();
+    let outside = Outside {
+        refusals: [("cloud: gpu", 400)].into(),
+        fallback: Some(ProviderKind::Openstack),
+        ..Outside::default()
+    };
+    let cloud = Cloud::start_with(outside, quick()).await;
+    let reply = cloud.gateway.ask(false);
+    let token = cloud.machine(2).await.join_token;
+    let said = format!("No host takes {token}.");
+    let server = json!({ "status": "ERROR", "fault": { "message": said } });
+    cloud.say(move || Json(json!({ "server": server.clone() })));
+    let (_, body) = finished(reply).await;
+    let fleet = cloud.fleet().await.to_string();
+    for (place, text) in [("fleet", &fleet), ("log", &log.text())] {
+        let note = "The provider says: the message is left out because it repeats a secret";
+        assert!(text.contains(note), "{place}: {text}");
+    }
+    for text in [body, fleet, log.text()] {
+        assert!(!text.contains(&token), "{text}");
+    }
 }
 
 #[tokio::test]

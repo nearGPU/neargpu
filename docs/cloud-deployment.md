@@ -126,6 +126,8 @@ WORKER_JOIN_TIMEOUT_SEC=900
 COLD_START_TIMEOUT_SEC=900
 ```
 
+The Gateway doesn't wait that long for a machine that has ended. It asks the provider about a new machine every 10 seconds, and fails the waiting requests within half a minute after the machine's end. The next request then starts a new one. On RunPod and EC2, a machine ends soon after its worker has failed for good. On Akash, OpenStack and Prime Intellect, it runs on without its worker, so the limit decides there.
+
 ### Use an image of your own
 
 You need one if you have changed the worker, if you want another `llama.cpp`, or if your Gateway is older than 0.3.0. Build it for `linux/amd64` and push it to a container registry. It has to be public, because the Gateway can't pass a registry login to the providers:
@@ -521,17 +523,19 @@ Warm workers: 0 | Standby nodes: 0 | Cloud machines: 1
   [failed]  model=qwen3-coder-30b provider=runpod-prod instanceType="NVIDIA RTX A6000" 13s ago: 400 Bad Request: <what RunPod says about it>
 ```
 
-The reason begins with the status of the provider's answer or the error code of AWS, and ends with the provider's own words:
+The reason begins with the status of the provider's answer, with the error code of AWS, or with what has become of the machine. It ends with the provider's own words:
 
-| Reason                                                                          | What it means                                                       | What you can do                       |
-| :------------------------------------------------------------------------------ | :------------------------------------------------------------------ | :------------------------------------ |
-| `400` or another status up to `499`, or `InsufficientInstanceCapacity` from AWS | The GPU is sold out, or the provider doesn't know the name          | Name another GPU, or correct the name |
-| `401`, `403`, or `UnauthorizedOperation` from AWS                               | The provider doesn't accept your key, or the key lacks a permission | Check the key at the provider         |
-| `402`                                                                           | Your credit at the provider is used up                              | Add credit                            |
-| `429`                                                                           | The provider got too many calls                                     | Wait a moment                         |
-| `no answer within 30 seconds`, `no clear answer`, `500` or higher               | The provider has a problem, or the Gateway can't reach it           | Look at the provider's status page    |
+| Reason                                                                          | What it means                                                                                  | What you can do                                                                     |
+| :------------------------------------------------------------------------------ | :--------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- |
+| `400` or another status up to `499`, or `InsufficientInstanceCapacity` from AWS | The GPU is sold out, or the provider doesn't know the name                                     | Name another GPU, or correct the name                                               |
+| `401`, `403`, or `UnauthorizedOperation` from AWS                               | The provider doesn't accept your key, or the key lacks a permission                            | Check the key at the provider                                                       |
+| `402`                                                                           | Your credit at the provider is used up                                                         | Add credit                                                                          |
+| `429`                                                                           | The provider got too many calls                                                                | Wait a moment                                                                       |
+| `no answer within 30 seconds`, `no clear answer`, `500` or higher               | The provider has a problem, or the Gateway can't reach it                                      | Look at the provider's status page                                                  |
+| `the machine has ended before its worker had joined`                            | The worker couldn't load the model or reach the Gateway, or the provider has ended the machine | Look at the provider's words, and at the machine's log if the provider still has it |
+| `the worker has not joined within 180 seconds`                                  | The machine was too slow, or its worker has failed                                             | Raise `WORKER_JOIN_TIMEOUT_SEC`, or look at the machine's log at the provider       |
 
-The reply to the client names the same providers and types with the status or the error code. It leaves out the provider's own words, because they can be about your account. If a provider repeats a secret of the order, such as a storage key, `ngpu fleet` and the Gateway's log only say that the message was left out.
+The reply to the client names the same providers and types with the first part of the reason. It leaves out the provider's own words, because they can be about your account. If a provider repeats a secret of the order, such as a storage key, `ngpu fleet` and the Gateway's log only say that the message was left out.
 
 The next start of the model replaces the list, and a restart of the Gateway clears it. The Gateway's log keeps the reasons.
 

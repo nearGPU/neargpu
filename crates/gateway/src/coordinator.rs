@@ -5,7 +5,7 @@ mod machines;
 
 use crate::{control_plane::ControlPlane, tunnel::TunnelRegistry};
 use anyhow::{Result, anyhow};
-use attempts::FailedAttempt;
+use attempts::{FailedAttempt, for_clients};
 use dashmap::DashMap;
 use lookup::shown;
 pub use machines::MachineTiming;
@@ -454,6 +454,13 @@ impl ScaleToZeroCoordinator {
         names
     }
 
+    /// Lets nobody else get at a model that the gateway knows, until this is dropped.
+    #[cfg(test)]
+    pub async fn hold(&self, model_id: &str) -> impl Sized + use<> {
+        let slot = Arc::clone(self.slots.get(model_id).unwrap().value());
+        slot.lock_owned().await
+    }
+
     #[cfg(test)]
     pub async fn has_warm_worker(&self, model_id: &str) -> bool {
         self.has_warm_worker_for_target(model_id, None).await
@@ -733,23 +740,28 @@ impl ScaleToZeroCoordinator {
         }
 
         let mut failed = Vec::new();
-        let result = self
+        let machine = self
             .go_through_providers(topo, target_provider, scale_out, &mut failed)
             .await;
-        // Before the waiting requests hear of an error, because it refers the operator to this list
-        self.slot_for(model_id).lock().await.failed_attempts = failed;
-        result
+        // Before the waiting requests hear of an error, because it refers the operator to this list. And
+        // before the machine can fail too, because then it goes on the same list.
+        self.slot_for(model_id).lock().await.failed_attempts = failed.clone();
+        if let Some(machine) = machine? {
+            tokio::spawn(Arc::clone(self).expect_worker(machine, failed));
+        }
+        Ok(())
     }
 
     /// Asks one provider after the other for a worker, until one has started it or nobody needs it any
-    /// more. Adds to `failed` what has not worked.
+    /// more. Adds to `failed` what has not worked. Returns the machine if the worker starts on a rented
+    /// one, because that worker still has to join.
     async fn go_through_providers(
         self: &Arc<Self>,
         topo: ResolvedDeploymentTopology,
         target_provider: Option<&str>,
         scale_out: bool,
         failed: &mut Vec<FailedAttempt>,
-    ) -> Result<()> {
+    ) -> Result<Option<Arc<CloudMachine>>> {
         let target_key = target_provider.map(str::to_string);
         let max_replicas = topo.deployment.max_replicas.max(1) as usize;
         let max_concurrent = topo.deployment.max_concurrent_per_worker.max(1) as usize;
@@ -900,7 +912,7 @@ impl ScaleToZeroCoordinator {
                             last_active_ms: AtomicU64::new(now_epoch_ms()),
                         }));
                         guard.end_provisioning(&target_key, None);
-                        return Ok(());
+                        return Ok(None);
                     }
                     Ok(None) => {
                         let err = format!(
@@ -952,7 +964,7 @@ impl ScaleToZeroCoordinator {
                     let most = if scale_out { max_replicas } else { 1 };
                     if workers + starting > most {
                         guard.end_provisioning(&target_key, None);
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
 
@@ -989,7 +1001,7 @@ impl ScaleToZeroCoordinator {
                             "spawned cloud GPU replica; awaiting worker registration"
                         );
                         self.machine_exists(&machine, handle.instance_id);
-                        return Ok(());
+                        return Ok(Some(machine));
                     }
                     Err(err) => err,
                 };
@@ -1009,12 +1021,7 @@ impl ScaleToZeroCoordinator {
             }
         }
 
-        // Clients get to see this, so it leaves out what a provider says about the account
-        let attempts: Vec<String> = failed.iter().map(FailedAttempt::to_string).collect();
-        Err(anyhow!(
-            "all candidate providers failed: {}. The operator can find out more with `ngpu fleet`.",
-            attempts.join("; ")
-        ))
+        Err(anyhow!(for_clients(failed)))
     }
 
     async fn run_idle_reaper_loop(self: Arc<Self>) {

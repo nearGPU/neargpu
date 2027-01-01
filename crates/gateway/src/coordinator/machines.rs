@@ -3,7 +3,9 @@
 //! A lease is all that a restarted gateway knows of a machine. So there is one from the moment the
 //! provider has returned the machine's ID until it has deleted the machine.
 
-use super::{ModelSlot, ScaleToZeroCoordinator, WarmWorker, env_timeout_ms};
+use super::{
+    FailedAttempt, ModelSlot, ScaleToZeroCoordinator, WarmWorker, env_timeout_ms, for_clients,
+};
 use crate::tunnel::{NOT_YET, REFUSED, TunnelSession};
 use anyhow::{Context, Result, ensure};
 use axum::extract::ws::CloseCode;
@@ -12,20 +14,25 @@ use neargpu_protocol::{
     WorkerBootstrapPayload,
 };
 use neargpu_provisioner::{
-    InstanceHandle, SpawnWorkerRequest, Termination, build_provider_from_record, successful,
+    ComputeProvider, InstanceHandle, InstanceState, InstanceStatus, SpawnWorkerRequest,
+    Termination, build_provider_from_record, clean_message, successful,
 };
 use reqwest::Method;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 use tokio::{
+    select,
     sync::watch,
-    time::{Instant, sleep, timeout},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 use tracing::{info, warn};
 
 /// The longest pause before the Control Plane gets a lease again that it did not take.
 pub(super) const LONGEST_LEASE_PAUSE: Duration = Duration::from_secs(60);
+
+/// The longest pause before a provider is asked again about a machine that is starting.
+const LONGEST_QUESTION_PAUSE: Duration = Duration::from_secs(60);
 
 /// The longest pause before a provider is asked again to delete a machine.
 const LONGEST_DELETION_PAUSE: Duration = Duration::from_secs(5 * 60);
@@ -35,6 +42,10 @@ const LONGEST_DELETION_PAUSE: Duration = Duration::from_secs(5 * 60);
 pub struct MachineTiming {
     /// For the worker of a new machine to join
     pub join: Duration,
+    /// Before a provider is asked for the first time how a new machine is doing
+    pub first_question: Duration,
+    /// Before it is asked again. Doubles with each failure.
+    pub question_pause: Duration,
     /// For a worker that has lost its connection to come back. Zero if its machine is to go at once.
     pub reconnect: Duration,
     /// For a sign of life from a connected worker, before its connection counts as broken
@@ -53,6 +64,8 @@ impl MachineTiming {
     pub fn from_env() -> Self {
         Self {
             join: Duration::from_millis(env_timeout_ms("WORKER_JOIN_TIMEOUT_SEC", 180)),
+            first_question: Duration::from_secs(2),
+            question_pause: Duration::from_secs(10),
             reconnect: reconnect_window(std::env::var("WORKER_RECONNECT_TIMEOUT_SEC").ok()),
             silence: Duration::from_secs(60),
             lease_pause: Duration::from_secs(1),
@@ -122,10 +135,61 @@ struct Progress {
     /// Where the worker answers requests. Empty until it has joined, and once nobody needs it any more.
     /// So a restarted gateway can tell from the lease whether to wait for a worker.
     address: String,
+    /// What the provider has last said about the machine during its start
+    provider_says: Option<String>,
     /// When the worker has last lost its connection
     last_lost: Option<Instant>,
     /// Why the last attempt to delete the machine has failed
     deletion_error: Option<String>,
+}
+
+/// What a provider has answered so far about a machine that is starting.
+#[derive(Default)]
+struct Answers {
+    /// Whether it has ever known the machine
+    known: bool,
+    /// How many answers in a row say that the machine is not there any more
+    ended: u32,
+}
+
+impl Answers {
+    /// Adds an answer, and returns whether the machine counts as ended. That takes two answers in a row,
+    /// because a provider can answer from data that lags behind. `settled` means that the machine is so
+    /// old that its provider has to know it.
+    fn add(&mut self, state: InstanceState, settled: bool) -> bool {
+        match state {
+            InstanceState::Pending | InstanceState::Running => {
+                self.known = true;
+                self.ended = 0;
+            }
+            InstanceState::Terminated => {
+                self.known = true;
+                self.ended += 1;
+            }
+            InstanceState::NotFound if self.known || settled => self.ended += 1,
+            // Perhaps the provider has only not found the machine yet
+            InstanceState::NotFound | InstanceState::Unknown => {}
+        }
+        self.ended >= 2
+    }
+}
+
+/// Why a machine was given up before its worker had joined.
+///
+/// `{}` is for clients. `{:#}` is for the operator: it adds what the provider says about the machine.
+struct NoWorker {
+    reason: String,
+    provider_says: Option<String>,
+}
+
+impl fmt::Display for NoWorker {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.reason)?;
+        match &self.provider_says {
+            Some(message) if f.alternate() => write!(f, ". The provider says: {message}"),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A rented machine, as the fleet shows it.
@@ -199,6 +263,7 @@ impl CloudMachine {
                 state: MachineState::Starting,
                 instance: None,
                 address: String::new(),
+                provider_says: None,
                 last_lost: None,
                 deletion_error: None,
             }),
@@ -229,6 +294,7 @@ impl CloudMachine {
                 state,
                 instance: Some(Instance::known_from_now_on(lease.provider_instance_id)),
                 address: lease.inference_base_url,
+                provider_says: None,
                 last_lost: None,
                 deletion_error: None,
             }),
@@ -253,6 +319,32 @@ impl CloudMachine {
             .instance
             .as_ref()
             .map(|instance| instance.id.clone())
+    }
+
+    /// Makes one short line of a text from outside about this machine, without any secret of its order.
+    fn clean(&self, text: &str) -> Option<String> {
+        clean_message(text, self.bootstrap.as_ref()?, &self.provider)
+    }
+
+    /// The client of the provider, and what the provider calls the machine.
+    async fn at_provider(
+        &self,
+        instance: &Instance,
+    ) -> Result<(Box<dyn ComputeProvider>, InstanceHandle)> {
+        let provider = build_provider_from_record(&self.provider)
+            .await
+            .context("failed building the provider's client")?;
+        let handle = InstanceHandle {
+            provider_kind: self.provider.kind.clone(),
+            instance_id: instance.id.clone(),
+        };
+        Ok((provider, handle))
+    }
+
+    /// Asks the provider how the machine is doing.
+    async fn ask_provider(&self, instance: &Instance) -> Result<InstanceStatus> {
+        let (provider, handle) = self.at_provider(instance).await?;
+        provider.status(&handle).await
     }
 
     fn snapshot(&self) -> FleetMachineSnapshot {
@@ -397,13 +489,12 @@ impl ScaleToZeroCoordinator {
         Some(machine.worker_id.clone())
     }
 
-    /// Looks after a machine from the moment its provider has returned its ID.
+    /// Records a machine from the moment its provider has returned its ID.
     pub(super) fn machine_exists(self: &Arc<Self>, machine: &Arc<CloudMachine>, id: String) {
         machine
             .progress
             .send_modify(|progress| progress.instance = Some(Instance::known_from_now_on(id)));
         tokio::spawn(Arc::clone(self).keep_lease(Arc::clone(machine), None));
-        tokio::spawn(Arc::clone(self).expect_worker(Arc::clone(machine)));
     }
 
     /// Goes on with a machine from an earlier run of the gateway.
@@ -498,28 +589,93 @@ impl ScaleToZeroCoordinator {
         Ok(())
     }
 
-    /// Gives a machine up if its worker has not joined in time.
-    async fn expect_worker(self: Arc<Self>, machine: Arc<CloudMachine>) {
+    /// Waits for the worker of a new machine. Gives the machine up if it ends before the worker has
+    /// joined, or if that takes too long. `failed` is what has not worked before at the same start.
+    pub(super) async fn expect_worker(
+        self: Arc<Self>,
+        machine: Arc<CloudMachine>,
+        mut failed: Vec<FailedAttempt>,
+    ) {
         let mut changes = machine.progress.subscribe();
         let joined = changes.wait_for(|progress| progress.state != MachineState::Starting);
-        if timeout(self.timing.join, joined).await.is_ok() {
-            return;
-        }
+        let reason = select! {
+            _ = joined => return,
+            () = self.until_it_ends(&machine) => {
+                "the machine has ended before its worker had joined".to_string()
+            }
+            () = sleep(self.timing.join) => {
+                let seconds = self.timing.join.as_secs();
+                format!("the worker has not joined within {seconds} seconds")
+            }
+        };
         let slot = self.slot_for(&machine.model_id);
         let mut guard = slot.lock().await;
+        // The worker may have joined in the meantime
         if machine.state() != MachineState::Starting {
             return;
         }
-        let instance_id = machine.instance_id().unwrap_or_default();
-        let problem = format!("spawned worker '{instance_id}' timed out before registering");
-        guard.end_provisioning(&machine.explicit_target, Some(problem));
+        let provider_says = machine.progress.borrow().provider_says.clone();
+        let err = NoWorker {
+            reason,
+            provider_says,
+        };
         warn!(
             model_id = %machine.model_id,
+            provider_id = %machine.provider.id,
+            instance_type = %machine.instance_type.as_deref().unwrap_or_default(),
+            instance_id = %machine.instance_id().unwrap_or_default(),
             worker_id = %machine.worker_id,
-            instance_id = %instance_id,
-            "spawned cloud worker timed out before registering; deleting its machine"
+            error = %format!("{err:#}"),
+            "no worker has joined from a rented machine; deleting it"
         );
+        let attempt = FailedAttempt::new(&machine.provider, machine.instance_type.as_deref(), err);
+        guard.failed_attempts.push(attempt.clone());
+        failed.push(attempt);
+        guard.end_provisioning(&machine.explicit_target, Some(for_clients(&failed)));
         self.give_up(&mut guard, &machine);
+    }
+
+    /// Asks the provider how a new machine is doing, until it has ended.
+    async fn until_it_ends(&self, machine: &CloudMachine) {
+        let mut answers = Answers::default();
+        let mut failures = 0;
+        let mut asked = Instant::now();
+        // The first question comes early. If a worker fails at once, RunPod deletes the pod within
+        // seconds, and "not found" counts only for a machine that the provider has known.
+        let mut pause = self.timing.first_question;
+        loop {
+            sleep_until(asked + pause).await;
+            asked = Instant::now();
+            pause = self.timing.question_pause;
+            let Some(instance) = machine.progress.borrow().instance.clone() else {
+                continue;
+            };
+            match machine.ask_provider(&instance).await {
+                Ok(status) => {
+                    failures = 0;
+                    if let Some(message) = status.message.and_then(|text| machine.clean(&text)) {
+                        machine
+                            .progress
+                            .send_modify(|progress| progress.provider_says = Some(message));
+                    }
+                    let settled = instance.known_since.elapsed() >= self.timing.settling;
+                    if answers.add(status.state, settled) {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    failures += 1;
+                    pause = pause_after(failures, pause, LONGEST_QUESTION_PAUSE);
+                    warn!(
+                        worker_id = %machine.worker_id,
+                        instance_id = %instance.id,
+                        provider_id = %machine.provider.id,
+                        error = %machine.clean(&format!("{err:#}")).unwrap_or_default(),
+                        "the provider has not said how a new machine is doing"
+                    );
+                }
+            }
+        }
     }
 
     /// Goes on without a connection of a worker. If the worker may come back, its machine stays for a
@@ -641,13 +797,7 @@ impl ScaleToZeroCoordinator {
         machine: &CloudMachine,
         instance: &Instance,
     ) -> Result<()> {
-        let provider = build_provider_from_record(&machine.provider)
-            .await
-            .context("failed building the provider's client")?;
-        let handle = InstanceHandle {
-            provider_kind: machine.provider.kind.clone(),
-            instance_id: instance.id.clone(),
-        };
+        let (provider, handle) = machine.at_provider(instance).await?;
         let answer = provider.terminate(&handle).await?;
         ensure!(
             answer == Termination::Accepted
@@ -669,6 +819,45 @@ mod tests {
         assert_eq!(window(Some("a while")), Duration::from_secs(60));
         assert_eq!(window(Some("15")), Duration::from_secs(15));
         assert_eq!(window(Some("0")), Duration::ZERO);
+    }
+
+    #[test]
+    fn two_answers_in_a_row_say_that_a_machine_has_ended() {
+        use InstanceState::*;
+        // After which answer a machine has ended, if at all
+        let end = |settled: bool, answers: &[InstanceState]| {
+            let mut so_far = Answers::default();
+            let ended = |state: &InstanceState| so_far.add(*state, settled);
+            answers.iter().position(ended).map(|index| index + 1)
+        };
+        for (answers, new, settled) in [
+            (&[Terminated, Terminated, Terminated][..], Some(2), Some(2)),
+            (&[Running, NotFound, NotFound], Some(3), Some(3)),
+            (&[Terminated, NotFound], Some(2), Some(2)),
+            (&[NotFound, Terminated, NotFound], Some(3), Some(2)),
+            // The provider may not have found a new machine yet
+            (&[NotFound, NotFound, NotFound, Pending], None, Some(2)),
+            (&[NotFound, Running, NotFound, Running], None, None),
+            (&[Terminated, Running, Terminated, Pending], None, None),
+            // An answer that says nothing doesn't count
+            (&[Terminated, Unknown, Terminated], Some(3), Some(3)),
+            (&[Unknown, Unknown, NotFound, NotFound], None, Some(4)),
+        ] {
+            assert_eq!(end(false, answers), new, "new: {answers:?}");
+            assert_eq!(end(true, answers), settled, "settled: {answers:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_machine_is_asked_about_every_ten_seconds_or_less_often_after_failures() {
+        let timing = MachineTiming::from_env();
+        assert_eq!(timing.first_question, Duration::from_secs(2));
+        assert_eq!(timing.question_pause, Duration::from_secs(10));
+        let pause = |failures| {
+            pause_after(failures, timing.question_pause, LONGEST_QUESTION_PAUSE).as_secs()
+        };
+        let pauses: Vec<u64> = (1..=6).map(pause).collect();
+        assert_eq!(pauses, [10, 20, 40, 60, 60, 60]);
     }
 
     #[test]

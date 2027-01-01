@@ -2,6 +2,7 @@ use crate::{
     CALL_LIMIT, CREATE_ATTEMPTS, ComputeProvider, InstanceHandle, InstanceState, InstanceStatus,
     SpawnError, SpawnFailure, SpawnWorkerRequest, Termination,
     aws_client::{AwsEndpointOptions, build_ec2_client_with_credentials},
+    aws_keys,
     redirects::describe_redirect,
     spawn_error::{describe, without_secrets},
 };
@@ -128,17 +129,10 @@ impl AwsEc2Provider {
         let client = build_ec2_client_with_credentials(&opts, runtime_creds).await?;
         let ami_id = std::env::var("AWS_GPU_WORKER_AMI")
             .unwrap_or_else(|_| "ami-0123456789abcdef0".to_string());
-        let keys = runtime_creds.into_iter().flat_map(|creds| {
-            [
-                creds.aws_access_key_id.clone(),
-                creds.aws_secret_access_key.clone(),
-                creds.aws_session_token.clone(),
-            ]
-        });
         Ok(Self {
             client,
             ami_id,
-            keys: keys.flatten().collect(),
+            keys: aws_keys(runtime_creds),
         })
     }
 }

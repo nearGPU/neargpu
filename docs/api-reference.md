@@ -414,7 +414,7 @@ OpenAI Chat Completions endpoint supporting both JSON (`"stream": false`) and Se
 
 **Errors in a stream:** A streamed request can fail after its `200 OK`, because the engine does not start, refuses the request, or stops in the middle of the reply. The stream then ends with `data: {"error": {"message": "...", "type": "neargpu_gateway_error"}}` and without `data: [DONE]`.
 
-**When no provider starts a worker:** The error message names each provider and instance type that the Gateway has tried, with the status of the answer, such as `400 Bad Request`, or with EC2's error code. Without streaming, the reply has the status `503`. The provider's own message can be about your account, so the client doesn't get it: it is in `ngpu fleet` and in the Gateway's log.
+**When no worker starts:** The error message names each provider and instance type that the Gateway has tried, with the status of the answer, such as `400 Bad Request`, or with EC2's error code. If a machine was started in vain, the message says that it has ended before its worker had joined, or that the worker has not joined in time. Without streaming, the reply has the status `503`. The provider's own message can be about your account, so the client doesn't get it: it is in `ngpu fleet` and in the Gateway's log.
 
 ```bash
 curl -N http://127.0.0.1:8080/v1/chat/completions \
@@ -470,7 +470,7 @@ The `failedAttempts` of `GET /internal/fleet` are what has not worked at the las
 - `modelId`, `providerId` and `providerKind`.
 - `instanceType`: what the Gateway has ordered. It is missing if there was no order, for example because no standby Mac was free.
 - `agoMs`: how many milliseconds ago the attempt has failed.
-- `reason`: the status of the provider's answer or EC2's error code with the provider's own message, or what else has gone wrong.
+- `reason`: the status of the provider's answer or EC2's error code with the provider's own message, or what else has gone wrong. For a machine whose worker has not joined, it says whether the machine has ended or the time was over, and what the provider has last said about the machine.
 
 The next start of the model replaces them. The Gateway keeps them in memory, so a restart clears them.
 
@@ -561,7 +561,7 @@ The defaults of the secrets are in the source code, so they only apply to a stan
 | `ENGINE_STOP_TIMEOUT_SEC`                                                                | `20`                                            | Maximum seconds the Gateway waits for `EngineStopped` after sending `StopEngine`.                                                                            |
 | `UPSTREAM_HEADER_TIMEOUT_SEC`                                                            | `600`                                           | Maximum seconds the Gateway waits for initial HTTP response headers from a warm worker.                                                                      |
 | `UPSTREAM_STREAM_IDLE_TIMEOUT_SEC`                                                       | `300`                                           | Maximum seconds of silence between streamed response chunks before ending a stalled stream.                                                                  |
-| `WORKER_JOIN_TIMEOUT_SEC`                                                                | `180`                                           | Maximum seconds a newly spawned cloud GPU instance has to register before orphan termination.                                                                |
+| `WORKER_JOIN_TIMEOUT_SEC`                                                                | `180`                                           | Maximum seconds that the worker of a new cloud machine has to join. Then the Gateway deletes the machine, or earlier if the provider says that it has ended. |
 | `WORKER_RECONNECT_TIMEOUT_SEC`                                                           | `60`                                            | Seconds the Gateway keeps the machine of a cloud worker that has lost its tunnel. Requests wait for the worker meanwhile. `0` deletes the machine at once.   |
 | `IDLE_TIMEOUT_OVERRIDE_SEC`                                                              | unset                                           | Overrides per-deployment `idleTimeoutSec` (used in fast scale-to-zero E2E tests).                                                                            |
 | `AWS_ENDPOINT_URL`                                                                       | unset                                           | Custom AWS EC2/S3 endpoint (e.g., `https://127.0.0.1:9297` for `aws/aws-emulator`).                                                                          |

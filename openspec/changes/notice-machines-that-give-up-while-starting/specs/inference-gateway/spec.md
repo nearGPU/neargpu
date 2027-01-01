@@ -3,12 +3,16 @@
 ## ADDED Requirements
 
 ### Requirement: Machines That End Before Their Worker Has Joined
-While the worker of a rented machine has not joined, the gateway SHALL ask the provider for the machine's state every 10 seconds, or less often after failed calls, but at least once a minute. It SHALL give the machine up when two answers in a row say that the machine has ended or is not known. "Not known" SHALL count only if the provider has known the machine before, or if the order was at least five minutes ago. No other answer and no failed call SHALL end the start.
+While the worker of a rented machine has not joined, the gateway SHALL ask the provider for its state 2 seconds after the order, then every 10 seconds, and after failed calls at least once a minute. It SHALL give the machine up when two answers in a row say that it has ended or is not known. "Not known" SHALL count only if the provider has known it before, or if the order was at least five minutes ago. No other answer and no failed call SHALL end the start.
 
 #### Scenario: A worker fails for good
 - **WHEN** a request waits for a machine, and RunPod deletes the pod because its worker has failed four times
 - **THEN** the gateway SHALL fail the request within 30 seconds after that, even if `WORKER_JOIN_TIMEOUT_SEC` is `900`
 - **AND** the next request SHALL order a new machine
+
+#### Scenario: A worker fails for good within seconds
+- **WHEN** RunPod has deleted a pod 6 seconds after the order, because its worker has failed four times at once
+- **THEN** the gateway SHALL fail the waiting request within 30 seconds after that
 
 #### Scenario: A provider accepts an order and cannot deliver
 - **WHEN** OpenStack accepts an order and then reports the server with the status `ERROR`

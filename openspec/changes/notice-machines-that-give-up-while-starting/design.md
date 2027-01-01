@@ -30,7 +30,9 @@ See `proposal.md` for the reasons. These facts shape the approach:
 
 ### 1. The Gateway asks the provider
 
-While a machine is `starting`, the Gateway asks its provider every 10 seconds how it is, for the first time 10 seconds after the order. After failed calls, the pauses grow to at most a minute. It stops when the worker has joined.
+While a machine is `starting`, the Gateway asks its provider every 10 seconds how it is. After failed calls, the pauses grow to at most a minute. It stops when the worker has joined.
+
+The first question comes 2 seconds after the order. If the host has the image already and the worker fails at once, RunPod deletes the pod within seconds. A provider that was asked only after that would say "not known", and this counts only for a machine that it has known before (decision 2).
 
 Each call has the usual limit of 30 seconds, and a slow one delays neither the worker nor the end of `WORKER_JOIN_TIMEOUT_SEC`. The drivers read at most 1 MiB of an answer, except on EC2, where the AWS library reads it.
 
@@ -128,7 +130,7 @@ _Alternative:_ a second function next to `status`. Nothing would break, but ther
 - **RunPod doesn't document which state a pod has between two restarts.** → The rule goes by the restarts and the exit code, and asks for two answers. Before the release, a pod that fails on purpose can show the states, if the maintainer agrees to the price.
 - **On Akash, OpenStack and Prime Intellect, a machine runs on after its worker has failed.** → There the Gateway waits for `WORKER_JOIN_TIMEOUT_SEC` and then deletes the machine, as today. But `ngpu fleet` shows the worker's report at once.
 - **A later `llama-server` may word its errors differently.** → Then the worker reports the last line, and its log still has all of them.
-- **Each machine that is starting causes six calls a minute.** RunPod counts all calls of an account together, and its documentation names a limit of 60 a minute as an example. Ten machines that start at once would use that up, and RunPod would then refuse orders and deletions too. → A refused call makes the pauses longer and doesn't end the start. A refused deletion is repeated, and a refused order fails as it does today.
+- **Each machine that is starting causes six calls a minute, and seven in its first one.** RunPod counts all calls of an account together, and its documentation names a limit of 60 a minute as an example. Ten machines that start at once would use that up, and RunPod would then refuse orders and deletions too. → A refused call makes the pauses longer and doesn't end the start. A refused deletion is repeated, and a refused order fails as it does today.
 - **A worker from another image can send a long or misleading report.** → It needs both tokens, each machine has one report, the Gateway takes at most 16 KiB, and `ngpu fleet` shows control characters as text.
 
 ## Migration Plan
