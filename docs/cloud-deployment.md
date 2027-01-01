@@ -2,6 +2,8 @@
 
 In production, the platform separates **lightweight stateless control**, **zero-egress model weight storage**, **long-lived SSE gateway routing**, and **ephemeral on-demand GPU workers** so you pay `$0` for GPU compute while idle.
 
+To try a rented GPU from your Mac first, without deploying anything, follow [Your First Rented GPU](./first-rented-gpu.md). This guide covers the setup on servers, every provider and every setting.
+
 ---
 
 ## 1. Provision Serverless PostgreSQL (Neon)

@@ -217,6 +217,8 @@ bun run ngpu deployments create \
   --idle-timeout 300
 ```
 
+If you don't have the accounts and keys for this yet, [Your First Rented GPU](./first-rented-gpu.md) shows step by step how to get them.
+
 <!-- prettier-ignore -->
 > [!NOTE]
 > Provider credentials posted to `/api/v1/providers` are encrypted at rest in PostgreSQL using WebCrypto AES-256-GCM (`PROVIDER_CREDENTIALS_KEY`).
