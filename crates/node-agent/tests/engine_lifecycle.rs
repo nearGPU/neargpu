@@ -863,9 +863,9 @@ async fn a_cloud_worker_waits_only_a_while_for_its_report_to_be_taken() {
     let address = gateway.local_addr().unwrap();
     let worker = workplace.run_in_the_cloud(address, &storage, 600);
     let _connection = next_failed_start(&gateway).await;
+    let waiting = Instant::now();
     let to_stop = workplace.run_in_the_cloud(address, &storage, 600);
     let _another = next_failed_start(&gateway).await;
-    let waiting = Instant::now();
 
     // The provider wants its machine back
     let pid = to_stop.id().unwrap().to_string();

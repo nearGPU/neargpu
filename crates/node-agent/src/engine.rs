@@ -2471,11 +2471,11 @@ mod tests {
                 .spawn()
                 .unwrap();
             let stderr = engine.stderr.take().unwrap();
+            engine.wait().await.unwrap();
+            // The engine has ended, and none of its output has been read yet
             let mut tail = StderrTail::follow(stderr, Audience::Clients);
-            // Asked before any of the output was read
             let status = ExitStatus::from_raw(raw_status);
             assert_eq!(describe_exit(status, Some(&mut tail)).await, expected);
-            engine.wait().await.unwrap();
         }
         // Clients must not read what `llama-server` writes
         let output = "error in '/Users/me/model.gguf'".as_bytes();
