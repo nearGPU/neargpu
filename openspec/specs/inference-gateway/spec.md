@@ -425,3 +425,14 @@ For `GET /v1/models`, the gateway SHALL read the models and the deployments from
 #### Scenario: The control plane refuses the gateway
 - **WHEN** the control plane answers one of the two lists with status `401`
 - **THEN** the client SHALL get status `502`, and the log SHALL name the list and the status
+
+### Requirement: Default Worker Image
+While `WORKER_CONTAINER_IMAGE` is unset or blank, the gateway SHALL start cloud machines with the published worker image of its own version, `ghcr.io/neargpu/worker-cuda:<version>`.
+
+#### Scenario: A gateway without an image setting
+- **WHEN** a gateway of version `0.3.0` starts a cloud machine while `WORKER_CONTAINER_IMAGE` is unset
+- **THEN** it SHALL ask the provider for `ghcr.io/neargpu/worker-cuda:0.3.0`
+
+#### Scenario: An operator's own image
+- **WHEN** a gateway starts a cloud machine while `WORKER_CONTAINER_IMAGE` names an image
+- **THEN** it SHALL ask the provider for exactly that image
