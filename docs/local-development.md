@@ -212,6 +212,8 @@ You can run models on a separate Apple Silicon Mac (for example, a Mac Studio or
      --vram-mb 65536
    ```
 
+   Start a worker in a folder of your own, not in a repository that somebody else has written. It keeps its models in `.data/worker-cache` of the current folder, and takes a file that lies there already for a model if the size fits. To keep them elsewhere, set `WORKER_CACHE_DIR`.
+
    The Gateway listens on `127.0.0.1:8080` by default, so make it reachable before another machine can join or send requests (see [Expose the Gateway to your LAN](#expose-the-gateway-to-your-lan) first). Set `--vram-mb` to the GPU memory that `llama-server --list-devices` reports on the joining Mac, minus some headroom: Metal exposes less than the installed memory (`53084 MiB` on a 64 GB M4 Max). Without the flag the node advertises `32768`.
 
    **If you pushed the model to the local emulator, the second Mac streams overflow shards from the Gateway automatically.** The emulator holds only the first 256 MiB of a model in RAM and spills remaining shards into `.data/s3-overflow/` on the Gateway Mac. When a remote worker misses a local overflow shard, it fetches that shard automatically from `GET /internal/s3-overflow/{bucket}/{shard_file}` using `x-cluster-token`, so you do not need to copy multi-gigabyte `.gguf` files or MLX folders across machines. Copy only the worker binary and the emulator's certificate and credentials, and forward port `9297` alongside `8080`:

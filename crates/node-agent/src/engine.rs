@@ -1087,8 +1087,8 @@ impl EngineBackend for MistralRsBackend {
 /// Runs `mlx-lm`'s HTTP server with the few changes that a worker needs. The script explains them.
 const MLX_LM_LAUNCHER_PY: &str = include_str!("mlx_lm_launcher.py");
 
-/// Writes the starter into a folder of its own, because Python looks there first for every module that
-/// the starter imports. Workers can share a cache folder, so the file is replaced in one step.
+/// Writes the starter into the cache. The starter itself keeps Python from looking for modules there.
+/// Workers can share a cache folder, so the file is replaced in one step.
 async fn write_mlx_lm_launcher(cache_dir: &Path) -> Result<PathBuf> {
     let dir = cache_dir.join("mlx-launcher");
     tokio::fs::create_dir_all(&dir).await?;
@@ -2278,6 +2278,28 @@ mod tests {
         );
         assert_eq!(ask(&head, "after the gap").await, "t0 t1 t2 ");
         test.stop([head, follower]).await;
+    }
+
+    #[tokio::test]
+    async fn mlx_starter_imports_nothing_from_the_folder_it_lies_in() {
+        // That folder is in the worker's cache, which can be in a folder that somebody else has
+        // filled. Python looks there first, unless it has been told to leave the folder out.
+        let test = MlxTest::new().await;
+        let dir = test.dir.join("mlx-launcher");
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        for module in ["inspect", "importlib", "json", "mlx", "mlx_lm"] {
+            let planted = dir.join(format!("{module}.py"));
+            tokio::fs::write(planted, "raise SystemExit('planted')")
+                .await
+                .unwrap();
+        }
+        let (head, follower) = tokio::join!(
+            test.start_rank(0, ""),
+            test.start_rank(1, "export PYTHONSAFEPATH=1")
+        );
+        let engines = [head.unwrap(), follower.unwrap()];
+        assert_eq!(ask(&engines[0], "hello").await, "t0 t1 t2 ");
+        test.stop(engines).await;
     }
 
     #[tokio::test]

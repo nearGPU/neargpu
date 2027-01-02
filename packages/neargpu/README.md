@@ -16,6 +16,8 @@ It runs on Node.js 20 or later, or on Bun.
 
 `ngpu node join` and uploads with `--file` run the worker binary, `neargpu-node-agent`, from your `PATH`. Install it with `cargo install neargpu-node-agent`, or point `NODE_AGENT_BIN` at a build. On Apple Silicon macOS, `brew install neargpu/tap/ngpu` installs prebuilt `ngpu`, `neargpu-node-agent`, and `neargpu-gateway` together.
 
+Start `ngpu node join` in a folder of your own. The worker keeps its models in `.data/worker-cache` of the current folder, and trusts what it finds there.
+
 ## Quick start
 
 ```bash

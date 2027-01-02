@@ -7,11 +7,18 @@ path. So <folder> holds a link to the weights that is named after the model ID. 
 written once the model is loaded, which happens at the same time on all ranks.
 """
 
+import sys
+
+# Python looks for modules in the folder of this file first. That folder is in the worker's cache,
+# which can lie in a folder that somebody else has filled, so leave it out. This has to come before
+# any other import. Python 3.11 and later can be told to do the same.
+if not (sys.flags.isolated or getattr(sys.flags, "safe_path", False)):
+    del sys.path[0]
+
 import inspect
 import os
 import re
 import socket
-import sys
 import threading
 import traceback
 from importlib.metadata import PackageNotFoundError, version
