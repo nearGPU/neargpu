@@ -54,7 +54,9 @@ To rent a GPU at RunPod from your Mac instead, follow [Your First Rented GPU](./
 
 ---
 
-## 5-Step Local Quickstart
+## Run the end-to-end test
+
+The test takes a small model from zero to an answer and back on your Mac, and stops what it started. To keep nearGPU running, use [Try it on one Mac](#try-it-on-one-mac) instead.
 
 ```bash
 # 1. Install dependencies & compile Rust workspace (vetted via bunfig.toml scanner + sfw)
@@ -72,11 +74,8 @@ AWS_ENDPOINT_URL=https://127.0.0.1:9297 ./target/debug/neargpu-node-agent seed-s
   .data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf \
   s3://inference-weights/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
 
-# 4. Run the automated 15-stage offline scale-to-zero E2E suite (or follow docs/local-development.md for interactive mode)
+# 4. Run the automated 15-stage offline scale-to-zero E2E suite
 bun run e2e:offline
-
-# 5. Point OpenCode, Pi, or fx at http://127.0.0.1:8080/v1 (preconfigured in opencode.json & configs/)
-NGPU_API_KEY=ngpu_sk_local_dev_harness_key_0001 opencode
 ```
 
 ---
