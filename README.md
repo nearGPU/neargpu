@@ -1,12 +1,41 @@
-# nearGPU — Scale-to-Zero Multi-Provider GPU Inference
+# nearGPU
 
-**nearGPU** is a private scale-to-zero GPU inference platform built with **Bun**, **Hono**, **Drizzle ORM**, **Better Auth**, and **Rust** — serving **open-weights** models via **`llama-server`**, **`Splash`**, **`MLX`**, and **`mistral.rs`** across pooled Apple Silicon Macs (including Thunderbolt `gang://` clusters) and cloud GPU providers (**`aws/aws-emulator`**, **RunPod**, **Akash Network**, **OpenStack Nova/Ironic**, **Prime Intellect**, **AWS EC2**) to open-source coding harnesses (**OpenCode**, **Pi**, **`fx`**).
+Open-weights models for OpenCode, Pi and `fx`, on your local and remote GPUs.
 
-- **`$0` idle GPU cost & crash-safe leases:** Deployments rest at `0` replicas and wake on the first `/v1/chat/completions` or `/v1/messages` request, streaming SSE `: keepalive` frames during cold start, cancelling in-flight generation slots on client disconnect (`CancelHttpRequest`), ending broken streams with endpoint-native SSE error events, persisting cloud `worker_leases` in PostgreSQL, and terminating automatically after `idleTimeoutSec`.
-- **Pooled remote Macs, Thunderbolt gangs & cloud spillover:** Secondary Macs join outbound over WebSocket (`/internal/tunnel` via `ngpu node join`, `0 MB` idle GPU, zero inbound ports) either individually or as unified-memory Thunderbolt 3/4 TCP `ring` and Thunderbolt 5 RDMA `jaccl` gangs (`gang://`), recovering automatically if an engine crashes (`engineExited`); when local capacity is offline or saturated past `maxConcurrentPerWorker`, the Gateway automatically fails over and scales out (`1 -> maxReplicas`) across `fallbackProviderIds`.
-- **Zero-egress weight & directory checkpoint streaming:** Shards `.gguf` / `.safetensors` files and multi-file MLX or `.safetensors` checkpoint directories into concurrent 16 MiB objects + `.manifest.json` across **Cloudflare R2** (`$0` egress), **AWS S3**, or local **`aws/aws-emulator` S3** (with background download continuation across spawn timeouts and automatic `/internal/s3-overflow` streaming across LAN Macs).
-- **Sticky KV cache routing, multi-engine backends & adaptation:** Prefix-hashes system prompts, tool schemas, and initial turns onto warm engine slots across `llama-server`, Apple Silicon `Splash` (persistent SSD prefix checkpoints), and sharded `MLX` (`mlx-lm>=0.32` distributed HTTP server & `MLX_DISTRIBUTED_BIN`), with N-gram and draft-model speculative decoding (`ngram-mod`, `draft-eagle3`, `draft-dflash2`), S3-synced LoRA mounting (`--lora-scaled`), explicit provider targeting (`model@provider`, `x-ngpu-provider`, key pinning), and benchmark-gated `imatrix` quantization (`ngpu adapt`).
-- **100% offline testable:** Full 15-stage scale-from-zero → live tool-calling & speculative inference → standby WebSocket tunnel + cloud failover → `imatrix` adaptation, `local-polyglot` & multi-stream `session-replay` benchmarking → enriched engine/cache/`tok/s` telemetry → idle scale-to-zero lifecycle runs locally against **`aws/aws-emulator`** (`:9297`) + Apple Silicon Metal (`bun run e2e:offline`).
+Local means your own Macs, which answer first. Remote means a cloud GPU in your own account, which nearGPU rents only while your Macs are busy. After ten idle minutes, the model leaves the Mac's memory, and the rented GPU is gone. So while nobody asks, no GPU costs money.
+
+Your own Macs work today, and so does renting from RunPod or AWS EC2: see [what works today](#what-works-today).
+
+- **Your harness gets one address.** It speaks the OpenAI format (`/v1/chat/completions`) and the Anthropic one (`/v1/messages`). [OpenCode, Pi and `fx`](./docs/harnesses.md) need only a few lines of settings.
+- **Your Macs answer first.** One is enough. Others join by connecting out, so they need no open port. Two Macs can hold one model that is too large for either.
+- **A rented GPU steps in** when your Macs are busy, offline or too small for the model.
+- **The request waits** while a model loads, for up to five minutes. On a 64 GB M4 Max, a 19 GB model gives its first word after about 10 seconds.
+
+You run every part yourself, with the models you choose: GGUF files on `llama.cpp`, or MLX folders on `mlx-lm`. There is no nearGPU service in between.
+
+If one Mac is all you need, [Ollama](https://github.com/ollama/ollama) and [llama-swap](https://github.com/mostlygeek/llama-swap) are quicker to set up, and they can unload idle models too. nearGPU is for when one Mac isn't enough.
+
+## What works today
+
+As of version 0.4.0, 1 January 2027:
+
+- **One Mac** works, on Apple silicon.
+- **Several Macs** work. Holding one model on two Macs is new and has had little use.
+- **Renting from RunPod or AWS EC2** works. We have run Qwen3 4B on four GPU models at RunPod and on `g6.xlarge` at AWS EC2, and nearGPU deleted every machine by itself. Larger models haven't been tried there yet, so watch your first rented GPU on the provider's own page as well.
+- **Renting from Akash, Prime Intellect or OpenStack** isn't ready. No machine starts at the first two. OpenStack needs an image of your own, and nearGPU can't delete a server there once the login token has expired.
+
+Versions 0.1.0 and 0.2.0 had gaps around rented machines and open lists on the Control Plane. If you have either, [update to 0.4.0](https://github.com/nearGPU/neargpu/releases/tag/v0.4.0) before you rent.
+
+## Try it on one Mac
+
+There is no installer for the whole stack yet. The Homebrew package lacks the Control Plane, the part that keeps your keys and the list of models. So you build nearGPU from this repository, with Bun, Rust, Docker and `llama.cpp`.
+
+1. The [local guide](./docs/local-development.md) begins with the full list of what you need. Follow its sections 1 to 3.
+2. Go on with [section 8](./docs/local-development.md#8-single-mac-as-gateway-and-worker-standby-tunnel-no-reconciler), which starts every part and adds your model.
+3. Ask your model something with the request from [section 5](./docs/local-development.md#5-send-your-first-scale-from-zero-request). Put your model's name in place of `qwen-coder`.
+4. Connect [OpenCode, Pi or `fx`](./docs/harnesses.md).
+
+To rent a GPU at RunPod from your Mac instead, follow [Your First Rented GPU](./docs/first-rented-gpu.md). That guide uses the Homebrew package and needs neither Rust nor Docker.
 
 ---
 
