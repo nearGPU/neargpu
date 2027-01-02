@@ -102,9 +102,9 @@ _Alternative:_ Take the port at once and keep it, with status `503` until everyt
 
 ## Risks / Trade-offs
 
-- [Two containers that share only the folder start within two seconds of each other, on Linux] → Not prevented. Several Control Planes need a hosted PostgreSQL, and the docs say so.
+- [Two containers that share only the folder start within two seconds of each other, on Linux] → Not prevented in theory, and not seen in 24 tries with starts 0 to 5 seconds apart, half of them with a database that was in use before. Several Control Planes need a hosted PostgreSQL, and the docs say so.
 - [Versions up to 0.4.0 don't look for the lock] → Decision 6 covers the usual update. If the older one has another port, or is started second, nothing prevents the damage. So the release notes say to stop the older one first.
-- [Linux itself wasn't tried] → The tests use an ordinary SQLite on macOS, which locks in the same way.
+- [The release workflow runs the tests only on macOS] → They use an ordinary SQLite there too, which locks in the same way as Bun's on Linux. On 2 January 2027 they also passed on Linux itself, in a container of Ubuntu 24.04 on arm64.
 - [On a network drive without locks, SQLite can report a lock that nobody has] → The error names `DATABASE_URL`, which can point to another folder.
 - [Somebody uses an installed `ngpu` with a worker that they have built in a checkout] → It now takes the worker from `PATH`, which can be an older one. The release notes name `NODE_AGENT_BIN`.
 
