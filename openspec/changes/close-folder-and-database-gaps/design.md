@@ -90,18 +90,26 @@ _Alternatives:_
 - `flock` on the folder, through Bun's interface for C libraries. It would need no file. But Bun's documentation calls that interface experimental, and advises against it in production.
 - `O_EXLOCK` when opening the folder. Only macOS has it.
 - A file with the process ID. After a crash, somebody has to judge whether that process is still the same one, and in a container every ID is small.
-- Ask for the port first. Two Control Planes on one folder can have different ports.
+- Only ask for the port. Two Control Planes on one folder can have different ports.
+
+### 6. A taken port ends the start before the database is opened
+
+A Control Plane up to version 0.4.0 has no lock, and during an update it is likely to be still running. In two of two tries, the new one that was started beside it got the lock and destroyed the database. But both have the same port then. So between locking and opening, the new one takes its port for a moment and gives it back. If the port is taken, the start ends there, with the message that Bun has for it.
+
+The lock still comes first. So for two Control Planes of the new version, the message goes on naming the folder.
+
+_Alternative:_ Take the port at once and keep it, with status `503` until everything is ready. Whoever waits for the port would then find it open before the Control Plane can answer.
 
 ## Risks / Trade-offs
 
 - [Two containers that share only the folder start within two seconds of each other, on Linux] → Not prevented. Several Control Planes need a hosted PostgreSQL, and the docs say so.
-- [Versions up to 0.4.0 don't look for the lock] → Stop an older Control Plane before the new one starts. The release notes say so.
+- [Versions up to 0.4.0 don't look for the lock] → Decision 6 covers the usual update. If the older one has another port, or is started second, nothing prevents the damage. So the release notes say to stop the older one first.
 - [Linux itself wasn't tried] → The tests use an ordinary SQLite on macOS, which locks in the same way.
 - [On a network drive without locks, SQLite can report a lock that nobody has] → The error names `DATABASE_URL`, which can point to another folder.
 - [Somebody uses an installed `ngpu` with a worker that they have built in a checkout] → It now takes the worker from `PATH`, which can be an older one. The release notes name `NODE_AGENT_BIN`.
 
 ## Migration Plan
 
-Nothing has to be migrated, and the order of the updates doesn't matter. The two files for the lock appear at the next start. Going back to 0.4.0 works: it ignores them.
+Nothing has to be migrated, and the order of the updates doesn't matter. Only the old Control Plane has to be stopped before the new one is started on the same folder. The two files for the lock appear at the next start. Going back to 0.4.0 works: it ignores them.
 
 Who uses an installed `ngpu` with a worker from a checkout sets `NODE_AGENT_BIN`. Who keeps variables for the compiled `ngpu` in `.env` loads that file in the shell. Who uses an AWS emulator at another address sets `AWS_CA_BUNDLE`.

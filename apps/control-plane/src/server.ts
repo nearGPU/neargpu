@@ -149,7 +149,7 @@ if (import.meta.main) {
   const seedLocalDefaults = process.env.SEED_LOCAL_DEFAULTS !== "0";
   const secrets = seedLocalDefaults ? localSecrets(process.env) : hostedSecrets(process.env);
 
-  const { db, pglite, kind } = await openDatabase(databaseUrl);
+  const { db, pglite, kind } = await openDatabase(databaseUrl, { hostname, port });
   await bootstrapSchema(db, pglite);
   const auth = createAuth(db, {
     secret: secrets.auth,

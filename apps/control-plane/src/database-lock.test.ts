@@ -243,6 +243,21 @@ test.concurrent("A start waits for another one that is giving up", () =>
   }),
 );
 
+test.concurrent("A start leaves the database alone if its port is taken", () =>
+  onStage(async ({ database, start }) => {
+    // This stands for a Control Plane of version 0.4.0, which has no lock.
+    const older = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+    try {
+      const server = await start(database, String(older.port));
+      expect(server.url).toBeUndefined();
+      expect(await server.errors).toContain(`Is port ${older.port} in use?`);
+      expect(existsSync(database)).toBe(false);
+    } finally {
+      await older.stop(true);
+    }
+  }),
+);
+
 test.concurrent("A database in memory has nothing to lock", () =>
   onStage(async ({ start }) => {
     const before = readdirSync(SERVER);

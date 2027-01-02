@@ -10,6 +10,7 @@
 ## 2. The database folder
 
 - [x] 2.1 Keep a second Control Plane away from a database folder that is in use. Test with the real server: a second start on the same and on another port, several first starts at about the same moment, the same after the first one was killed, the folder under other names, a folder whose surroundings nobody can write to, files that can't be locked, and a database in memory. Repeat the second start with an ordinary SQLite, as on Linux, if the machine has one. Check the accounts after a restart each time. Update `docs/api-reference.md`, `docs/local-development.md` and `AGENTS.md`, verifying `bun run check` passes
+- [x] 2.2 End a start whose port is taken before it opens the database, because a Control Plane of version 0.4.0 has no lock, and one that is still running during an update has the port. Test with the real server that it doesn't create the folder then. By hand, start the new one beside a running 0.4.0 and look at the accounts after the update, verifying `bun run check` passes
 
 ## Workflow follow-up
 

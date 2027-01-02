@@ -25,7 +25,10 @@ export class DatabaseInUseError extends Error {
  * there before a new database is. The file in the folder is shared by containers that have only the
  * folder in common, and works where nobody can write beside it.
  */
-export async function openDatabase(databaseUrl: string) {
+export async function openDatabase(
+  databaseUrl: string,
+  address: { hostname: string; port: number },
+) {
   const folder = databaseFolder(databaseUrl);
   if (!folder) return createDatabase({ databaseUrl });
 
@@ -33,6 +36,10 @@ export async function openDatabase(databaseUrl: string) {
   const inside = join(folder, "control-plane.lock");
   // A new database needs an empty folder, so there the file has to wait.
   if (existsSync(join(folder, "PG_VERSION"))) lock(inside, folder);
+
+  // A Control Plane of version 0.4.0 or older has no lock. But if one is still running during an
+  // update, it has the port, and then this fails before the database is touched.
+  await Bun.serve({ ...address, fetch: () => new Response(null, { status: 503 }) }).stop(true);
 
   const database = createDatabase({ databaseUrl: folder });
   await database.pglite?.waitReady;

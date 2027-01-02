@@ -19,7 +19,7 @@ A search for more places like the first one has found two smaller ones:
 - **`ngpu` says how to get the worker program if there is none.** Today, it only reports `spawn neargpu-node-agent ENOENT`.
 - **Python no longer looks for modules in the worker's cache.**
 - **BREAKING: The emulator's certificate counts only for an address on the same machine.** An emulator elsewhere needs `AWS_CA_BUNDLE`.
-- **A Control Plane keeps its database folder to itself.** A second one on the same folder ends before it opens the database, and names the folder.
+- **A Control Plane keeps its database folder to itself.** A second one on the same folder ends before it opens the database, and names the folder. So does a start whose port is taken, because an older version that is still running has no lock.
 
 **Non-goals**:
 
