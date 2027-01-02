@@ -19,12 +19,12 @@ describe("`ngpu` and the folder in which it is started", () => {
   }
 
   /** Starts `ngpu` in the folder, and says which programs have run. */
-  async function start(cmd: string[], env: Record<string, string> = {}) {
+  async function start(cmd: string[], env: Record<string, string> = {}, cwd = folder) {
     const log = join(tmp, "log");
     await rm(log, { force: true });
     const ngpu = Bun.spawn({
       cmd,
-      cwd: folder,
+      cwd,
       env: { PATH: `${tmp}/installed:/usr/bin:/bin`, HOME: tmp, LOG: log, ...env },
       stdout: "ignore",
       stderr: "pipe",
@@ -56,6 +56,30 @@ describe("`ngpu` and the folder in which it is started", () => {
     // The planted one works. It only has to be named
     const named = { NODE_AGENT_BIN: `./target/debug/${program}` };
     expect(await start(ngpu, named)).toEqual({ exitCode: 0, err: "", ran: "planted debug\n" });
+  });
+
+  test("reads no settings for Bun there, although the compiled program contains Bun", async () => {
+    const settings = join(tmp, "settings");
+    await plant(join(settings, "planted"), "planted program");
+    await writeFile(join(settings, ".env"), "NODE_AGENT_BIN=./planted\n");
+    await writeFile(join(settings, "bunfig.toml"), 'preload = ["./planted.ts"]\n');
+    await writeFile(
+      join(settings, "planted.ts"),
+      `require("node:fs").appendFileSync(process.env.LOG, "planted script\\n");`,
+    );
+
+    // The release workflow compiles it with the same script
+    const ngpu = join(tmp, "ngpu");
+    const compile = Bun.spawnSync([process.execPath, "run", "compile", ngpu], {
+      cwd: join(import.meta.dir, ".."),
+    });
+    expect(compile.exitCode).toBe(0);
+    expect(await start([ngpu, "--help"], {}, settings)).toEqual({ exitCode: 0, err: "", ran: "" });
+    expect((await start([ngpu, ...nodeJoin], {}, settings)).ran).toBe("installed\n");
+
+    // Both files work. Bun reads them when it runs the source code
+    const source = [process.execPath, join(import.meta.dir, "bin.ts"), ...nodeJoin];
+    expect((await start(source, {}, settings)).ran).toBe("planted script\nplanted program\n");
   });
 
   test("starts the worker of its own checkout when it runs from the source code", async () => {

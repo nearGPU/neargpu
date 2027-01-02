@@ -31,6 +31,7 @@
   },
   "scripts": {
     "build": "bun build src/bin.ts --target=node --outfile dist/ngpu.js && cp ../../LICENSE LICENSE",
+    "compile": "bun build src/bin.ts --compile --no-compile-autoload-bunfig --no-compile-autoload-dotenv --outfile",
     "prepack": "bun run build"
   },
   "engines": {

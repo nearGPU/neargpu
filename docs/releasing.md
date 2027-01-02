@@ -117,7 +117,7 @@ Do this in the given order, once `release.yml` is on `main`.
 
 A new crate or npm package can't start this way, because a registry only trusts a workflow for a package that exists. Publish its first version by hand, then set it up as above. A new npm package also has to be added to the workflow.
 
-If GitHub Actions is down and a release can't wait, turn the settings of step 5 off and use the commands in the [guide of v0.2.0](https://github.com/nearGPU/neargpu/blob/v0.2.0/docs/releasing.md#release-steps), which published by hand.
+If GitHub Actions is down and a release can't wait, turn the settings of step 5 off and use the commands in the [guide of v0.2.0](https://github.com/nearGPU/neargpu/blob/v0.2.0/docs/releasing.md#release-steps), which published by hand. Only compile `ngpu` with the command from `release.yml` instead: the one in that guide makes a program that obeys `bunfig.toml` and `.env` in the current folder.
 
 ## Checking a release
 

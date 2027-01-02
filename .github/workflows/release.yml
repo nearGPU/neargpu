@@ -237,7 +237,7 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           sfw cargo build --release --locked --bin neargpu-gateway --bin neargpu-node-agent
-          bun build packages/cli/src/bin.ts --compile --outfile target/release/ngpu
+          bun run --cwd packages/cli compile "$PWD/target/release/ngpu"
       - name: Pack them
         run: |
           mkdir "$RUNNER_TEMP/archive"
@@ -254,6 +254,15 @@ jobs:
           # Without their settings these two say what is missing, and stop.
           { ./neargpu-node-agent seed-s3 2>&1 || true; } | grep 'usage: neargpu-node-agent seed-s3'
           { ./neargpu-gateway 2>&1 || true; } | grep 'GATEWAY_CLUSTER_TOKEN is missing'
+          # Bun is part of ngpu, and must not read its settings from the folder somebody is in.
+          # Without them, ngpu looks for the worker in the PATH, which doesn't have one here.
+          mkdir "$RUNNER_TEMP/folder"
+          cd "$RUNNER_TEMP/folder"
+          echo 'preload = ["./planted.ts"]' > bunfig.toml
+          echo 'process.exit(1)' > planted.ts
+          echo 'NODE_AGENT_BIN=./planted' > .env
+          { "$RUNNER_TEMP/unpacked/ngpu" node join 2>&1 || true; } |
+            grep "worker program 'neargpu-node-agent'"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive
