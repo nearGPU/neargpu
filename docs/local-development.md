@@ -91,7 +91,7 @@ bun run control-plane:start
 
 By default in local mode (`SEED_LOCAL_DEFAULTS` enabled), the Control Plane:
 
-- Persists PostgreSQL state in `.data/pglite`
+- Persists PostgreSQL state in `.data/pglite`, which only one Control Plane at a time can use
 - Registers the `local-aws-emulator` provider (`https://127.0.0.1:9297`), `qwen-coder` model, and `dep-qwen-coder-local` deployment (`minReplicas: 0`, `idleTimeoutSec: 600`)
 - Seeds a ready-to-use local development harness key: **`ngpu_sk_local_dev_harness_key_0001`** (override via `BOOTSTRAP_DEV_API_KEY`)
 
@@ -641,6 +641,7 @@ Clients then use `http://<this-mac>:8080/v1` with their key (see [`docs/harnesse
 - **A request fails with `standby node '<node-id>' failed: the engine stopped`:** the engine on that machine crashed, or the system ended it because memory ran out. The text in brackets says how it ended, and the worker's log has the lines before that. The next request starts the engine again.
 - **Replacing the default model locally:** Seed your new `.gguf` and update `qwen-coder` in place with `bun run ngpu models update qwen-coder --file <path.gguf> --s3-uri s3://inference-weights/<file>.gguf --s3-endpoint-url https://127.0.0.1:9297` (or set `DEFAULT_MODEL_S3_URI` before starting `control-plane` on a fresh database).
 - **`ngpu login --sign-up` fails with `User already exists`:** the email is `operator@local.inference`, which local seeding creates. Sign up with another email.
+- **The Control Plane stops with `The database in … is in use by another Control Plane`:** the built-in database works for one Control Plane at a time, and two would destroy it. `lsof .data/pglite/control-plane.lock` shows the one that is running. Stop that one, and leave the file alone, because it is what keeps the two apart. To run another one beside it, set `DATABASE_URL` to another folder. If both need the same accounts, give them a PostgreSQL database at Neon instead (`postgresql://…`).
 - **The Control Plane stops with `Missing secrets`:** it runs with `SEED_LOCAL_DEFAULTS=0`, but `BETTER_AUTH_SECRET` or `INTERNAL_CONTROL_SECRET` isn't set. Load `.data/stack/env` before you start it.
 - **`ngpu login --sign-up` fails with `Sign-up is closed`:** the Control Plane runs with `SEED_LOCAL_DEFAULTS=0` and has an account already. Sign in with that one, or start the Control Plane with `ALLOW_SIGN_UP=1` for as long as you sign up.
 - **`sfw cargo build` fails with `SSL certificate problem: unable to get local issuer certificate`:** cargo does not trust the firewall's certificate for `index.crates.io`. Run the build as `sfw sh -c 'CARGO_HTTP_CAINFO="$SSL_CERT_FILE" exec cargo build --workspace'`, which keeps the dependency checks on.

@@ -2,13 +2,13 @@ import {
   type AppDatabase,
   bootstrapSchema,
   computeProviders,
-  createDatabase,
   deployments,
   eq,
   models,
 } from "@neargpu/db";
 import { createControlPlaneApp } from "./app.ts";
 import { type ControlPlaneAuth, createAuth } from "./auth.ts";
+import { openDatabase } from "./database-lock.ts";
 import { ensureBootstrapInferenceApiKey } from "./keys.ts";
 import { hostedSecrets, localSecrets } from "./secrets.ts";
 
@@ -149,7 +149,7 @@ if (import.meta.main) {
   const seedLocalDefaults = process.env.SEED_LOCAL_DEFAULTS !== "0";
   const secrets = seedLocalDefaults ? localSecrets(process.env) : hostedSecrets(process.env);
 
-  const { db, pglite, kind } = createDatabase({ databaseUrl });
+  const { db, pglite, kind } = await openDatabase(databaseUrl);
   await bootstrapSchema(db, pglite);
   const auth = createAuth(db, {
     secret: secrets.auth,

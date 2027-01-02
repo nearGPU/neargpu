@@ -9,7 +9,7 @@
 
 ## 2. The database folder
 
-- [ ] 2.1 Keep a second Control Plane away from a database folder that is in use. Test with the real server: a second start on the same and on another port, two first starts at the same moment, a start after the first one was killed, a folder whose surroundings nobody can write to, files that can't be locked, and a database in memory. Repeat the second start with an ordinary SQLite, as on Linux, if the machine has one. Check the accounts after a restart each time. Update `docs/api-reference.md` and `docs/local-development.md`, verifying `bun run check` passes
+- [x] 2.1 Keep a second Control Plane away from a database folder that is in use. Test with the real server: a second start on the same and on another port, several first starts at about the same moment, the same after the first one was killed, the folder under other names, a folder whose surroundings nobody can write to, files that can't be locked, and a database in memory. Repeat the second start with an ordinary SQLite, as on Linux, if the machine has one. Check the accounts after a restart each time. Update `docs/api-reference.md`, `docs/local-development.md` and `AGENTS.md`, verifying `bun run check` passes
 
 ## Workflow follow-up
 

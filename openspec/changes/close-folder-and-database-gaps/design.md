@@ -62,7 +62,9 @@ The certificate and the keys both follow this rule. `AWS_CA_BUNDLE` works as bef
 
 ### 5. Two locked files for each database folder
 
-The Control Plane locks two empty files with SQLite, and keeps the locks until it ends: one beside the folder, such as `.data/pglite.lock`, and one in it, `control-plane.lock`. If another process has one of them, it ends at once. It doesn't wait, because a Control Plane that is running won't go away by itself.
+The Control Plane locks two empty files with SQLite, and keeps the locks until it ends: one beside the folder, such as `.data/pglite.lock`, and one in it, `control-plane.lock`. If another process has one of them, it ends after one second.
+
+That second isn't there to wait for the other one, because a Control Plane that is running won't go away by itself. SQLite takes an exclusive lock in several steps. Two processes that ask at the same moment can be in each other's way, and then it refuses both: 10 of 240 pairs in a test. If they may ask again, one of them gets the lock: 240 of 240.
 
 Each file covers what the other one can't:
 
@@ -77,6 +79,8 @@ Each file covers what the other one can't:
 The file in the folder is locked twice. The first time is before the database is opened, if there is one already. The second time is right afterwards, because a new folder has to be empty until then, and because the recovery drops the first lock on Linux.
 
 If a file can't be locked for another reason, the other one is enough. If neither can, the Control Plane says so and starts.
+
+The folder is locked and opened under its real name, so that two names for it lead to the same files. This has a side effect: a folder that is a link works now. PGlite itself can't open one.
 
 This lives in a file of its own, which only the standalone server uses. Vercel and Cloudflare don't have `bun:sqlite`, and no database folder either.
 

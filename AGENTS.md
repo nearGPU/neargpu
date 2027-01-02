@@ -45,7 +45,7 @@ The worker loads weights only from S3-compatible storage. There is no way to poi
 - **Run workers from the repository root.** The node agent finds the emulator's CA and credentials under `.data/aws-emulator/9297/` by relative path.
 - **Size `--vram-mb` from the machine, not from its installed memory.** `llama-server --list-devices` prints what the GPU can use. A standby node that omits the flag advertises 32768.
 - **A pushed model is stored three times under `.data/`** (`models/`, `s3-overflow/`, `worker-cache/`). Check free disk before pushing a large one.
-- **`.data/` is git-ignored and belongs to one checkout.** A second git worktree starts with no models, no database and no secrets.
+- **`.data/` is git-ignored and belongs to one checkout.** A second git worktree starts with no models, no database and no secrets. Only one Control Plane at a time can use the database in it; another one stops with `is in use`.
 - **`--context-length` is one pool shared by all concurrent requests,** not a limit per request. Check `n_ctx_slot` in the worker log after a load, and size it for the largest prompt plus whatever runs alongside.
 - **Registered models can be updated or deleted in place.** Use `ngpu models update <id>` (`--context-length`, `--spec-type`, repeatable `--extra-arg`, `--clear-spec`, `--clear-extra-args`) and `ngpu deployments delete <id>` / `ngpu models delete <id>`. Model updates apply on the next worker wake after idle unload.
 - **Secondary Macs stream emulator overflow shards automatically.** Shards past 256 MiB in `.data/s3-overflow/` on the Gateway host are served over `GET /internal/s3-overflow/{bucket}/{shard_file}` (`x-cluster-token`), and directory `--file <dir>` pushes pack/unpack tar-backed manifests automatically.
