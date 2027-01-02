@@ -17,14 +17,14 @@ If one Mac is all you need, [Ollama](https://github.com/ollama/ollama) and [llam
 
 ## What works today
 
-As of version 0.4.0, 1 January 2027:
+As of version 0.4.1, 2 January 2027:
 
 - **One Mac** works, on Apple silicon.
 - **Several Macs** work. Holding one model on two Macs is new and has had little use.
 - **Renting from RunPod or AWS EC2** works. We have run Qwen3 4B on four GPU models at RunPod and on `g6.xlarge` at AWS EC2, and nearGPU deleted every machine by itself. Larger models haven't been tried there yet, so watch your first rented GPU on the provider's own page as well.
 - **Renting from Akash, Prime Intellect or OpenStack** isn't ready. No machine starts at the first two. OpenStack needs an image of your own, and nearGPU can't delete a server there once the login token has expired.
 
-Versions 0.1.0 and 0.2.0 had gaps around rented machines and open lists on the Control Plane. If you have either, [update to 0.4.0](https://github.com/nearGPU/neargpu/releases/tag/v0.4.0) before you rent.
+If you have an earlier version, [update to 0.4.1](https://github.com/nearGPU/neargpu/releases/tag/v0.4.1). Before 0.4.1, `ngpu` could run code from the folder you were in, and a second Control Plane destroyed the database. 0.1.0 and 0.2.0 also had gaps around rented machines and open lists on the Control Plane.
 
 ## Try it on one Mac
 
