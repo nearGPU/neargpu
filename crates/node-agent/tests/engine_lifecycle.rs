@@ -15,7 +15,7 @@ use std::{
     future::poll_fn,
     net::{SocketAddr, ToSocketAddrs},
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -877,15 +877,14 @@ async fn a_cloud_worker_waits_only_a_while_for_its_report_to_be_taken() {
     assert!(waiting.elapsed() > Duration::from_secs(8));
 }
 
-#[tokio::test]
-async fn a_cloud_worker_reports_to_a_gateway_with_a_certificate_of_its_own() {
-    let storage = Storage::refusing(DENIED.to_string()).await;
-    let workplace = Workplace::new("own-certificate");
-    let [config, key, certificate] =
-        ["config", "key.pem", "cert.pem"].map(|name| workplace.dir.join(name));
-    let names = "[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = extensions\n\
-                 [name]\nCN = gateway\n[extensions]\nsubjectAltName = IP:127.0.0.1\n";
-    std::fs::write(&config, names).unwrap();
+/// A server with a certificate that only the file `certificate` vouches for.
+async fn server_with_certificate(certificate: &Path, names: &str) -> TlsAcceptor {
+    let [config, key] = ["config", "key"].map(|name| certificate.with_extension(name));
+    let settings = format!(
+        "[req]\nprompt = no\ndistinguished_name = name\nx509_extensions = extensions\n\
+         [name]\nCN = server\n[extensions]\nsubjectAltName = {names}\n"
+    );
+    std::fs::write(&config, settings).unwrap();
     let made = Command::new("openssl")
         .args([
             "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
@@ -895,7 +894,7 @@ async fn a_cloud_worker_reports_to_a_gateway_with_a_certificate_of_its_own() {
         .arg("-keyout")
         .arg(&key)
         .arg("-out")
-        .arg(&certificate)
+        .arg(certificate)
         .output()
         .await
         .unwrap();
@@ -905,10 +904,70 @@ async fn a_cloud_worker_reports_to_a_gateway_with_a_certificate_of_its_own() {
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
-            vec![CertificateDer::from_pem_file(&certificate).unwrap()],
+            vec![CertificateDer::from_pem_file(certificate).unwrap()],
             PrivateKeyDer::from_pem_file(&key).unwrap(),
         )
         .unwrap();
+    TlsAcceptor::from(Arc::new(identity))
+}
+
+/// The worker looks for the files of the AWS emulator in its current folder, and that can be anybody's.
+/// So they must not count for a storage on another machine.
+#[tokio::test]
+async fn a_worker_trusts_the_emulators_certificate_only_for_its_own_machine() {
+    let workplace = Workplace::new("emulator-certificate");
+    let emulator = workplace.dir.join(".data/aws-emulator/9297");
+    std::fs::create_dir_all(&emulator).unwrap();
+    let names = "IP:127.0.0.1, IP:0.0.0.0, DNS:localhost";
+    let server = server_with_certificate(&emulator.join("ca.pem"), names).await;
+    let keys = "aws_access_key_id = EMULATOR\naws_secret_access_key = made-up\n";
+    std::fs::write(emulator.join("emulator_credentials"), keys).unwrap();
+
+    // Who has signed the first request of an upload to this host, or why there was none
+    let signer = async |host: &str, variables: &[(&str, &str)]| {
+        let storage = listen("127.0.0.1:0");
+        let port = storage.local_addr().unwrap().port();
+        let mut upload = Command::new(env!("CARGO_BIN_EXE_neargpu-node-agent"));
+        upload
+            .args(["seed-s3", "engine.sh", "s3://weights/model.gguf"])
+            .current_dir(&workplace.dir)
+            .env_clear()
+            .env("AWS_ENDPOINT_URL", format!("https://{host}:{port}"))
+            .envs(variables.iter().copied());
+        let _upload = workplace.run(&mut upload);
+        let connection = timeout(PATIENCE, accept(&storage)).await;
+        let connection = connection.expect("the worker has not connected");
+        let mut connection = server.accept(connection).await.map_err(|e| e.to_string())?;
+        let mut request = [0u8; 8192];
+        let length = connection.read(&mut request).await.unwrap();
+        let request = String::from_utf8_lossy(&request[..length]).to_string();
+        let (_, signed) = request.split_once("Credential=").expect("not signed");
+        Ok::<_, String>(signed.split('/').next().unwrap().to_string())
+    };
+
+    assert_eq!(signer("127.0.0.1", &[]).await.unwrap(), "EMULATOR");
+    assert_eq!(signer("localhost", &[]).await.unwrap(), "EMULATOR");
+
+    // This address leads to the same server, but stands for one on another machine
+    let own = [
+        ("AWS_ACCESS_KEY_ID", "OWN"),
+        ("AWS_SECRET_ACCESS_KEY", "made-up"),
+        ("AWS_CA_BUNDLE", ".data/aws-emulator/9297/ca.pem"),
+    ];
+    let refused = signer("0.0.0.0", &own[..2]).await;
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("UnknownCA")),
+        "{refused:?}"
+    );
+    assert_eq!(signer("0.0.0.0", &own).await.unwrap(), "OWN");
+}
+
+#[tokio::test]
+async fn a_cloud_worker_reports_to_a_gateway_with_a_certificate_of_its_own() {
+    let storage = Storage::refusing(DENIED.to_string()).await;
+    let workplace = Workplace::new("own-certificate");
+    let certificate = workplace.dir.join("cert.pem");
+    let server = server_with_certificate(&certificate, "IP:127.0.0.1").await;
     // Something else in the same file does no harm
     let mut bundle = std::fs::read_to_string(&certificate).unwrap();
     bundle
@@ -920,8 +979,7 @@ async fn a_cloud_worker_reports_to_a_gateway_with_a_certificate_of_its_own() {
     let mut worker = cloud_worker(&gateway_url, &storage, 600);
     let worker = workplace.run(worker.env("TUNNEL_CA_BUNDLE", &certificate));
     let connection = timeout(PATIENCE, accept(&gateway)).await.unwrap();
-    let secured = TlsAcceptor::from(Arc::new(identity)).accept(connection);
-    let mut connection = secured.await.unwrap();
+    let mut connection = server.accept(connection).await.unwrap();
     assert_eq!(failed_start(&mut connection).await, DENIED_DOWNLOAD);
     let taken = answer("200 OK");
     connection.write_all(taken.as_bytes()).await.unwrap();

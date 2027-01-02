@@ -38,8 +38,10 @@ bun run emulator:up
 
 On first boot, `aws/aws-emulator` writes ephemeral local TLS and SigV4 credentials into `.data/aws-emulator/9297/`:
 
-- `.data/aws-emulator/9297/ca.pem` — automatically trusted by `crates/provisioner`
-- `.data/aws-emulator/9297/emulator_credentials` — automatically loaded when `AWS_ENDPOINT_URL` targets `127.0.0.1` or `localhost`
+- `.data/aws-emulator/9297/ca.pem` — the certificate that vouches for the emulator
+- `.data/aws-emulator/9297/emulator_credentials` — its keys
+
+The Gateway and the workers find both files when you start them from the root of the repository. They use them only for an emulator on the same machine, at `127.0.0.1` or `localhost`. For one on another machine, set `AWS_CA_BUNDLE`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 
 Check emulator health if needed:
 

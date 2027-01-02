@@ -11,8 +11,9 @@ use aws_smithy_http_client::{
     Builder as HttpClientBuilder,
     tls::{self, rustls_provider::CryptoMode},
 };
+use http::Uri;
 use neargpu_protocol::ProviderRuntimeCredentials;
-use std::path::Path;
+use std::{net::IpAddr, path::Path};
 
 #[derive(Debug, Clone)]
 pub struct AwsEndpointOptions {
@@ -22,10 +23,22 @@ pub struct AwsEndpointOptions {
 }
 
 impl AwsEndpointOptions {
+    /// Whether the endpoint is on this machine, as only the AWS emulator is. Without an endpoint, the
+    /// SDK takes the one in the environment, so that one counts then.
     pub fn is_local_emulator(&self) -> bool {
-        self.endpoint_url
-            .as_deref()
-            .is_some_and(|u| u.contains("127.0.0.1") || u.contains("localhost"))
+        let endpoint = self
+            .endpoint_url
+            .clone()
+            .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok());
+        // With the SDK's own parser, this is the host that the SDK connects to. Another parser can
+        // find a different one in the same address.
+        let Some(uri) = endpoint.and_then(|endpoint| endpoint.parse::<Uri>().ok()) else {
+            return false;
+        };
+        let host = uri.host().unwrap_or_default();
+        let ip = host.trim_start_matches('[').trim_end_matches(']');
+        host.eq_ignore_ascii_case("localhost")
+            || ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 }
 
@@ -54,8 +67,11 @@ fn storage_login(creds: Option<&ProviderRuntimeCredentials>) -> Option<Credentia
     ))
 }
 
-/// Without a `login`, calls are signed with the AWS credentials of the environment. For an endpoint on
-/// localhost, the emulator's keys take their place unless `AWS_ACCESS_KEY_ID` is set.
+/// Without a `login`, calls are signed with the AWS credentials of the environment. For the emulator, its
+/// own keys take their place unless `AWS_ACCESS_KEY_ID` is set.
+///
+/// The emulator's keys and its certificate come from files in the current folder, and that can be
+/// anybody's. So neither of them counts for another endpoint.
 async fn build_aws_sdk_config(
     opts: &AwsEndpointOptions,
     login: Option<Credentials>,
@@ -65,12 +81,8 @@ async fn build_aws_sdk_config(
         .clone()
         .or_else(|| std::env::var("AWS_CA_BUNDLE").ok())
         .or_else(|| {
-            let local_default = ".data/aws-emulator/9297/ca.pem";
-            if Path::new(local_default).exists() {
-                Some(local_default.to_string())
-            } else {
-                None
-            }
+            opts.is_local_emulator()
+                .then(|| ".data/aws-emulator/9297/ca.pem".to_string())
         });
 
     let mut loader =
@@ -247,18 +259,74 @@ mod tests {
         }
     }
 
-    /// Runs a test again with keys in its environment. The SDK reads that of its process, so the test
-    /// gets one of its own.
-    async fn run_again_with_keys(test: &str) {
+    /// Runs a test again with these variables in its environment. The SDK reads that of its process, so
+    /// the test gets one of its own.
+    async fn run_again_with(variables: [(&str, &str); 2], test: &str) {
         let run = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("aws_client::tests::{test}")])
-            .env("AWS_ACCESS_KEY_ID", GATEWAY_KEY)
-            .env("AWS_SECRET_ACCESS_KEY", "gateway-secret")
+            .envs(variables)
             .output()
             .await
             .unwrap();
         let report = String::from_utf8_lossy(&run.stdout);
         assert!(report.contains("1 passed"), "{report}");
+    }
+
+    async fn run_again_with_keys(test: &str) {
+        let keys = [
+            ("AWS_ACCESS_KEY_ID", GATEWAY_KEY),
+            ("AWS_SECRET_ACCESS_KEY", "gateway-secret"),
+        ];
+        run_again_with(keys, test).await;
+    }
+
+    fn is_local_emulator(address: Option<&str>) -> bool {
+        let opts = AwsEndpointOptions {
+            endpoint_url: address.map(str::to_string),
+            region: "us-east-1".to_string(),
+            ca_bundle_path: None,
+        };
+        opts.is_local_emulator()
+    }
+
+    #[test]
+    fn the_emulator_is_on_this_machine() {
+        for address in [
+            "https://127.0.0.1:9297",
+            "http://127.0.0.2",
+            "https://localhost:9297/",
+            "https://LocalHost",
+            "https://[::1]:9297",
+        ] {
+            assert!(is_local_emulator(Some(address)), "{address}");
+        }
+        for address in [
+            "https://localhost.example.com",
+            "https://127.0.0.1.example.com:9297",
+            "https://127.0.0.1@example.com",
+            "https://example.com/localhost?at=127.0.0.1",
+            "https://10.0.0.5:9297",
+            // 127.0.0.1 for some parsers, and 177.0.0.1 or an unknown name when the SDK connects
+            "https://0177.0.0.1:9297",
+            "https://127.0.0.1.:9297",
+            "",
+        ] {
+            assert!(!is_local_emulator(Some(address)), "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_an_address_the_one_in_the_environment_counts() {
+        // The SDK then takes it from there by itself
+        const ADDRESS: &str = "https://127.0.0.1:9297";
+        if std::env::var("AWS_ENDPOINT_URL").as_deref() == Ok(ADDRESS) {
+            assert!(is_local_emulator(None));
+            assert!(!is_local_emulator(Some("https://example.com")));
+            return;
+        }
+        let variables = [("AWS_ENDPOINT_URL", ADDRESS), ("AWS_REGION", "us-east-1")];
+        let this = "without_an_address_the_one_in_the_environment_counts";
+        run_again_with(variables, this).await;
     }
 
     /// The ID of the key that a request is signed with.

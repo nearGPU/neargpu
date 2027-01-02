@@ -56,7 +56,7 @@ _Alternatives:_
 
 ### 4. The address decides about the emulator's files
 
-An address is on the same machine if its host is `localhost` or a loopback address. The code takes the host out of the address and no longer searches the text. If a program has no address of its own, `AWS_ENDPOINT_URL` counts, because the AWS library uses it then.
+An address is on the same machine if its host is `localhost` or a loopback address. The code takes the host out of the address and no longer searches the text. It does so with the parser of the AWS library, because another one can find a different host: for `https://0177.0.0.1`, the common parser for web addresses says `127.0.0.1`, and the library connects to `177.0.0.1`. If a program has no address of its own, `AWS_ENDPOINT_URL` counts, because the AWS library uses it then.
 
 The certificate and the keys both follow this rule. `AWS_CA_BUNDLE` works as before, for every address.
 

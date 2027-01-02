@@ -18,6 +18,7 @@ aws-sdk-ec2.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true
 base64.workspace = true
+http.workspace = true
 neargpu-protocol.workspace = true
 reqwest.workspace = true
 serde.workspace = true
