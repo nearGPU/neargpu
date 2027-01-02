@@ -446,7 +446,7 @@ Only the emulator needs Docker. It is still required in this layout because the 
 sfw cargo build --release --bin neargpu-gateway --bin neargpu-node-agent
 ```
 
-The `ngpu` CLI looks for `./target/debug/neargpu-node-agent`, then `./target/release/neargpu-node-agent`; set `NODE_AGENT_BIN` to choose one. A machine that only joins as a worker needs `llama-server` (`brew install llama.cpp`) and `sfw cargo build --release -p neargpu-node-agent`, nothing else.
+`bun run ngpu` starts the worker from the checkout's `target/debug`, else from `target/release`, else from `PATH`. An installed `ngpu` starts it only from `PATH`, in a checkout too. Set `NODE_AGENT_BIN` to choose another one. A machine that only joins as a worker needs `llama-server` (`brew install llama.cpp`) and `sfw cargo build --release -p neargpu-node-agent`, nothing else.
 
 ### Start the stack
 

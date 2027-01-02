@@ -7,11 +7,7 @@ import { createAuth } from "../../../apps/control-plane/src/auth.ts";
 import { bootstrapSchema, createDatabase } from "../../db/src/index.ts";
 import { defaultSpawnCommand } from "./cli.ts";
 import { type SpawnCommandRequest, loadConfig, runNgpuCli } from "./index.ts";
-
-/** Without Node, `bun run` puts Bun into the PATH under the name `node`. */
-const nodeIsNode =
-  Bun.which("node") !== null &&
-  Bun.spawnSync(["node", "-p", "typeof Bun"]).stdout.toString().trim() === "undefined";
+import { nodeIsNode } from "./testing.ts";
 
 /** Runs `ngpu fleet` against a Gateway that has these rented machines. */
 async function fleetOf(parts: object, ...flags: string[]) {

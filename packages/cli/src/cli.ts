@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { constants as osConstants } from "node:os";
-import { basename } from "node:path";
+import { basename, join } from "node:path";
 import { compareScorecards, loadScorecardFile } from "../../bench/src/compare.ts";
 import { callCatalog, readJsonSafe, send } from "./calls.ts";
 import {
@@ -38,26 +38,34 @@ export interface CliDeps {
   stderr: (line: string) => void;
   configPath?: string;
   env: Record<string, string | undefined>;
+  /** The checkout that `ngpu` runs from. An installed `ngpu` has none. */
+  checkout?: string;
   sleepMs: (ms: number) => Promise<void>;
   onDeviceCode?: (prompt: DeviceCodePrompt) => Promise<void> | void;
 }
 
-function defaultNodeAgentBin(env: Record<string, string | undefined>): string {
-  if (env.NODE_AGENT_BIN && env.NODE_AGENT_BIN.trim().length > 0) {
-    return env.NODE_AGENT_BIN.trim();
-  }
-  if (existsSync("./target/debug/neargpu-node-agent")) {
-    return "./target/debug/neargpu-node-agent";
-  }
-  if (existsSync("./target/release/neargpu-node-agent")) {
-    return "./target/release/neargpu-node-agent";
+/** The worker program to start. Never one from the current folder, because that can be anybody's. */
+function defaultNodeAgentBin({ env, checkout }: CliDeps): string {
+  const named = env.NODE_AGENT_BIN?.trim();
+  if (named) return named;
+  if (checkout) {
+    for (const build of ["debug", "release"]) {
+      const built = join(checkout, "target", build, "neargpu-node-agent");
+      if (existsSync(built)) return built;
+    }
   }
   return "neargpu-node-agent";
 }
 
-// Uses node:child_process rather than Bun.spawn so the published bundle runs on
-// Node as well as Bun. Resolves to the child's exit code, or 128 + the signal
-// number when a signal ended it, as a shell reports it.
+function missingProgram(file: string): Error {
+  return new Error(
+    `Cannot find the worker program '${file}'. Install it with \`brew install neargpu/tap/ngpu\` on Apple Silicon macOS or with \`cargo install neargpu-node-agent\`, or point NODE_AGENT_BIN at a build.`,
+  );
+}
+
+// Runs the worker program. Uses node:child_process rather than Bun.spawn so the
+// published bundle runs on Node as well as Bun. Resolves to the child's exit
+// code, or 128 + the signal number when a signal ended it, as a shell reports it.
 export async function defaultSpawnCommand(req: SpawnCommandRequest): Promise<number> {
   const [file, ...args] = req.cmd;
   if (!file) {
@@ -71,7 +79,9 @@ export async function defaultSpawnCommand(req: SpawnCommandRequest): Promise<num
   }
   const proc = spawn(file, args, { env: cleanEnv, stdio: "inherit" });
   const exited = new Promise<number>((resolve, reject) => {
-    proc.once("error", reject);
+    proc.once("error", (err: NodeJS.ErrnoException) =>
+      reject(err.code === "ENOENT" ? missingProgram(file) : err),
+    );
     proc.once("exit", (code, signal) => {
       if (code !== null) {
         resolve(code);
@@ -624,7 +634,7 @@ export async function runNgpuCli(
         }
 
         if (!skipSeed && localFile) {
-          const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps.env);
+          const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps);
           const seedEnv = buildS3SpawnEnv(deps.env, opts);
           const exitCode = await deps.spawnCommand({
             cmd: [nodeAgentBin, "seed-s3", localFile, s3Uri],
@@ -701,7 +711,7 @@ export async function runNgpuCli(
         const skipSeed = opts["skip-seed"] === true;
 
         if (!skipSeed && (localFile || draftFile)) {
-          const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps.env);
+          const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps);
           const seedEnv = buildS3SpawnEnv(deps.env, opts);
           if (localFile) {
             if (!s3Uri) {
@@ -848,7 +858,7 @@ export async function runNgpuCli(
         }
 
         if (!skipSeed && localFile) {
-          const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps.env);
+          const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps);
           const seedEnv = buildS3SpawnEnv(deps.env, opts);
           const exitCode = await deps.spawnCommand({
             cmd: [nodeAgentBin, "seed-s3", localFile, s3Uri],
@@ -1038,7 +1048,7 @@ export async function runNgpuCli(
           );
         }
 
-        const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps.env);
+        const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps);
         const jobEnv = buildS3SpawnEnv(deps.env, opts);
 
         let datasetS3Uri = datasetInput;
@@ -1268,7 +1278,7 @@ export async function runNgpuCli(
       case "node join": {
         const { opts } = line;
         note(aboutOtherClusterToken(cfg));
-        const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps.env);
+        const nodeAgentBin = opts["node-agent-bin"] ?? defaultNodeAgentBin(deps);
         const args = [nodeAgentBin, "standby", "--gateway-url", cfg.gatewayUrl];
         if (cfg.clusterToken) {
           args.push("--cluster-token", cfg.clusterToken);
@@ -1512,7 +1522,8 @@ export async function runNgpuCli(
   }
 }
 
+// The bundler leaves this part out of the published programs, which start from bin.ts.
 if (import.meta.main) {
-  const code = await runNgpuCli(process.argv.slice(2));
-  process.exit(code);
+  const checkout = join(import.meta.dir, "../../..");
+  process.exit(await runNgpuCli(process.argv.slice(2), { checkout }));
 }
