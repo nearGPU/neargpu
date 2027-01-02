@@ -336,6 +336,7 @@ Before the first question, nothing has been rented yet:
 | :-------------------------------------------------------------------------- | :---------------------------------------------- | :------------------------------------------------------------------------- |
 | `Unauthorized`, `AccessDenied` or `SignatureDoesNotMatch` during the upload | R2 doesn't accept the key                       | Compare the file with step 2. Each token has its own ID and its own secret |
 | `Address already in use`, or `Is port 3001 in use?`                         | Another program has the port 8080, 8081 or 3001 | The first command of step 5 names it. End it and try again                 |
+| `is in use by another Control Plane`                                        | The Control Plane is running already            | Go on with that one. The first command of step 5 shows it                  |
 | `401` from `ngpu`, or `Invalid or missing API key`                          | This terminal doesn't know your keys            | Run `. .data/rented/env` in it                                             |
 
 After a question, `ngpu fleet` shows what has gone wrong. In a line with `[failed]`, look at what comes right after `ago:`.
