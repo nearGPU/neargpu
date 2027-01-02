@@ -30,7 +30,7 @@
     },
     "packages/cli": {
       "name": "@neargpu/cli",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "bin": {
         "ngpu": "dist/ngpu.js",
       },
@@ -49,7 +49,7 @@
     },
     "packages/neargpu": {
       "name": "neargpu",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "bin": {
         "neargpu": "dist/ngpu.js",
         "ngpu": "dist/ngpu.js",
